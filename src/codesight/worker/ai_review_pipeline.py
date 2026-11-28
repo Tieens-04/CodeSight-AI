@@ -26,11 +26,12 @@ from codesight.core.config import Settings
 from codesight.core.errors import RateLimitTaskError, RetryableTaskError
 from codesight.db.models import PRReview, Repository, ReviewFinding, WebhookEvent
 from codesight.db.repositories import upsert_repository
-from codesight.diff.file_filter import normalize_diff_path
+from codesight.diff.file_filter import estimate_tokens, normalize_diff_path
 from codesight.diff.models import ParsedFileDiff, ParsedPullRequestDiff
 from codesight.rag.embedder import GeminiEmbedder
 from codesight.rag.qdrant_store import QdrantZeroCodeStore
 from codesight.rag.retriever import AssembledPRContext, HybridContextRetriever
+from codesight.rag.token_packer import TokenBudgetMetrics
 from codesight.scoring.debt_scorer import (
     DebtScoreBreakdown,
     FileComplexityInput,
@@ -47,6 +48,7 @@ from codesight.vcs.github_publisher import ReviewCommentDraft
 from codesight.worker.sha_cache import (
     CachedFileReview,
     RedisBlobSHACache,
+    SHACacheContextMode,
     build_reduced_parsed_diff,
     compute_combined_tokens_saved_pct,
     compute_patch_fingerprint,
@@ -168,7 +170,7 @@ async def _fetch_file_sources_in_ram(
 
     report = await blob_fetcher.fetch_slices(requests, installation_id=installation_id)
     for (side, norm_path), slice_res in zip(targets, report.slices, strict=True):
-        if slice_res.status != "ok" or not slice_res.content:
+        if slice_res.status != "ok":
             continue
         if side == "after":
             after_sources[norm_path] = slice_res.content
@@ -231,6 +233,7 @@ async def execute_ai_pr_review(
     sha_cache: RedisBlobSHACache | None = None,
     qdrant_store: QdrantZeroCodeStore | None = None,
     embedder: GeminiEmbedder | None = None,
+    rag_degraded: bool = False,
     in_memory_after_sources: Mapping[str, str | bytes] | None = None,
     in_memory_before_sources: Mapping[str, str | bytes] | None = None,
     diff_source: str = "diff",
@@ -238,12 +241,16 @@ async def execute_ai_pr_review(
 ) -> PRReviewExecutionResult:
     """Execute SHA-cached AST + Hybrid RAG + LangGraph review, Debt Scorer, and Smart Gate."""
     started = time.perf_counter()
+    cache_context_mode: SHACacheContextMode = (
+        "rag" if (qdrant_store is not None and blob_fetcher is not None) else "ast_only"
+    )
 
     if sha_cache is not None:
         lookup = await sha_cache.get_many(
             repo_id=repo_id,
             config_hash=repo_config.config_hash,
             files=parsed_diff.files,
+            context_mode=cache_context_mode,
         )
         cached_hits = lookup.hits
         uncached_files = list(lookup.misses)
@@ -263,8 +270,11 @@ async def execute_ai_pr_review(
     fresh_findings: list[VerifiedFinding] = []
     fresh_complexities: dict[str, FileComplexityInput] = {}
     llm_calls = 0
-    rag_degraded = False
+    effective_rag_degraded = rag_degraded
     telemetry: TelemetryStatus | None = None
+    packed_metrics: TokenBudgetMetrics | None = None
+    uncached_source_tokens = 0
+    uncached_aux_tokens = 0
 
     try:
         if reviewable_uncached:
@@ -313,11 +323,11 @@ async def execute_ai_pr_review(
                         in_memory_sources=after_sources,
                     )
                     if assembled_context.retrieval.doc_search_degraded:
-                        rag_degraded = True
+                        effective_rag_degraded = True
                 except (GitHubAuthError, RateLimitTaskError):
                     raise
                 except (RetryableTaskError, Exception) as exc:
-                    rag_degraded = True
+                    effective_rag_degraded = True
                     logger.warning(
                         "ai_pipeline_rag_degraded",
                         trace_id=trace_id,
@@ -347,15 +357,36 @@ async def execute_ai_pr_review(
             fresh_findings = list(final_state.verified_findings)
             llm_calls = len(final_state.llm_metrics)
             telemetry = final_state.telemetry
+            if assembled_context is not None:
+                packed_metrics = assembled_context.packed_bundle.metrics
+            uncached_source_tokens = sum(
+                estimate_tokens(
+                    after_sources.get(
+                        normalize_diff_path(pf.file_path).rstrip("/") or pf.file_path,
+                        "",
+                    )
+                )
+                for pf in reviewable_uncached
+            )
+            uncached_aux_tokens = sum(bc.aux_tokens for bc in final_state.batch_contexts.values())
 
-            if sha_cache is not None and not rag_degraded:
+            if sha_cache is not None and not effective_rag_degraded:
                 ineligible_paths: set[str] = {
                     normalize_diff_path(seg.file_path).rstrip("/") or seg.file_path
                     for seg in final_state.unreviewable_segments
                 }
                 batch_by_index = {batch.batch_index: batch for batch in final_state.batches}
                 for br in final_state.batch_results:
-                    if br.truncated_candidates_count > 0:
+                    expected_ids = {c.candidate_id for c in br.findings} - set(
+                        br.truncated_candidate_ids
+                    )
+                    verdict_ids = {v.candidate_id for v in br.verdicts}
+                    batch_incomplete = (
+                        br.truncated_candidates_count > 0
+                        or br.dropped_invalid_verdicts_count > 0
+                        or not expected_ids.issubset(verdict_ids)
+                    )
+                    if batch_incomplete:
                         batch = batch_by_index.get(br.batch_index)
                         if batch is not None:
                             for fp in batch.file_paths:
@@ -381,6 +412,7 @@ async def execute_ai_pr_review(
                             blob_sha=pf.blob_sha.strip().lower(),
                             config_hash=repo_config.config_hash,
                             patch_fingerprint=compute_patch_fingerprint(pf),
+                            context_mode=cache_context_mode,
                             findings=tuple(fresh_by_file.get(norm_path, ())),
                             net_delta_cc=fc.net_delta_cc,
                             high_cc_count=fc.high_cc_count,
@@ -391,6 +423,7 @@ async def execute_ai_pr_review(
                         repo_id=repo_id,
                         config_hash=repo_config.config_hash,
                         entries=cache_entries,
+                        context_mode=cache_context_mode,
                     )
 
         cached_findings: list[VerifiedFinding] = []
@@ -444,6 +477,7 @@ async def execute_ai_pr_review(
             merged_verified,
             file_complexities=file_complexities,
             parsed_diff=parsed_diff,
+            source_globs=repo_config.source_globs,
         )
         gate = evaluate_smart_quality_gate(breakdown, repo_config)
 
@@ -452,6 +486,9 @@ async def execute_ai_pr_review(
         tokens_saved_pct = compute_combined_tokens_saved_pct(
             parsed_diff,
             cached_files=cached_files,
+            packed_metrics=packed_metrics,
+            uncached_source_tokens=uncached_source_tokens,
+            uncached_aux_tokens=uncached_aux_tokens,
         )
         latency_ms = max(0, int((time.perf_counter() - started) * 1000))
         summary_markdown = composer.compose_pr_summary(
@@ -545,6 +582,17 @@ async def persist_pr_review_result(
             if latency_ms is not None
             else (result.latency_ms if result is not None else 0)
         )
+
+        if review_status == "completed":
+            await session.execute(
+                sa.update(PRReview)
+                .where(
+                    PRReview.repo_id == target_repo_uuid,
+                    PRReview.pr_number == pr_number,
+                    PRReview.status == "completed",
+                )
+                .values(status="superseded")
+            )
 
         pr_review = PRReview(
             repo_id=target_repo_uuid,

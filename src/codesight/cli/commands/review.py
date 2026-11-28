@@ -25,7 +25,11 @@ from rich.table import Table
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from codesight import __version__
-from codesight.agents.llm_factory import LLMFactory
+from codesight.agents.llm_factory import (
+    LLMConfigurationError,
+    LLMFactory,
+    LLMStructuredOutputError,
+)
 from codesight.config_reader.repo_config import (
     CONFIG_FILENAMES,
     MAX_REPO_CONFIG_BYTES,
@@ -468,6 +472,22 @@ async def fetch_pull_request_dry_run(
                 max_bytes=MAX_DIFF_BYTES,
             ),
         )
+        if "Authorization" in json_headers and (
+            (meta_resp.status_code in {401, 403} and not is_rate_limited_403(meta_resp.headers))
+            or (diff_res.status_code in {401, 403} and not is_rate_limited_403(diff_res.headers))
+        ):
+            json_headers = _public_headers()
+            diff_headers = {**json_headers, "Accept": GITHUB_DIFF_ACCEPT_HEADER}
+            meta_resp, diff_res = await _gather_pair_or_cancel(
+                _get_same_origin(client, pr_url, headers=json_headers, api_base=api_base),
+                _get_same_origin_bounded_diff(
+                    client,
+                    pr_url,
+                    headers=diff_headers,
+                    api_base=api_base,
+                    max_bytes=MAX_DIFF_BYTES,
+                ),
+            )
 
         _raise_for_github_status(
             meta_resp.status_code,
@@ -675,36 +695,50 @@ async def run_cli_ai_review(
             api_base_url=api_base,
         )
         slug = pr_ref.repo_full_name
+        repo_auth_downgraded = False
         auth_provider = (
             GitHubAuthProvider(active_settings, http_client=client, base_url=api_base)
             if active_settings.has_github_credentials
             else None
         )
+        if should_publish and auth_provider is not None:
+            try:
+                await auth_provider.get_auth_headers(repo_full_name=slug)
+            except GitHubAuthConfigError as exc:
+                raise CLIReviewError(f"Invalid GitHub authentication configuration: {exc}") from exc
+            except GitHubAuthError as exc:
+                if publish is True:
+                    raise CLIReviewError(
+                        f"Configured GitHub credentials do not have access to '{slug}' "
+                        "for --publish."
+                    ) from exc
+                should_publish = False
+                repo_auth_downgraded = True
+                auth_provider = None
+                warnings.append(
+                    f"GitHub credentials lack access to '{slug}'; "
+                    "running public read-only review without publishing."
+                )
 
         parsed_diff = pr_bundle.parsed_diff
-        if auth_provider is not None:
-            pr_client = GitHubPullRequestClient(
-                auth_provider,
-                http_client=client,
-                base_url=api_base,
-            )
-            parsed_diff = await pr_client.enrich_missing_blob_shas(
-                slug,
-                pr_ref.pull_number,
-                parsed_diff,
-            )
-            blob_fetcher = GitHubBlobFetcher(
-                auth_provider,
-                http_client=client,
-                base_url=api_base,
-            )
-        else:
-            blob_fetcher = GitHubBlobFetcher(
-                None,
-                http_client=client,
-                base_url=api_base,
-                allow_public_fallback=True,
-            )
+        allow_public = (not should_publish) or (publish is None)
+        pr_client = GitHubPullRequestClient(
+            auth_provider,
+            http_client=client,
+            base_url=api_base,
+            allow_public_fallback=allow_public,
+        )
+        parsed_diff = await pr_client.enrich_missing_blob_shas(
+            slug,
+            pr_ref.pull_number,
+            parsed_diff,
+        )
+        blob_fetcher = GitHubBlobFetcher(
+            auth_provider,
+            http_client=client,
+            base_url=api_base,
+            allow_public_fallback=allow_public,
+        )
 
         active_redis = redis_client
         sha_cache: RedisBlobSHACache | None = None
@@ -714,6 +748,7 @@ async def run_cli_ai_review(
                     active_settings.redis_url,
                     decode_responses=True,
                     socket_timeout=0.5,
+                    socket_connect_timeout=0.5,
                 )
                 await owned_redis.ping()
                 active_redis = owned_redis
@@ -732,6 +767,7 @@ async def run_cli_ai_review(
 
         active_qdrant = qdrant_store
         active_embedder = embedder
+        cli_rag_degraded = False
         if active_qdrant is None:
             candidate_store: QdrantZeroCodeStore | None = None
             try:
@@ -747,6 +783,7 @@ async def run_cli_ai_review(
                 else:
                     await candidate_store.aclose()
             except Exception as exc:
+                cli_rag_degraded = True
                 if candidate_store is not None and owned_qdrant is None:
                     try:
                         await candidate_store.aclose()
@@ -823,6 +860,7 @@ async def run_cli_ai_review(
             sha_cache=sha_cache,
             qdrant_store=active_qdrant,
             embedder=active_embedder,
+            rag_degraded=cli_rag_degraded,
             diff_source=pr_bundle.diff_source,
             span_exporter=span_exporter,
         )
@@ -836,20 +874,34 @@ async def run_cli_ai_review(
                 http_client=client,
                 base_url=api_base,
             )
-            published_review = await publisher.publish_review(
-                slug,
-                pr_ref.pull_number,
-                head_sha=pr_bundle.head_sha or "HEAD",
-                parsed_diff=ai_result.parsed_diff,
-                drafts=ai_result.inline_drafts,
-                summary_body=ai_result.summary_markdown,
-                event=ai_result.gate.review_event,
-                after_sources_by_file=ai_result.after_sources_by_file,
-            )
+            try:
+                published_review = await publisher.publish_review(
+                    slug,
+                    pr_ref.pull_number,
+                    head_sha=pr_bundle.head_sha or "HEAD",
+                    parsed_diff=ai_result.parsed_diff,
+                    drafts=ai_result.inline_drafts,
+                    summary_body=ai_result.summary_markdown,
+                    event=ai_result.gate.review_event,
+                    after_sources_by_file=ai_result.after_sources_by_file,
+                )
+            except GitHubAuthError as exc:
+                if publish is True:
+                    raise CLIReviewError(
+                        f"Configured GitHub credentials cannot publish review to '{slug}'."
+                    ) from exc
+                warnings.append(
+                    f"GitHub credentials lack write access to '{slug}'; "
+                    "review completed locally without publishing."
+                )
+                publish_skipped_reason = "skipped (no repo write auth)"
         else:
-            publish_skipped_reason = (
-                "skipped (--no-publish)" if publish is False else "skipped (no GitHub auth)"
-            )
+            if publish is False:
+                publish_skipped_reason = "skipped (--no-publish)"
+            elif repo_auth_downgraded:
+                publish_skipped_reason = "skipped (no repo write auth)"
+            else:
+                publish_skipped_reason = "skipped (no GitHub auth)"
 
         db_review_id: uuid.UUID | None = None
         if active_session_factory is not None:
@@ -953,7 +1005,7 @@ def render_ai_review_report(console: Console, bundle: CLIAIReviewBundle) -> None
         console.print(f"[yellow]Warning:[/yellow] {escape(warn)}")
 
     console.print("")
-    console.print(res.summary_markdown)
+    console.print(res.summary_markdown, markup=False)
 
 
 def review_command(
@@ -1005,9 +1057,15 @@ def review_command(
         )
         return
 
-    if not active_settings.has_gemini_api_key:
+    if not active_settings.has_active_llm_api_key:
+        required_key_var = {
+            "gemini": "GEMINI_API_KEY",
+            "openai": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+        }[active_settings.llm_provider]
         err_console.print(
-            "[red]Error:[/red] GEMINI_API_KEY is required for full AI review. "
+            f"[red]Error:[/red] {required_key_var} is required for full AI review "
+            f"(LLM_PROVIDER={active_settings.llm_provider}). "
             "Pass [bold]--dry-run[/bold] for offline diff & hunk inspection."
         )
         raise typer.Exit(code=2)
@@ -1025,6 +1083,8 @@ def review_command(
         GitHubAuthError,
         GitHubBlobFetchError,
         GitHubPublishError,
+        LLMConfigurationError,
+        LLMStructuredOutputError,
         RateLimitTaskError,
         RetryableTaskError,
     ) as exc:
@@ -1044,3 +1104,24 @@ def review_command(
         published=ai_bundle.published_review is not None,
         db_persisted=ai_bundle.db_review_id is not None,
     )
+
+
+__all__ = [
+    "CLIAIReviewBundle",
+    "CLIReviewError",
+    "PRDryRunBundle",
+    "ParsedPRUrl",
+    "QdrantZeroCodeStore",
+    "create_db_engine",
+    "create_session_factory",
+    "execute_ai_pr_review",
+    "fetch_pull_request_dry_run",
+    "get_settings",
+    "parse_github_pr_url",
+    "redis_async",
+    "render_ai_review_report",
+    "render_dry_run_report",
+    "review_command",
+    "run_cli_ai_review",
+    "upsert_repository",
+]

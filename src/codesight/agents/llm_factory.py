@@ -30,7 +30,12 @@ from langchain_google_genai.chat_models import (
 from pydantic import BaseModel, SecretStr
 
 from codesight.agents.schemas import LLMRole
-from codesight.core.config import Settings, get_settings
+from codesight.core.config import (
+    Settings,
+    detect_model_provider_family,
+    get_settings,
+    is_openai_reasoning_model,
+)
 from codesight.core.errors import RateLimitTaskError, RetryableTaskError, parse_retry_after_header
 from codesight.core.logging import get_trace_id
 from codesight.core.observability import estimate_model_cost_usd
@@ -235,6 +240,12 @@ def _build_gemini_chat_model(
     timeout_seconds: float,
     max_output_tokens: int,
 ) -> BaseChatModel:
+    detected_family = detect_model_provider_family(model_name)
+    if detected_family is not None and detected_family != "gemini":
+        raise LLMConfigurationError(
+            f"Model '{model_name}' belongs to provider '{detected_family}', "
+            "which conflicts with LLM_PROVIDER='gemini'."
+        )
     api_key = _resolve_gemini_api_key(settings, override_api_key)
     # Pass max_retries=1 so langchain-google-genai configures HttpRetryOptions(attempts=1)
     # (1 total attempt, 0 SDK retries) and never double-stacks retries with LLMFactory.
@@ -248,39 +259,69 @@ def _build_gemini_chat_model(
     )
 
 
+def _resolve_provider_api_key(
+    *,
+    provider: str,
+    env_var_name: str,
+    settings_secret: SecretStr | None,
+    override_key: str | None,
+) -> str:
+    if override_key is not None and override_key.strip():
+        return override_key.strip()
+    if settings_secret is not None:
+        cleaned = settings_secret.get_secret_value().strip()
+        if cleaned:
+            return cleaned
+    raise LLMConfigurationError(f"{env_var_name} is required to initialize {provider} chat models.")
+
+
 def _build_optional_provider_model(
     *,
     provider: str,
     module_name: str,
     class_name: str,
+    env_var_name: str,
+    settings_secret: SecretStr | None,
     model_name: str,
     override_api_key: str | None,
     timeout_seconds: float,
     max_output_tokens: int,
 ) -> BaseChatModel:
+    detected_family = detect_model_provider_family(model_name)
+    if detected_family is not None and detected_family != provider:
+        raise LLMConfigurationError(
+            f"Model '{model_name}' belongs to provider '{detected_family}', "
+            f"which conflicts with LLM_PROVIDER='{provider}'."
+        )
     try:
         module = importlib.import_module(module_name)
     except ImportError as exc:
         raise LLMConfigurationError(
             f"Provider '{provider}' requires optional package '{module_name.replace('_', '-')}' "
-            "to be installed via `uv add`."
+            "(install via 'uv sync --extra providers')."
         ) from exc
+    api_key = _resolve_provider_api_key(
+        provider=provider,
+        env_var_name=env_var_name,
+        settings_secret=settings_secret,
+        override_key=override_api_key,
+    )
     model_cls = getattr(module, class_name)
     kwargs: dict[str, Any] = {
         "model": model_name,
-        "temperature": 0.0,
         "max_retries": 0,
         "timeout": timeout_seconds,
         "max_tokens": max_output_tokens,
+        "api_key": SecretStr(api_key),
     }
-    if override_api_key is not None and override_api_key.strip():
-        kwargs["api_key"] = SecretStr(override_api_key.strip())
+    if not (provider == "openai" and is_openai_reasoning_model(model_name)):
+        kwargs["temperature"] = 0.0
     return cast(BaseChatModel, model_cls(**kwargs))
 
 
 def _build_openai_chat_model(
     model_name: str,
-    _settings: Settings,
+    settings: Settings,
     override_api_key: str | None,
     timeout_seconds: float,
     max_output_tokens: int,
@@ -289,6 +330,8 @@ def _build_openai_chat_model(
         provider="openai",
         module_name="langchain_openai",
         class_name="ChatOpenAI",
+        env_var_name="OPENAI_API_KEY",
+        settings_secret=settings.openai_api_key,
         model_name=model_name,
         override_api_key=override_api_key,
         timeout_seconds=timeout_seconds,
@@ -298,7 +341,7 @@ def _build_openai_chat_model(
 
 def _build_anthropic_chat_model(
     model_name: str,
-    _settings: Settings,
+    settings: Settings,
     override_api_key: str | None,
     timeout_seconds: float,
     max_output_tokens: int,
@@ -307,6 +350,8 @@ def _build_anthropic_chat_model(
         provider="anthropic",
         module_name="langchain_anthropic",
         class_name="ChatAnthropic",
+        env_var_name="ANTHROPIC_API_KEY",
+        settings_secret=settings.anthropic_api_key,
         model_name=model_name,
         override_api_key=override_api_key,
         timeout_seconds=timeout_seconds,
@@ -397,6 +442,10 @@ class LLMFactory:
         self._critic_model = (
             critic_model if critic_model is not None else cfg.critic_model
         ).strip()
+        if not self._auditor_model:
+            raise LLMConfigurationError("auditor_model must not be empty.")
+        if not self._critic_model:
+            raise LLMConfigurationError("critic_model must not be empty.")
         if isinstance(api_key, SecretStr):
             self._api_key_override: str | None = api_key.get_secret_value()
         else:
@@ -440,6 +489,25 @@ class LLMFactory:
             raise ValueError("Provider name must not be empty.")
         self._providers[cleaned] = builder
         self._chat_model_cache.clear()
+
+    def validate_model_configuration(self) -> None:
+        """Validate configured auditor/critic models against active built-in provider."""
+        if (
+            self._chat_model_builder is not None
+            or self._structured_invoker is not None
+            or self._provider not in _DEFAULT_PROVIDER_BUILDERS
+        ):
+            return
+        for role_attr, model_val in (
+            ("auditor_model", self._auditor_model),
+            ("critic_model", self._critic_model),
+        ):
+            family = detect_model_provider_family(model_val)
+            if family is not None and family != self._provider:
+                raise LLMConfigurationError(
+                    f"{role_attr}='{model_val}' belongs to provider '{family}', "
+                    f"which conflicts with provider='{self._provider}'."
+                )
 
     def resolve_model_name(self, role: LLMRole) -> str:
         """Return the configured model name for `role`."""

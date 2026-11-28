@@ -90,6 +90,9 @@ class _FakePipeline:
     def setex(self, key: str, ttl: int, value: str) -> None:
         self._ops.append((key, value, ttl))
 
+    def set(self, key: str, value: str, *, ex: int | None = None) -> None:
+        self._ops.append((key, value, ex or 0))
+
     async def execute(self) -> list[bool]:
         for key, value, ttl in self._ops:
             self._store[key] = (value, ttl)
@@ -1151,8 +1154,8 @@ async def test_telemetry_span_exporter_plumbing_and_cli_precache_uuid_sync(
         assert len(cli_exporter.spans) > 0
         assert cli_exporter.shutdown_called is False
         # Cache key must use canonical PostgreSQL UUID, NOT github_repo_id (55)
-        expected_key = f"file_review:{cli_repo_uuid}:{'b' * 40}:{RepoConfig().config_hash}"
-        assert expected_key in cli_redis.store
+        expected_prefix = f"file_review:{cli_repo_uuid}:{'b' * 40}:{RepoConfig().config_hash}:"
+        assert any(k.startswith(expected_prefix) for k in cli_redis.store)
 
         existing_repo_session = _ExpireSessionFactory(cli_repo_uuid)
         second_bundle = await review_mod.run_cli_ai_review(
@@ -1203,5 +1206,556 @@ async def test_telemetry_span_exporter_plumbing_and_cli_precache_uuid_sync(
         )
         assert failing_session.session.rolled_back is True
         assert any("PostgreSQL unavailable" in w for w in fallback_bundle.warnings)
-        assert f"file_review:55:{'b' * 40}:{RepoConfig().config_hash}" in fallback_redis.store
+        assert (
+            f"file_review:55:{'b' * 40}:{RepoConfig().config_hash}" in fallback_redis.store
+            or any(
+                k.startswith(f"file_review:55:{'b' * 40}:{RepoConfig().config_hash}:")
+                for k in fallback_redis.store
+            )
+        )
         assert fallback_bundle.db_review_id is None
+        # P2-03: persist_pr_review_result executes superseded UPDATE for completed reviews
+        assert len(new_repo_session.session.executed) >= 1
+
+
+def test_cli_review_summary_with_rich_closing_tag_no_markup_error() -> None:
+    """P1-04a: summary_markdown with literal `[/api]` or `[/div]` prints cleanly."""
+    import io
+
+    from rich.console import Console
+
+    from codesight.cli.commands import review as review_mod
+    from codesight.scoring.debt_scorer import DebtScoreBreakdown
+    from codesight.scoring.report_composer import SmartGateDecision
+    from codesight.worker.ai_review_pipeline import PRReviewExecutionResult
+
+    pr_ref = review_mod.parse_github_pr_url("https://github.com/acme/app/pull/77")
+    dry = review_mod.PRDryRunBundle(
+        pr_ref=pr_ref,
+        title="Test literal markup",
+        state="open",
+        base_ref="main",
+        head_ref="feat/test",
+        head_sha="a" * 40,
+        default_branch="main",
+        repo_config=RepoConfig(),
+        parsed_diff=SmartDiffParser().parse_patch_entries([]),
+        diff_source="diff",
+        elapsed_ms=10.0,
+    )
+    ai_res = PRReviewExecutionResult(
+        parsed_diff=dry.parsed_diff,
+        verified_findings=(),
+        inline_drafts=(),
+        info_findings=(),
+        breakdown=DebtScoreBreakdown(
+            score=95,
+            weighted_findings_penalty=5.0,
+            complexity_penalty=0.0,
+            untested_penalty=0.0,
+            critical_count=0,
+            warning_count=0,
+            info_count=1,
+        ),
+        gate=SmartGateDecision(
+            passed=True,
+            review_event="COMMENT",
+            check_conclusion="success",
+            min_debt_score=60,
+            debt_score=95,
+            critical_count=0,
+            reasons=(),
+        ),
+        summary_markdown="Review notes: check route `[/api]/users` and `[/div]` tag.",
+        cache_hits=0,
+        cache_misses=1,
+        tokens_saved_pct=50.0,
+        latency_ms=25,
+        after_sources_by_file={},
+        llm_calls=1,
+        trace_id="trace-markup",
+    )
+    bundle = review_mod.CLIAIReviewBundle(pr_bundle=dry, ai_result=ai_res)
+    buf = io.StringIO()
+    review_mod.render_ai_review_report(Console(file=buf, force_terminal=False), bundle)
+    out = buf.getvalue()
+    assert "[/api]/users" in out
+    assert "[/div]" in out
+
+
+@pytest.mark.asyncio
+async def test_cli_review_public_fallback_with_app_creds_and_40hex_enrichment() -> None:
+    """P1-04b: `--no-publish` on third-party public repo falls back cleanly when App returns 404."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from codesight.cli.commands import review as review_mod
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    settings = Settings(
+        _env_file=None,
+        github_app_id="123456",
+        github_private_key=SecretStr(pem),
+        gemini_api_key=SecretStr("fake-gemini"),
+    )
+
+    short_diff = (
+        "diff --git a/src/public.py b/src/public.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/public.py\n"
+        "+++ b/src/public.py\n"
+        "@@ -1 +1,2 @@\n"
+        " def ok():\n"
+        "+    return 1\n"
+    )
+    full_sha = "2" * 40
+    blob_b64 = base64.b64encode(b"def ok():\n    return 1\n").decode("ascii")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/thirdparty/open-repo/installation":
+            return httpx.Response(404, json={"message": "Not Found"})
+        if path == "/repos/thirdparty/open-repo/pulls/12":
+            if "vnd.github.diff" in request.headers.get("accept", ""):
+                return httpx.Response(200, text=short_diff)
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Public PR",
+                    "state": "open",
+                    "base": {
+                        "ref": "main",
+                        "sha": "base000",
+                        "repo": {"id": 777, "default_branch": "main"},
+                    },
+                    "head": {"ref": "feat/pub", "sha": "head999"},
+                },
+            )
+        if path == "/repos/thirdparty/open-repo/pulls/12/files":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "src/public.py",
+                        "status": "modified",
+                        "sha": full_sha,
+                        "patch": "@@ -1 +1,2 @@\n def ok():\n+    return 1\n",
+                    }
+                ],
+            )
+        if path == f"/repos/thirdparty/open-repo/git/blobs/{full_sha}":
+            return httpx.Response(
+                200,
+                json={"sha": full_sha, "size": 22, "encoding": "base64", "content": blob_b64},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        bundle = await review_mod.run_cli_ai_review(
+            review_mod.parse_github_pr_url("https://github.com/thirdparty/open-repo/pull/12"),
+            settings=settings,
+            publish=False,
+            http_client=client,
+            redis_client=_FakeAsyncRedis(),  # type: ignore[arg-type]
+            session_factory=_FakeSessionFactory(uuid.uuid4()),  # type: ignore[arg-type]
+            llm_factory=_StubLLMFactory(settings, emit_critical=False),
+        )
+    pf = bundle.ai_result.parsed_diff.get_file("src/public.py")
+    assert pf is not None
+    assert pf.blob_sha == full_sha
+
+
+@pytest.mark.asyncio
+async def test_sprint3_runner_publish_receipt_prevents_duplicate_github_post() -> None:
+    """P1-06b & P2-06b: Redis publish receipt stops duplicate POST and suppresses stub log."""
+    import io
+
+    from codesight.core.logging import configure_logging
+    from codesight.worker.lifecycle import execute_pr_review_lifecycle
+
+    settings = Settings(
+        _env_file=None,
+        github_token=SecretStr("ghp_test"),
+        gemini_api_key=SecretStr("fake-gemini"),
+    )
+    raw_diff = (
+        "diff --git a/src/svc.py b/src/svc.py\n"
+        f"index {'1' * 40}..{'a' * 40} 100644\n"
+        "--- a/src/svc.py\n"
+        "+++ b/src/svc.py\n"
+        "@@ -1 +1,2 @@\n"
+        " def f():\n"
+        "+    return 1\n"
+    )
+    post_review_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_review_calls
+        path = request.url.path
+        if path == "/repos/acme/app/pulls/33" and "vnd.github.diff" in request.headers.get(
+            "accept", ""
+        ):
+            return httpx.Response(200, text=raw_diff)
+        if path == "/repos/acme/app/pulls/33/files":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "src/svc.py",
+                        "status": "modified",
+                        "sha": "a" * 40,
+                        "patch": "@@ -1 +1,2 @@\n def f():\n+    return 1\n",
+                    }
+                ],
+            )
+        if path == "/repos/acme/app/contents/src/svc.py":
+            b64 = base64.b64encode(b"def f():\n    return 1\n").decode("ascii")
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "sha": "a" * 40,
+                    "size": 20,
+                    "encoding": "base64",
+                    "content": b64,
+                },
+            )
+        if path == f"/repos/acme/app/git/blobs/{'a' * 40}":
+            b64 = base64.b64encode(b"def f():\n    return 1\n").decode("ascii")
+            return httpx.Response(
+                200,
+                json={"sha": "a" * 40, "size": 20, "encoding": "base64", "content": b64},
+            )
+        if path == "/repos/acme/app/check-runs" and request.method == "POST":
+            return httpx.Response(
+                201,
+                json={"id": 101, "name": "CodeSight-AI Review", "status": "in_progress"},
+            )
+        if path == "/repos/acme/app/check-runs/101" and request.method == "PATCH":
+            return httpx.Response(
+                200,
+                json={"id": 101, "name": "CodeSight-AI Review", "status": "completed"},
+            )
+        if path == "/repos/acme/app/pulls/33/reviews" and request.method == "POST":
+            post_review_calls += 1
+            return httpx.Response(
+                200, json={"id": 901, "html_url": "https://gh/r/901", "state": "COMMENTED"}
+            )
+        return httpx.Response(404)
+
+    shared_redis = _FakeAsyncRedis()
+    payload = {
+        "delivery_id": "deliv-retry-33",
+        "repo_id": str(uuid.uuid4()),
+        "repo_full_name": "acme/app",
+        "pr_number": 33,
+        "head_sha": "b" * 40,
+        "base_sha": "main",
+        "default_branch": "main",
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        runner = Sprint3PRReviewRunner(
+            settings=settings,
+            http_client=client,
+            redis_client=shared_redis,  # type: ignore[arg-type]
+            session_factory=_FakeSessionFactory(uuid.UUID(payload["repo_id"])),  # type: ignore[arg-type]
+            llm_factory=_StubLLMFactory(settings, emit_critical=False),
+        )
+        res1 = await runner.execute(payload)
+        res2 = await runner.execute(payload)
+
+    assert res1["status"] == "completed"
+    assert res2["status"] == "completed"
+    assert post_review_calls == 1
+
+    # P2-06b: live review_fn execution does not emit webhook_pr_stub_received
+    buf = io.StringIO()
+    configure_logging(level="INFO", service_name="test-lifecycle", stream=buf)
+
+    async def _noop_review(_ctx: Any) -> None:
+        return None
+
+    lc_out = await execute_pr_review_lifecycle(
+        {"repo_full_name": "acme/app", "pr_number": 33, "action": "opened"},
+        settings=settings,
+        review_fn=_noop_review,
+        check_entry_supersede=False,
+    )
+    assert lc_out["status"] == "accepted"
+    assert "webhook_pr_stub_received" not in buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_cli_review_default_publish_auto_downgrades_and_explicit_publish_fails() -> None:
+    """S3-04: `publish=None` auto-downgrades on third-party public repo; `publish=True` fails."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from codesight.cli.commands import review as review_mod
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    settings = Settings(
+        _env_file=None,
+        github_app_id="123456",
+        github_private_key=SecretStr(pem),
+        gemini_api_key=SecretStr("fake-gemini"),
+    )
+    short_diff = (
+        "diff --git a/src/public.py b/src/public.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/public.py\n"
+        "+++ b/src/public.py\n"
+        "@@ -1 +1,2 @@\n"
+        " def ok():\n"
+        "+    return 1\n"
+    )
+    full_sha = "2" * 40
+    blob_b64 = base64.b64encode(b"def ok():\n    return 1\n").decode("ascii")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/thirdparty/open-repo/installation":
+            return httpx.Response(404, json={"message": "Not Found"})
+        if path == "/repos/thirdparty/open-repo/pulls/12":
+            if "vnd.github.diff" in request.headers.get("accept", ""):
+                return httpx.Response(200, text=short_diff)
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Public PR",
+                    "state": "open",
+                    "base": {
+                        "ref": "main",
+                        "sha": "base000",
+                        "repo": {"id": 777, "default_branch": "main"},
+                    },
+                    "head": {"ref": "feat/pub", "sha": "head999"},
+                },
+            )
+        if path == "/repos/thirdparty/open-repo/pulls/12/files":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "src/public.py",
+                        "status": "modified",
+                        "sha": full_sha,
+                        "patch": "@@ -1 +1,2 @@\n def ok():\n+    return 1\n",
+                    }
+                ],
+            )
+        if path == f"/repos/thirdparty/open-repo/git/blobs/{full_sha}":
+            return httpx.Response(
+                200,
+                json={"sha": full_sha, "size": 22, "encoding": "base64", "content": blob_b64},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        bundle = await review_mod.run_cli_ai_review(
+            review_mod.parse_github_pr_url("https://github.com/thirdparty/open-repo/pull/12"),
+            settings=settings,
+            publish=None,
+            http_client=client,
+            redis_client=_FakeAsyncRedis(),  # type: ignore[arg-type]
+            session_factory=_FakeSessionFactory(uuid.uuid4()),  # type: ignore[arg-type]
+            llm_factory=_StubLLMFactory(settings, emit_critical=False),
+        )
+        assert bundle.published_review is None
+        assert bundle.publish_skipped_reason == "skipped (no repo write auth)"
+        assert any("lack access" in warning for warning in bundle.warnings)
+        pf = bundle.ai_result.parsed_diff.get_file("src/public.py")
+        assert pf is not None and pf.blob_sha == full_sha
+
+        with pytest.raises(review_mod.CLIReviewError, match="do not have access"):
+            await review_mod.run_cli_ai_review(
+                review_mod.parse_github_pr_url("https://github.com/thirdparty/open-repo/pull/12"),
+                settings=settings,
+                publish=True,
+                http_client=client,
+                redis_client=_FakeAsyncRedis(),  # type: ignore[arg-type]
+                session_factory=_FakeSessionFactory(uuid.uuid4()),  # type: ignore[arg-type]
+                llm_factory=_StubLLMFactory(settings, emit_critical=False),
+            )
+
+
+@pytest.mark.asyncio
+async def test_pat_403_public_fallback_in_dry_run_and_blob_fetcher() -> None:
+    """S3-04: scoped PAT returning 403 on public repo falls back to unauthenticated read."""
+    from codesight.cli.commands import review as review_mod
+    from codesight.vcs.blob_fetcher import BlobSliceRequest
+
+    settings = Settings(
+        _env_file=None,
+        github_token=SecretStr("github_pat_scoped_only"),
+    )
+    short_diff = (
+        "diff --git a/src/public.py b/src/public.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/public.py\n"
+        "+++ b/src/public.py\n"
+        "@@ -1 +1,2 @@\n"
+        " def ok():\n"
+        "+    return 1\n"
+    )
+    full_sha = "3" * 40
+    blob_b64 = base64.b64encode(b"def ok():\n    return 1\n").decode("ascii")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "authorization" in request.headers:
+            return httpx.Response(403, json={"message": "Resource not accessible by token"})
+        path = request.url.path
+        if path == "/repos/thirdparty/open-repo/pulls/15":
+            if "vnd.github.diff" in request.headers.get("accept", ""):
+                return httpx.Response(200, text=short_diff)
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Public PAT Fallback",
+                    "state": "open",
+                    "base": {
+                        "ref": "main",
+                        "sha": "base000",
+                        "repo": {"id": 888, "default_branch": "main"},
+                    },
+                    "head": {"ref": "feat/pub", "sha": "head999"},
+                },
+            )
+        if path == f"/repos/thirdparty/open-repo/git/blobs/{full_sha}":
+            return httpx.Response(
+                200,
+                json={"sha": full_sha, "size": 22, "encoding": "base64", "content": blob_b64},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        dry_run = await review_mod.fetch_pull_request_dry_run(
+            review_mod.parse_github_pr_url("https://github.com/thirdparty/open-repo/pull/15"),
+            settings=settings,
+            http_client=client,
+        )
+        assert dry_run.title == "Public PAT Fallback"
+
+        auth_provider = GitHubAuthProvider(settings, http_client=client)
+        fetcher = GitHubBlobFetcher(
+            auth_provider,
+            http_client=client,
+            allow_public_fallback=True,
+        )
+        report = await fetcher.fetch_slices(
+            [
+                BlobSliceRequest(
+                    repo_full_name="thirdparty/open-repo",
+                    file_path="src/public.py",
+                    start_line=1,
+                    end_line=2,
+                    blob_sha=full_sha,
+                )
+            ]
+        )
+        assert len(report.slices) == 1
+        assert report.slices[0].status == "ok"
+
+
+@pytest.mark.asyncio
+async def test_worker_runtime_pr_rag_pools_provider_independent_and_degraded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S3-01: OpenAI worker attaches Qdrant without GEMINI_API_KEY and flags degraded Qdrant."""
+    from types import SimpleNamespace
+
+    from codesight.worker import celery_app as celery_mod
+
+    openai_settings = Settings(
+        _env_file=None,
+        llm_provider="openai",
+        auditor_model="gpt-4o-mini",
+        critic_model="gpt-4o-mini",
+        openai_api_key=SecretStr("sk-test-openai"),
+        github_token=SecretStr("ghp_test"),
+    )
+
+    class _FakeQdrantStore:
+        def __init__(self, *, settings: Settings, exists: bool = True, fail: bool = False) -> None:
+            _ = settings
+            self._exists = exists
+            self._fail = fail
+            self.client = SimpleNamespace(collection_exists=self._collection_exists)
+
+        async def _collection_exists(self, _name: str) -> bool:
+            if self._fail:
+                raise RuntimeError("Qdrant connection refused")
+            return self._exists
+
+        async def aclose(self) -> None:
+            return None
+
+    runtime = celery_mod._WorkerAsyncRuntime()
+    monkeypatch.setattr(
+        celery_mod,
+        "QdrantZeroCodeStore",
+        lambda *, settings: _FakeQdrantStore(settings=settings, exists=True),
+    )
+    store, embedder = await runtime._ensure_pr_rag_pools(openai_settings)
+    assert store is not None
+    assert embedder is None
+
+    # Unindexed collection returns (None, None) without raising
+    runtime_unindexed = celery_mod._WorkerAsyncRuntime()
+    monkeypatch.setattr(
+        celery_mod,
+        "QdrantZeroCodeStore",
+        lambda *, settings: _FakeQdrantStore(settings=settings, exists=False),
+    )
+    store2, embedder2 = await runtime_unindexed._ensure_pr_rag_pools(openai_settings)
+    assert store2 is None
+    assert embedder2 is None
+
+    # Degraded Qdrant inside run_pr_webhook_task_sync propagates rag_degraded=True
+    captured_kwargs: list[dict[str, Any]] = []
+    runtime_degraded = celery_mod._WorkerAsyncRuntime()
+
+    async def _fake_ensure_pools(_cfg: Settings) -> tuple[Any, Any, Any]:
+        return None, None, None
+
+    async def _fake_ensure_auth(_cfg: Settings, **_kw: Any) -> Any:
+        return None
+
+    async def _fake_ensure_pr_rag(_cfg: Settings) -> tuple[Any, Any]:
+        raise RuntimeError("Qdrant down")
+
+    async def _fake_run_pr_task(_payload: Any, **kwargs: Any) -> dict[str, str]:
+        captured_kwargs.append(kwargs)
+        return {"status": "completed"}
+
+    monkeypatch.setattr(runtime_degraded, "_ensure_pools", _fake_ensure_pools)
+    monkeypatch.setattr(runtime_degraded, "_ensure_auth_provider", _fake_ensure_auth)
+    monkeypatch.setattr(runtime_degraded, "_ensure_pr_rag_pools", _fake_ensure_pr_rag)
+    monkeypatch.setattr(celery_mod, "run_pr_webhook_task", _fake_run_pr_task)
+
+    try:
+        out = await asyncio.to_thread(
+            runtime_degraded.run_pr_webhook_task_sync,
+            {
+                "repo_id": "repo-99",
+                "repo_full_name": "acme/app",
+                "pr_number": 99,
+                "head_sha": "a" * 40,
+            },
+            settings=openai_settings,
+        )
+        assert out["status"] == "completed"
+        assert len(captured_kwargs) == 1
+        assert captured_kwargs[0]["rag_degraded"] is True
+    finally:
+        runtime_degraded.shutdown()

@@ -22,6 +22,7 @@ from codesight.core.errors import (
     is_rate_limited_403,
     parse_retry_after_header,
 )
+from codesight.core.yaml_loader import NoAliasSafeLoader
 from codesight.diff.file_filter import compile_posix_glob
 from codesight.vcs._http import REDIRECT_STATUSES, origin_tuple, resolve_same_origin_redirect
 from codesight.vcs.github_auth import (
@@ -49,6 +50,7 @@ class RepoConfig(BaseModel):
     min_debt_score: int = Field(default=60, ge=0, le=100)
     review_action: ReviewAction = "COMMENT"
     ignore_paths: tuple[str, ...] = ()
+    source_globs: tuple[str, ...] | None = None
     custom_rules: str = ""
 
     @field_validator("min_debt_score", mode="before")
@@ -71,19 +73,30 @@ class RepoConfig(BaseModel):
     @field_validator("ignore_paths", mode="before")
     @classmethod
     def _validate_ignore_paths(cls, value: Any) -> tuple[str, ...]:
+        return cls._validate_glob_tuple(value, field_name="ignore_paths")
+
+    @field_validator("source_globs", mode="before")
+    @classmethod
+    def _validate_source_globs(cls, value: Any) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        return cls._validate_glob_tuple(value, field_name="source_globs")
+
+    @classmethod
+    def _validate_glob_tuple(cls, value: Any, *, field_name: str) -> tuple[str, ...]:
         if not isinstance(value, (list, tuple)):
-            raise ValueError("ignore_paths must be a list of glob strings.")
+            raise ValueError(f"{field_name} must be a list of glob strings.")
         if len(value) > MAX_IGNORE_PATHS:
-            raise ValueError(f"ignore_paths must contain at most {MAX_IGNORE_PATHS} patterns.")
+            raise ValueError(f"{field_name} must contain at most {MAX_IGNORE_PATHS} patterns.")
 
         cleaned_patterns: list[str] = []
         for item in value:
             if not isinstance(item, str) or "\x00" in item:
-                raise ValueError("Each ignore_paths entry must be a valid string without NUL.")
+                raise ValueError(f"Each {field_name} entry must be a valid string without NUL.")
             normalized = item.strip().replace("\\", "/")
             if not normalized or len(normalized) > MAX_IGNORE_PATTERN_CHARS:
                 raise ValueError(
-                    f"Each ignore_paths entry must be 1..{MAX_IGNORE_PATTERN_CHARS} characters."
+                    f"Each {field_name} entry must be 1..{MAX_IGNORE_PATTERN_CHARS} characters."
                 )
             compile_posix_glob(normalized)
             cleaned_patterns.append(normalized)
@@ -103,20 +116,14 @@ class RepoConfig(BaseModel):
     def config_hash(self) -> str:
         """Return deterministic 16-char SHA-256 hex digest for Redis blob cache keys (CA-21)."""
         canonical = json.dumps(
-            self.model_dump(mode="json"),
+            self.model_dump(mode="json", exclude_none=True),
             sort_keys=True,
             separators=(",", ":"),
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
-class _NoAliasSafeLoader(yaml.SafeLoader):
-    """YAML SafeLoader rejecting anchors/aliases to prevent Billion Laughs expansion DoS."""
-
-    def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node | None:
-        if self.check_event(yaml.AliasEvent):
-            raise yaml.YAMLError("YAML aliases are disabled for security.")
-        return super().compose_node(parent, index)
+_NoAliasSafeLoader = NoAliasSafeLoader
 
 
 def parse_repo_config_yaml(

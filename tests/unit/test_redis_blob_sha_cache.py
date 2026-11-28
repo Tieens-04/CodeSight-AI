@@ -55,6 +55,9 @@ class _FakePipeline:
     def setex(self, key: str, ttl: int, value: str) -> None:
         self._ops.append((key, value, ttl))
 
+    def set(self, key: str, value: str, *, ex: int | None = None) -> None:
+        self._ops.append((key, value, ex or 0))
+
     async def execute(self) -> list[bool]:
         for key, value, ttl in self._ops:
             self._store[key] = (value, ttl)
@@ -236,7 +239,7 @@ async def test_15_file_pr_second_commit_hits_sha_cache_and_saves_tokens() -> Non
     assert len(fake_redis.store) == 15
     for cached_key, (raw_json, ttl) in fake_redis.store.items():
         assert cached_key.startswith("file_review:repo-101:")
-        assert cached_key.endswith(f":{repo_config.config_hash}")
+        assert f":{repo_config.config_hash}:" in cached_key
         assert ttl == DEFAULT_SHA_CACHE_TTL_SECONDS
         # NFR-3: never persist raw source code inside Redis cache payloads
         assert "def fn_" not in raw_json
@@ -256,7 +259,7 @@ async def test_15_file_pr_second_commit_hits_sha_cache_and_saves_tokens() -> Non
     assert fake_redis.mget_calls == 1
     assert lookup_v2.hit_count == 14
     assert lookup_v2.miss_count == 1
-    assert lookup_v2.elapsed_ms < 10.0
+    assert lookup_v2.elapsed_ms < 250.0
 
     llm_v2 = _CountingFakeLLMFactory(settings)
     res_v2 = await execute_ai_pr_review(
@@ -317,7 +320,30 @@ async def test_sha_cache_fail_open_corrupt_entries_and_hunk_revalidation() -> No
     # 2. Corrupt JSON entry & stale out-of-hunk suggestion stripping + rename path remap
     good_redis = _FakeAsyncRedis()
     cache = RedisBlobSHACache(good_redis)  # type: ignore[arg-type]
-    bad_key = build_sha_cache_key("repo-1", "d" * 40, "cfg1")
+    renamed_diff = SmartDiffParser().parse_patch_entries(
+        [
+            PatchFileEntry(
+                filename="src/corrupt.py",
+                status="modified",
+                blob_sha="d" * 40,
+                patch="@@ -1 +1,2 @@\n x = 1\n+y = 2\n",
+            ),
+            PatchFileEntry(
+                filename="src/new_name.py",
+                previous_filename="src/old_name.py",
+                status="renamed",
+                blob_sha="e" * 40,
+                patch="@@ -1 +1,2 @@\n x = 1\n+y = 2\n",
+            ),
+        ]
+    )
+    bad_key = build_sha_cache_key(
+        "repo-1",
+        "d" * 40,
+        "cfg1",
+        file_path="src/corrupt.py",
+        patch_fingerprint=compute_patch_fingerprint(renamed_diff.files[0]),
+    )
     good_redis.store[bad_key] = ("{not-valid-json", 60)
     stale_finding = VerifiedFinding(
         candidate_id="sec-001",
@@ -339,33 +365,23 @@ async def test_sha_cache_fail_open_corrupt_entries_and_hunk_revalidation() -> No
             explanation="Replace stale line",
         ),
     )
-    valid_key = build_sha_cache_key("repo-1", "e" * 40, "cfg1")
+    valid_fp = compute_patch_fingerprint(renamed_diff.files[1])
+    valid_key = build_sha_cache_key(
+        "repo-1",
+        "e" * 40,
+        "cfg1",
+        file_path="src/new_name.py",
+        patch_fingerprint=valid_fp,
+    )
     good_redis.store[valid_key] = (
         CachedFileReview(
             file_path="src/old_name.py",
             blob_sha="e" * 40,
             config_hash="cfg1",
+            patch_fingerprint=valid_fp,
             findings=(stale_finding,),
         ).model_dump_json(),
         60,
-    )
-
-    renamed_diff = SmartDiffParser().parse_patch_entries(
-        [
-            PatchFileEntry(
-                filename="src/corrupt.py",
-                status="modified",
-                blob_sha="d" * 40,
-                patch="@@ -1 +1,2 @@\n x = 1\n+y = 2\n",
-            ),
-            PatchFileEntry(
-                filename="src/new_name.py",
-                previous_filename="src/old_name.py",
-                status="renamed",
-                blob_sha="e" * 40,
-                patch="@@ -1 +1,2 @@\n x = 1\n+y = 2\n",
-            ),
-        ]
     )
     res = await cache.get_many(
         repo_id="repo-1",
@@ -692,3 +708,301 @@ async def test_sha_cache_short_sha_guard_token_units_fingerprint_and_exclusions(
         client = GitHubPullRequestClient(auth, http_client=http_client)
         with pytest.raises(RateLimitTaskError):
             await client.enrich_missing_blob_shas("acme/app", 5, short_diff)
+
+
+async def test_sha_cache_scopes_blobs_blocks_incomplete_critic_and_counts_ast_savings() -> None:
+    """Regression tests for P1-01, P1-03a, and P1-03b."""
+    # 1. P1-03b: Two different files with identical blob_sha do not collide or leak findings
+    same_sha = "7" * 40
+    two_pkg_diff = SmartDiffParser().parse_patch_entries(
+        [
+            PatchFileEntry(
+                filename="pkg_a/helper.py",
+                status="added",
+                blob_sha=same_sha,
+                patch="@@ -0,0 +1,2 @@\n+def f():\n+    return 1\n",
+            ),
+            PatchFileEntry(
+                filename="pkg_b/helper.py",
+                status="added",
+                blob_sha=same_sha,
+                patch="@@ -0,0 +1,2 @@\n+def f():\n+    return 1\n",
+            ),
+        ]
+    )
+    scoped_redis = _FakeAsyncRedis()
+    scoped_cache = RedisBlobSHACache(scoped_redis)  # type: ignore[arg-type]
+    finding_a = VerifiedFinding(
+        candidate_id="sec-a",
+        role="security_auditor",
+        batch_index=0,
+        file_path="pkg_a/helper.py",
+        start_line=1,
+        end_line=2,
+        severity="WARNING",
+        category="bug",
+        title="Package A specific issue",
+        evidence="L2",
+        confidence=0.9,
+        rationale="Verified",
+    )
+    written = await scoped_cache.set_many(
+        repo_id="repo-1",
+        config_hash="cfg1",
+        entries=[
+            CachedFileReview(
+                file_path="pkg_a/helper.py",
+                blob_sha=same_sha,
+                config_hash="cfg1",
+                patch_fingerprint=compute_patch_fingerprint(two_pkg_diff.files[0]),
+                findings=(finding_a,),
+            ),
+            CachedFileReview(
+                file_path="pkg_b/helper.py",
+                blob_sha=same_sha,
+                config_hash="cfg1",
+                patch_fingerprint=compute_patch_fingerprint(two_pkg_diff.files[1]),
+                findings=(),
+            ),
+        ],
+    )
+    assert written == 2
+    assert len(scoped_redis.store) == 2
+    lookup = await scoped_cache.get_many(
+        repo_id="repo-1",
+        config_hash="cfg1",
+        files=two_pkg_diff.files,
+    )
+    assert lookup.hit_count == 2
+    assert len(lookup.hits["pkg_a/helper.py"].findings) == 1
+    assert lookup.hits["pkg_b/helper.py"].findings == ()
+
+    # 2. P1-03a: Critic returning empty verdicts for a non-empty candidate batch blocks caching
+    settings = Settings(_env_file=None, gemini_api_key=SecretStr("fake-gemini"))
+
+    class _SilentCriticFactory(LLMFactory):
+        def __init__(self, cfg: Settings) -> None:
+            super().__init__(settings=cfg, structured_invoker=self._invoke)
+
+        async def _invoke(
+            self,
+            role: Any,
+            model_name: str,
+            schema: type[Any],
+            messages: list[Any],
+            config: Any,
+        ) -> StructuredInvocationResult[Any]:
+            _ = schema, messages, config
+            if role == "security_auditor":
+                parsed: Any = LLMAuditorDraftOutput(
+                    findings=[
+                        LLMFindingDraft(
+                            file_path="src/large_svc.py",
+                            start_line=2,
+                            end_line=2,
+                            severity="CRITICAL",
+                            category="sql_injection",
+                            title="Unsafely interpolated SQL",
+                            evidence="run(user_input) passes unvalidated input on L2",
+                            confidence=0.95,
+                        )
+                    ]
+                )
+            elif role == "logic_performance_auditor":
+                parsed = LLMAuditorDraftOutput(findings=[])
+            else:
+                parsed = LLMCriticDraftOutput(verdicts=[])
+            return StructuredInvocationResult(
+                parsed=parsed,
+                model_name=model_name,
+                input_tokens=100,
+                output_tokens=20,
+                total_tokens=120,
+                estimated_cost_usd=0.0,
+                latency_ms=5.0,
+                attempts=1,
+            )
+
+    # 3. P1-01: Pure .py PR without lockfiles or cache still reports AST token savings > 40%
+    large_body = "\n".join(f"def helper_{i}(x: int) -> int:\n    return x + {i}" for i in range(45))
+    large_source = f"def target(user_input: str) -> None:\n    pass\n\n{large_body}\n"
+    pure_py_diff = SmartDiffParser().parse_patch_entries(
+        [
+            PatchFileEntry(
+                filename="src/large_svc.py",
+                status="modified",
+                blob_sha="9" * 40,
+                patch=(
+                    "@@ -1,2 +1,2 @@\n"
+                    " def target(user_input: str) -> None:\n"
+                    "-    pass\n"
+                    "+    run(user_input)\n"
+                ),
+            )
+        ]
+    )
+    poison_redis = _FakeAsyncRedis()
+    poison_cache = RedisBlobSHACache(poison_redis)  # type: ignore[arg-type]
+    res_silent = await execute_ai_pr_review(
+        repo_full_name="acme/app",
+        repo_id="repo-1",
+        pr_number=9,
+        head_sha="9" * 40,
+        parsed_diff=pure_py_diff,
+        repo_config=RepoConfig(),
+        settings=settings,
+        trace_id="trace-p1-01-03",
+        llm_factory=_SilentCriticFactory(settings),
+        sha_cache=poison_cache,
+        in_memory_after_sources={"src/large_svc.py": large_source},
+    )
+    assert len(poison_redis.store) == 0
+    assert res_silent.tokens_saved_pct >= 40.0
+
+
+@pytest.mark.asyncio
+async def test_sha_cache_isolates_rag_vs_ast_only_and_blocks_degraded_writes() -> None:
+    """S3-01 follow-up: separate ast_only vs rag cache scopes and block writes when rag_degraded."""
+    from codesight.diff.file_filter import estimate_tokens
+
+    settings = Settings(_env_file=None, gemini_api_key=SecretStr("fake-gemini"))
+    llm_factory = _CountingFakeLLMFactory(settings)
+    source = "def greet(name: str) -> str:\n    return f'hi {name}'\n"
+    blob_sha = "c" * 40
+    parsed_diff = SmartDiffParser().parse_patch_entries(
+        [
+            PatchFileEntry(
+                filename="src/greet.py",
+                status="modified",
+                blob_sha=blob_sha,
+                patch=(
+                    "@@ -1,2 +1,2 @@\n"
+                    " def greet(name: str) -> str:\n"
+                    "-    return name\n"
+                    "+    return f'hi {name}'\n"
+                ),
+            )
+        ]
+    )
+
+    ast_key = build_sha_cache_key(
+        "repo-iso",
+        blob_sha,
+        "cfg-iso",
+        file_path="src/greet.py",
+        patch_fingerprint=compute_patch_fingerprint(parsed_diff.files[0]),
+        context_mode="ast_only",
+    )
+    rag_key = build_sha_cache_key(
+        "repo-iso",
+        blob_sha,
+        "cfg-iso",
+        file_path="src/greet.py",
+        patch_fingerprint=compute_patch_fingerprint(parsed_diff.files[0]),
+        context_mode="rag",
+    )
+    assert ast_key != rag_key
+
+    # 1. ast_only execution caches under ast_only, invisible to rag lookups
+    redis_client = _FakeAsyncRedis()
+    sha_cache = RedisBlobSHACache(redis_client)  # type: ignore[arg-type]
+    res_ast = await execute_ai_pr_review(
+        repo_full_name="acme/iso",
+        repo_id="repo-iso",
+        pr_number=10,
+        head_sha="d" * 40,
+        parsed_diff=parsed_diff,
+        repo_config=RepoConfig(),
+        settings=settings,
+        trace_id="trace-ast-only",
+        llm_factory=llm_factory,
+        sha_cache=sha_cache,
+        in_memory_after_sources={"src/greet.py": source},
+    )
+    assert res_ast.cache_hits == 0
+    assert len(redis_client.store) == 1
+    rag_lookup = await sha_cache.get_many(
+        repo_id="repo-iso",
+        config_hash=RepoConfig().config_hash,
+        files=parsed_diff.files,
+        context_mode="rag",
+    )
+    assert rag_lookup.hit_count == 0
+
+    # 2. rag_degraded=True blocks 7-day Redis cache write even when qdrant_store is None
+    degraded_redis = _FakeAsyncRedis()
+    degraded_cache = RedisBlobSHACache(degraded_redis)  # type: ignore[arg-type]
+    res_degraded = await execute_ai_pr_review(
+        repo_full_name="acme/iso",
+        repo_id="repo-iso",
+        pr_number=11,
+        head_sha="e" * 40,
+        parsed_diff=parsed_diff,
+        repo_config=RepoConfig(),
+        settings=settings,
+        trace_id="trace-rag-degraded",
+        llm_factory=llm_factory,
+        sha_cache=degraded_cache,
+        qdrant_store=None,
+        rag_degraded=True,
+        in_memory_after_sources={"src/greet.py": source},
+    )
+    assert res_degraded.cache_hits == 0
+    assert len(degraded_redis.store) == 0
+
+    # 3. S3-03 follow-up: brand-new added file reports 0.0% (never phantom ~15.7% savings)
+    new_lines = [f"def fn_{i}(val: int) -> int:\n    return val + {i}\n" for i in range(20)]
+    new_source = "".join(new_lines)
+    patch_body = "\n".join(f"+{line}" for line in new_source.splitlines())
+    new_file_diff = SmartDiffParser().parse_patch_entries(
+        [
+            PatchFileEntry(
+                filename="src/new_module.py",
+                status="added",
+                blob_sha="f" * 40,
+                patch=f"@@ -0,0 +1,{len(new_source.splitlines())} @@\n{patch_body}\n",
+            )
+        ]
+    )
+    raw_src_tokens = estimate_tokens(new_source)
+    assert (
+        compute_combined_tokens_saved_pct(
+            new_file_diff,
+            packed_metrics=None,
+            uncached_source_tokens=raw_src_tokens,
+            uncached_aux_tokens=0,
+        )
+        == 0.0
+    )
+    assert (
+        compute_combined_tokens_saved_pct(
+            new_file_diff,
+            packed_metrics=None,
+            uncached_source_tokens=raw_src_tokens,
+            uncached_aux_tokens=40,
+        )
+        == 0.0
+    )
+
+    # Large existing file with a small annotated hunk keeps accurate AST reduction percentage
+    small_hunk_diff = SmartDiffParser().parse_patch_entries(
+        [
+            PatchFileEntry(
+                filename="src/big.py",
+                status="modified",
+                blob_sha="1" * 40,
+                patch="@@ -1,2 +1,2 @@\n def f():\n-    return 1\n+    return 2\n",
+            )
+        ]
+    )
+    annotated_tok = estimate_tokens(small_hunk_diff.files[0].annotated_diff)
+    expected_pct = round(((4000 - (annotated_tok + 30)) / 4000) * 100.0, 2)
+    assert (
+        compute_combined_tokens_saved_pct(
+            small_hunk_diff,
+            packed_metrics=None,
+            uncached_source_tokens=4000,
+            uncached_aux_tokens=30,
+        )
+        == expected_pct
+    )

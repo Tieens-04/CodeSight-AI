@@ -11,7 +11,7 @@ import os
 import random
 import threading
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
-from typing import Any, Final, ParamSpec, TypeVar, cast
+from typing import Any, Final, ParamSpec, Protocol, TypeVar, cast
 
 import httpx
 import redis as redis_sync
@@ -42,7 +42,7 @@ from codesight.core.logging import (
 from codesight.db.session import create_db_engine, create_session_factory
 from codesight.rag.embedder import GeminiEmbedder
 from codesight.rag.qdrant_store import QdrantZeroCodeStore
-from codesight.vcs.github_auth import GitHubAuthConfigError
+from codesight.vcs.github_auth import GitHubAuthConfigError, GitHubAuthProvider
 from codesight.worker.lifecycle import (
     PRReviewLifecycleContext,
     classify_retryable_exception,
@@ -73,6 +73,7 @@ TASK_HARD_TIME_LIMIT_SECONDS: Final[int] = 90
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+_R_co = TypeVar("_R_co", covariant=True)
 _SYSTEM_RNG: Final[random.Random] = random.SystemRandom()
 
 logger = structlog.get_logger("codesight.worker")
@@ -248,22 +249,35 @@ def create_celery_app(settings: Settings | None = None) -> Celery:
     return app
 
 
+class _TypedCeleryTask(Protocol[_P, _R_co]):
+    """Typing protocol exposing Celery runtime task helpers alongside direct call signature."""
+
+    request: Any
+    soft_time_limit: int | None
+    time_limit: int | None
+
+    def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R_co: ...
+    def push_request(self, *args: Any, **kwargs: Any) -> Any: ...
+    def pop_request(self) -> None: ...
+    def retry(self, *args: Any, **kwargs: Any) -> Any: ...
+
+
 def _typed_task(
     app_instance: Celery,
     *,
     name: str,
     soft_time_limit: int | None = None,
     time_limit: int | None = None,
-) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+) -> Callable[[Callable[_P, _R]], _TypedCeleryTask[_P, _R]]:
     task_opts: dict[str, Any] = {"name": name, "base": CodeSightTask}
     if soft_time_limit is not None:
         task_opts["soft_time_limit"] = soft_time_limit
     if time_limit is not None:
         task_opts["time_limit"] = time_limit
 
-    def _decorator(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+    def _decorator(fn: Callable[_P, _R]) -> _TypedCeleryTask[_P, _R]:
         registered = app_instance.task(**task_opts)(fn)
-        return cast(Callable[_P, _R], registered)
+        return cast(_TypedCeleryTask[_P, _R], registered)
 
     return _decorator
 
@@ -330,6 +344,8 @@ class _WorkerAsyncRuntime:
         self._qdrant_key: tuple[str, int, int, str] | None = None
         self._embedder: GeminiEmbedder | None = None
         self._embedder_key_hash: str | None = None
+        self._auth_provider: GitHubAuthProvider | None = None
+        self._auth_key: tuple[str, str, str, str] | None = None
 
     def _reset_fields(self) -> None:
         self._pid = None
@@ -346,6 +362,8 @@ class _WorkerAsyncRuntime:
         self._qdrant_key = None
         self._embedder = None
         self._embedder_key_hash = None
+        self._auth_provider = None
+        self._auth_key = None
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._state_lock:
@@ -474,6 +492,7 @@ class _WorkerAsyncRuntime:
                     settings.redis_url,
                     decode_responses=True,
                     socket_timeout=0.5,
+                    socket_connect_timeout=0.5,
                     max_connections=10,
                 )
                 self._redis_url = settings.redis_url
@@ -491,9 +510,7 @@ class _WorkerAsyncRuntime:
 
             return self._http_client, self._redis_client, self._session_factory
 
-    async def _ensure_rag_pools(
-        self, settings: Settings
-    ) -> tuple[QdrantZeroCodeStore, GeminiEmbedder]:
+    async def _ensure_qdrant_store(self, settings: Settings) -> QdrantZeroCodeStore:
         if self._pool_lock is None:
             self._pool_lock = asyncio.Lock()
 
@@ -512,7 +529,13 @@ class _WorkerAsyncRuntime:
                         pass
                 self._qdrant_store = QdrantZeroCodeStore(settings=settings)
                 self._qdrant_key = q_key
+            return self._qdrant_store
 
+    async def _ensure_gemini_embedder(self, settings: Settings) -> GeminiEmbedder:
+        if self._pool_lock is None:
+            self._pool_lock = asyncio.Lock()
+
+        async with self._pool_lock:
             raw_gemini = (
                 settings.gemini_api_key.get_secret_value().strip()
                 if settings.gemini_api_key is not None
@@ -527,8 +550,26 @@ class _WorkerAsyncRuntime:
                         pass
                 self._embedder = GeminiEmbedder(settings=settings)
                 self._embedder_key_hash = key_hash
+            return self._embedder
 
-            return self._qdrant_store, self._embedder
+    async def _ensure_rag_pools(
+        self, settings: Settings
+    ) -> tuple[QdrantZeroCodeStore, GeminiEmbedder]:
+        store = await self._ensure_qdrant_store(settings)
+        embedder = await self._ensure_gemini_embedder(settings)
+        return store, embedder
+
+    async def _ensure_pr_rag_pools(
+        self, settings: Settings
+    ) -> tuple[QdrantZeroCodeStore | None, GeminiEmbedder | None]:
+        """Resolve Qdrant store independently of GEMINI_API_KEY and return None when unindexed."""
+        store = await self._ensure_qdrant_store(settings)
+        if not await store.client.collection_exists(settings.qdrant_collection_name):
+            return None, None
+        embedder = (
+            await self._ensure_gemini_embedder(settings) if settings.has_gemini_api_key else None
+        )
+        return store, embedder
 
     async def _aclose_pools(self) -> None:
         if self._embedder is not None:
@@ -567,6 +608,8 @@ class _WorkerAsyncRuntime:
             self._db_engine = None
             self._session_factory = None
             self._db_dsn = None
+        self._auth_provider = None
+        self._auth_key = None
 
     def shutdown(self) -> None:
         with self._state_lock:
@@ -638,6 +681,37 @@ class _WorkerAsyncRuntime:
                 error_type=type(exc).__name__,
             )
 
+    async def _ensure_auth_provider(
+        self,
+        settings: Settings,
+        *,
+        http_client: httpx.AsyncClient,
+        redis_client: redis_async.Redis,
+    ) -> GitHubAuthProvider:
+        app_id = (settings.github_app_id or "").strip()
+        priv_raw = (
+            settings.github_private_key.get_secret_value()
+            if settings.github_private_key is not None
+            else ""
+        )
+        tok_raw = (
+            settings.github_token.get_secret_value() if settings.github_token is not None else ""
+        )
+        key_fp = (
+            app_id,
+            hashlib.sha256(priv_raw.encode()).hexdigest(),
+            hashlib.sha256(tok_raw.encode()).hexdigest(),
+            settings.redis_url,
+        )
+        if self._auth_provider is None or self._auth_key != key_fp:
+            self._auth_provider = GitHubAuthProvider(
+                settings,
+                redis_client=redis_client,
+                http_client=http_client,
+            )
+            self._auth_key = key_fp
+        return self._auth_provider
+
     def run_pr_webhook_task_sync(
         self,
         payload: Mapping[str, Any],
@@ -654,17 +728,23 @@ class _WorkerAsyncRuntime:
                 http_client, redis_client, session_factory = await self._ensure_pools(
                     active_settings
                 )
+                auth_provider = await self._ensure_auth_provider(
+                    active_settings,
+                    http_client=http_client,
+                    redis_client=redis_client,
+                )
                 store: QdrantZeroCodeStore | None = None
                 embedder: GeminiEmbedder | None = None
-                if active_settings.has_gemini_api_key:
-                    try:
-                        store, embedder = await self._ensure_rag_pools(active_settings)
-                    except Exception as rag_exc:
-                        logger.warning(
-                            "worker_pr_rag_pools_degraded",
-                            trace_id=get_trace_id() or "-",
-                            error_type=type(rag_exc).__name__,
-                        )
+                rag_degraded = False
+                try:
+                    store, embedder = await self._ensure_pr_rag_pools(active_settings)
+                except Exception as rag_exc:
+                    rag_degraded = True
+                    logger.warning(
+                        "worker_pr_rag_pools_degraded",
+                        trace_id=get_trace_id() or "-",
+                        error_type=type(rag_exc).__name__,
+                    )
                 return await run_pr_webhook_task(
                     payload,
                     settings=active_settings,
@@ -673,6 +753,8 @@ class _WorkerAsyncRuntime:
                     redis_client=redis_client,
                     qdrant_store=store,
                     embedder=embedder,
+                    rag_degraded=rag_degraded,
+                    auth_provider=auth_provider,
                     is_final_attempt=is_final_attempt,
                 )
             return await run_pr_webhook_task(
@@ -736,17 +818,19 @@ async def run_pr_webhook_task(
     redis_client: redis_async.Redis | None = None,
     qdrant_store: QdrantZeroCodeStore | None = None,
     embedder: GeminiEmbedder | None = None,
+    rag_degraded: bool = False,
     llm_factory: LLMFactory | None = None,
+    auth_provider: GitHubAuthProvider | None = None,
     api_base_url: str = "https://api.github.com",
     is_final_attempt: bool = False,
 ) -> dict[str, str]:
-    """Execute Sprint 3 AI PR review when Gemini credentials exist, else Week 1 runner."""
+    """Execute Sprint 3 AI PR review when active LLM credentials exist, else Week 1 runner."""
     active_settings = settings if settings is not None else get_settings()
     coords = extract_pr_coords(payload)
     repo_full_name = payload.get("repo_full_name")
     has_repo_slug = isinstance(repo_full_name, str) and bool(repo_full_name.strip())
     if coords is not None and has_repo_slug and has_github_credentials(active_settings):
-        if active_settings.has_gemini_api_key or llm_factory is not None:
+        if active_settings.has_active_llm_api_key or llm_factory is not None:
             sprint3_runner = Sprint3PRReviewRunner(
                 settings=active_settings,
                 http_client=http_client,
@@ -754,7 +838,9 @@ async def run_pr_webhook_task(
                 redis_client=redis_client,
                 qdrant_store=qdrant_store,
                 embedder=embedder,
+                rag_degraded=rag_degraded,
                 llm_factory=llm_factory,
+                auth_provider=auth_provider,
                 api_base_url=api_base_url,
             )
             return await sprint3_runner.execute(payload, is_final_attempt=is_final_attempt)
@@ -763,6 +849,7 @@ async def run_pr_webhook_task(
             http_client=http_client,
             session_factory=session_factory,
             redis_client=redis_client,
+            auth_provider=auth_provider,
             api_base_url=api_base_url,
         )
         return await runner.execute(payload, is_final_attempt=is_final_attempt)
@@ -784,7 +871,15 @@ async def run_pr_webhook_task(
     )
 
 
-@_typed_task(celery_app, name="codesight.webhook.handle_pr_event")
+_TASK_SETTINGS = get_settings()
+
+
+@_typed_task(
+    celery_app,
+    name="codesight.webhook.handle_pr_event",
+    soft_time_limit=_TASK_SETTINGS.pr_task_soft_time_limit_seconds,
+    time_limit=_TASK_SETTINGS.pr_task_hard_time_limit_seconds,
+)
 def handle_pr_event(payload: dict[str, Any]) -> dict[str, str]:
     """Handle pull_request webhook events through the Day 3-6 Supersede + Review spine."""
     trace_id = get_trace_id() or "-"
@@ -843,7 +938,7 @@ def _dispatch_push_task(task_obj: Any, payload: dict[str, Any]) -> dict[str, str
     return {"status": "accepted", "trace_id": trace_id}
 
 
-_PUSH_TASK_SETTINGS = get_settings()
+_PUSH_TASK_SETTINGS = _TASK_SETTINGS
 
 
 @_typed_task(
@@ -866,3 +961,32 @@ def handle_push_event(payload: dict[str, Any]) -> dict[str, str]:
 def sync_default_branch(payload: dict[str, Any]) -> dict[str, str]:
     """Named Celery entrypoint for incremental default-branch Qdrant synchronization."""
     return _dispatch_push_task(sync_default_branch, payload)
+
+
+__all__ = [
+    "MAX_TASK_RETRIES",
+    "RETRY_BASE_SECONDS",
+    "RETRY_CAP_SECONDS",
+    "TASK_HARD_TIME_LIMIT_SECONDS",
+    "TASK_SOFT_TIME_LIMIT_SECONDS",
+    "CodeSightTask",
+    "PRReviewLifecycleContext",
+    "celery_app",
+    "classify_retryable_exception",
+    "compute_retry_countdown",
+    "create_celery_app",
+    "execute_pr_review_lifecycle",
+    "handle_pr_event",
+    "handle_push_event",
+    "inject_trace_id_header",
+    "is_pr_event_superseded",
+    "on_task_postrun",
+    "on_task_prerun",
+    "on_worker_process_init",
+    "on_worker_process_shutdown",
+    "ping",
+    "redis_async",
+    "redis_sync",
+    "run_pr_webhook_task",
+    "sync_default_branch",
+]

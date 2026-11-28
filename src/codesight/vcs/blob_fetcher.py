@@ -231,6 +231,10 @@ def slice_decoded_lines(
     eff_end = min(max(eff_start, end_line), total)
     selected = lines[eff_start - 1 : eff_end]
     raw_content = "\n".join(selected)
+    # Preserve the trailing newline when the slice ends on an empty line so line-preserving
+    # consumers (e.g. splice_source_lines) count the exact same number of lines as Git.
+    if selected and selected[-1] == "":
+        raw_content = f"{raw_content}\n"
     annotated = "\n".join(f"L{idx}: {line}" for idx, line in enumerate(selected, start=eff_start))
     return eff_start, eff_end, raw_content, annotated
 
@@ -543,6 +547,19 @@ class GitHubBlobFetcher:
                     if attempt == 0:
                         stream_body = None
                         continue
+                if (
+                    status_code in {401, 403}
+                    and not is_rate_limited_403(resp_headers)
+                    and self._allow_public_fallback
+                    and "Authorization" in active_headers
+                    and attempt == 0
+                ):
+                    public_headers = _public_github_headers()
+                    async with refresh_lock:
+                        headers_by_slug[slug] = public_headers
+                    active_headers = public_headers
+                    stream_body = None
+                    continue
                 break
 
             if status_code == 404:

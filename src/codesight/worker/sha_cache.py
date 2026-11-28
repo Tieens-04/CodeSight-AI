@@ -8,7 +8,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import redis.asyncio as redis_async
 import redis.exceptions
@@ -19,9 +19,14 @@ from codesight.agents.schemas import VerifiedFinding
 from codesight.diff.file_filter import estimate_tokens, normalize_diff_path
 from codesight.diff.models import FilterMetrics, ParsedFileDiff, ParsedPullRequestDiff
 
+if TYPE_CHECKING:
+    from codesight.rag.token_packer import TokenBudgetMetrics
+
 DEFAULT_SHA_CACHE_TTL_SECONDS: Final[int] = 604_800  # 7 days
 SHA_CACHE_KEY_PREFIX: Final[str] = "file_review"
 _FULL_BLOB_SHA_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+
+type SHACacheContextMode = Literal["rag", "ast_only"]
 
 logger = structlog.get_logger("codesight.worker.sha_cache")
 
@@ -34,9 +39,11 @@ def is_full_blob_sha(raw: str | None) -> bool:
 
 
 def compute_patch_fingerprint(parsed_file: ParsedFileDiff) -> str:
-    """Compute a zero-code SHA-256 fingerprint over hunk coordinates and diff lines."""
+    """Compute a zero-code SHA-256 fingerprint over path, change type, and hunk diff lines."""
     hasher = hashlib.sha256()
-    hasher.update(parsed_file.change_type.encode("utf-8"))
+    norm_path = normalize_diff_path(parsed_file.file_path).rstrip("/") or parsed_file.file_path
+    norm_old = normalize_diff_path(parsed_file.old_path).rstrip("/") if parsed_file.old_path else ""
+    hasher.update(f"{norm_path}\0{norm_old}\0{parsed_file.change_type}\n".encode())
     for hunk in parsed_file.hunks:
         header = f"|{hunk.old_start},{hunk.old_count},{hunk.new_start},{hunk.new_count}\n"
         hasher.update(header.encode("utf-8"))
@@ -55,12 +62,31 @@ def _validate_key_segment(raw: str, *, name: str) -> str:
     return cleaned
 
 
-def build_sha_cache_key(repo_id: str, blob_sha: str, config_hash: str) -> str:
-    """Build deterministic Redis SHA cache key `file_review:{repo_id}:{blob_sha}:{config_hash}`."""
+def build_sha_cache_key(
+    repo_id: str,
+    blob_sha: str,
+    config_hash: str,
+    *,
+    file_path: str | None = None,
+    patch_fingerprint: str | None = None,
+    context_mode: SHACacheContextMode = "ast_only",
+) -> str:
+    """Build deterministic Redis SHA cache key scoped by repo, blob, config, and context mode."""
     clean_repo = _validate_key_segment(repo_id, name="repo_id")
     clean_sha = _validate_key_segment(blob_sha, name="blob_sha").lower()
     clean_cfg = _validate_key_segment(config_hash, name="config_hash").lower()
-    return f"{SHA_CACHE_KEY_PREFIX}:{clean_repo}:{clean_sha}:{clean_cfg}"
+    base = f"{SHA_CACHE_KEY_PREFIX}:{clean_repo}:{clean_sha}:{clean_cfg}"
+    if file_path is None and patch_fingerprint is None and context_mode == "ast_only":
+        return base
+    norm_path = normalize_diff_path(file_path or "").rstrip("/")
+    clean_fp = (patch_fingerprint or "").strip().lower()
+    scope_seed = (
+        f"{norm_path}\0{clean_fp}"
+        if context_mode == "ast_only"
+        else f"{norm_path}\0{clean_fp}\0{context_mode}"
+    )
+    scope_digest = hashlib.sha256(scope_seed.encode()).hexdigest()[:16]
+    return f"{base}:{scope_digest}"
 
 
 class CachedFileReview(BaseModel):
@@ -72,6 +98,7 @@ class CachedFileReview(BaseModel):
     blob_sha: str = Field(min_length=1)
     config_hash: str = Field(min_length=1)
     patch_fingerprint: str | None = None
+    context_mode: SHACacheContextMode = "ast_only"
     findings: tuple[VerifiedFinding, ...] = ()
     net_delta_cc: int = 0
     high_cc_count: int = Field(default=0, ge=0)
@@ -148,6 +175,7 @@ class RedisBlobSHACache:
         repo_id: str,
         config_hash: str,
         files: Sequence[ParsedFileDiff],
+        context_mode: SHACacheContextMode = "ast_only",
     ) -> SHACacheLookupResult:
         """Fetch cached file reviews in a single Redis MGET round-trip (< 10ms typical)."""
         started = time.perf_counter()
@@ -165,7 +193,14 @@ class RedisBlobSHACache:
                 continue
             try:
                 assert pf.blob_sha is not None
-                key = build_sha_cache_key(repo_id, pf.blob_sha, config_hash)
+                key = build_sha_cache_key(
+                    repo_id,
+                    pf.blob_sha,
+                    config_hash,
+                    file_path=pf.file_path,
+                    patch_fingerprint=compute_patch_fingerprint(pf),
+                    context_mode=context_mode,
+                )
             except ValueError:
                 continue
             lookup_targets.append((idx, pf, key))
@@ -215,6 +250,7 @@ class RedisBlobSHACache:
             if (
                 entry.blob_sha.strip().lower() != expected_sha
                 or entry.config_hash.lower() != config_hash.strip().lower()
+                or entry.context_mode != context_mode
             ):
                 continue
             if entry.patch_fingerprint is not None and (
@@ -260,6 +296,7 @@ class RedisBlobSHACache:
         repo_id: str,
         config_hash: str,
         entries: Sequence[CachedFileReview],
+        context_mode: SHACacheContextMode | None = None,
     ) -> int:
         """Persist file-level review caches via a single Redis pipeline SETEX batch."""
         if not entries:
@@ -269,11 +306,24 @@ class RedisBlobSHACache:
         for entry in entries:
             if not is_full_blob_sha(entry.blob_sha):
                 continue
+            effective_mode = context_mode if context_mode is not None else entry.context_mode
+            stored_entry = (
+                entry
+                if entry.context_mode == effective_mode
+                else entry.model_copy(update={"context_mode": effective_mode})
+            )
             try:
-                key = build_sha_cache_key(repo_id, entry.blob_sha, config_hash)
+                key = build_sha_cache_key(
+                    repo_id,
+                    stored_entry.blob_sha,
+                    config_hash,
+                    file_path=stored_entry.file_path,
+                    patch_fingerprint=stored_entry.patch_fingerprint,
+                    context_mode=effective_mode,
+                )
             except ValueError:
                 continue
-            pairs.append((key, entry.model_dump_json()))
+            pairs.append((key, stored_entry.model_dump_json()))
 
         if not pairs:
             return 0
@@ -281,7 +331,7 @@ class RedisBlobSHACache:
         try:
             async with self._redis.pipeline(transaction=False) as pipe:
                 for key, payload_json in pairs:
-                    pipe.setex(key, self._ttl_seconds, payload_json)
+                    pipe.set(key, payload_json, ex=self._ttl_seconds)
                 await pipe.execute()
             return len(pairs)
         except (redis.exceptions.RedisError, TimeoutError, OSError) as exc:
@@ -343,25 +393,63 @@ def build_reduced_parsed_diff(
 def compute_combined_tokens_saved_pct(
     parsed_diff: ParsedPullRequestDiff,
     *,
-    cached_files: Sequence[ParsedFileDiff],
+    cached_files: Sequence[ParsedFileDiff] = (),
+    packed_metrics: TokenBudgetMetrics | None = None,
+    uncached_source_tokens: int = 0,
+    uncached_aux_tokens: int = 0,
 ) -> float:
-    """Compute combined token reduction across noise filtering and Redis SHA cache hits."""
-    raw_tokens = parsed_diff.metrics.raw_estimated_tokens
-    if raw_tokens <= 0:
-        return 0.0
+    """Compute combined token reduction across noise filter, SHA cache, and AST/RAG slicing."""
     total_kept_annotated = sum(
         estimate_tokens(pf.annotated_diff) for pf in parsed_diff.files if pf.annotated_diff
     )
     cached_annotated = sum(
         estimate_tokens(pf.annotated_diff) for pf in cached_files if pf.annotated_diff
     )
+    uncached_annotated = max(0, total_kept_annotated - cached_annotated)
+    raw_tokens = parsed_diff.metrics.raw_estimated_tokens
+    if raw_tokens <= 0 and (packed_metrics is None or packed_metrics.baseline_tokens <= 0):
+        if uncached_source_tokens <= 0 and uncached_annotated <= 0:
+            return 0.0
     cached_raw_share = (
         parsed_diff.metrics.kept_estimated_tokens * (cached_annotated / total_kept_annotated)
         if total_kept_annotated > 0
         else 0.0
     )
+    noise_tokens = float(parsed_diff.metrics.saved_estimated_tokens)
+
+    if packed_metrics is not None:
+        uncached_diff_tokens = max(0, packed_metrics.diff_tokens)
+        packed_file_baseline = max(
+            0, packed_metrics.baseline_tokens - packed_metrics.skipped_noise_tokens
+        )
+        uncached_baseline = float(
+            max(uncached_diff_tokens, packed_file_baseline, uncached_source_tokens)
+        )
+        total_baseline = noise_tokens + cached_raw_share + uncached_baseline
+        if total_baseline <= 0:
+            return 0.0
+        codesight_uncached = float(max(0, packed_metrics.codesight_tokens))
+        total_saved = max(0.0, min(total_baseline, total_baseline - codesight_uncached))
+        return round((total_saved / total_baseline) * 100.0, 2)
+
+    if uncached_source_tokens > 0 or (uncached_annotated > 0 and uncached_aux_tokens > 0):
+        uncached_diff_f = float(uncached_annotated)
+        uncached_baseline_f = max(uncached_diff_f, float(max(0, uncached_source_tokens)))
+        total_baseline = noise_tokens + cached_raw_share + uncached_baseline_f
+        if total_baseline <= 0:
+            return 0.0
+        codesight_uncached = (
+            uncached_diff_f + float(max(0, uncached_aux_tokens))
+            if uncached_diff_f > 0 or uncached_aux_tokens > 0
+            else 0.0
+        )
+        total_saved = max(0.0, min(total_baseline, total_baseline - codesight_uncached))
+        return round((total_saved / total_baseline) * 100.0, 2)
+
+    if raw_tokens <= 0:
+        return 0.0
     total_saved = min(
         float(raw_tokens),
-        float(parsed_diff.metrics.saved_estimated_tokens) + cached_raw_share,
+        noise_tokens + cached_raw_share,
     )
     return round((total_saved / raw_tokens) * 100.0, 2)

@@ -855,6 +855,31 @@ class LangfuseTraceSession:
             )
         return self._telemetry_status
 
+    def abort_and_close(self) -> None:
+        """Dispose isolated TracerProvider and cached Langfuse client off the event loop."""
+        if self._closed:
+            return
+        self._closed = True
+        client = self._client
+        pub_key = self._public_key
+        if pub_key is not None and self._isolated:
+            with _CLIENT_CACHE_LOCK:
+                LangfuseResourceManager._instances.pop(pub_key, None)
+        if client is None or not self._isolated:
+            return
+
+        def _shutdown_in_background() -> None:
+            try:
+                client.shutdown()
+            except Exception as exc:
+                logger.warning("langfuse_abort_shutdown_failed", error_type=type(exc).__name__)
+
+        threading.Thread(
+            target=_shutdown_in_background,
+            name="codesight-langfuse-abort",
+            daemon=True,
+        ).start()
+
     async def aflush_and_close(self, *, timeout_seconds: float = 2.0) -> TelemetryStatus:
         """Flush pending Langfuse spans off the event loop with a hard timeout."""
         if self._closed or self._client is None:

@@ -30,6 +30,12 @@ dependencies = [
     "uvicorn[standard]>=0.32",
 ]
 
+[project.optional-dependencies]
+providers = [
+    "langchain-anthropic>=0.3",
+    "langchain-openai>=0.3",
+]
+
 [project.scripts]
 codesight = "codesight.cli.main:app"
 
@@ -66,7 +72,7 @@ plugins = ["pydantic.mypy"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["asyncpg.*", "celery.*"]
+module = ["asyncpg.*", "billiard.*", "celery.*", "grpc.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
