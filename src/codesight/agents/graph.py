@@ -782,6 +782,7 @@ async def run_pr_review_graph(
     telemetry_flush_timeout_seconds: float = 2.0,
 ) -> PRReviewState:
     """Execute the full in-memory LangGraph PR review pipeline on a ParsedPullRequestDiff."""
+    llm_factory.validate_model_configuration()
     cfg = graph_config if graph_config is not None else ReviewGraphConfig()
     effective_settings = settings if settings is not None else llm_factory.settings
     raw_trace = trace_id if trace_id is not None else get_trace_id()

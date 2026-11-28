@@ -8,7 +8,13 @@ from urllib.parse import quote_plus
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_OPENAI_REASONING_MODEL_RE: Final[re.Pattern[str]] = re.compile(r"^o[134](?:$|-)")
 _OPENAI_MODEL_FAMILY_RE: Final[re.Pattern[str]] = re.compile(r"^(?:gpt-|chatgpt-|o[134](?:$|-))")
+
+
+def is_openai_reasoning_model(model_name: str) -> bool:
+    """Return True for OpenAI o-series reasoning models that reject `temperature`."""
+    return bool(_OPENAI_REASONING_MODEL_RE.match(model_name.strip().lower()))
 
 
 def detect_model_provider_family(

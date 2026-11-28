@@ -1,6 +1,6 @@
 # Các lỗi phát hiện và khắc phục khi review Sprint 3
 
-Báo cáo tổng kết review toàn bộ codebase trước Sprint 4 (CA-17 đến CA-22, baseline `main` tại `fe9f874`), khắc phục trên nhánh `feat/ca-22-sprint3-remediation`. Vòng review ghi nhận **15 vấn đề** (**6 P1**, **6 P2**, **3 P3**) và đã được xử lý qua **7 commit nguyên tử**.
+Báo cáo tổng kết review toàn bộ codebase trước Sprint 4 (CA-17 đến CA-22, baseline `main` tại `fe9f874`), khắc phục trên nhánh `feat/ca-22-sprint3-remediation`. Vòng review ghi nhận **15 vấn đề** (**6 P1**, **6 P2**, **3 P3**) và đã được xử lý qua **8 commit nguyên tử**.
 
 ## P1 — Lỗi nghiêm trọng ảnh hưởng đúng đắn pipeline, bảo mật & CLI
 
@@ -25,9 +25,9 @@ Báo cáo tổng kết review toàn bộ codebase trước Sprint 4 (CA-17 đế
 - **Commit:** `a77fee4` & Commit 7 ([github_pr_client.py](../src/codesight/vcs/github_pr_client.py), [blob_fetcher.py](../src/codesight/vcs/blob_fetcher.py), [review.py](../src/codesight/cli/commands/review.py))
 
 ### S3-05 (`P1-05`) · CA-19 · Hỗ trợ multi-provider (OpenAI / Anthropic) chưa hoàn chỉnh ở dependency và config
-- **Hiện tượng:** Thiếu `langchain-openai` / `langchain-anthropic` trong dependency optional và Docker image; `Settings` chưa khai báo `openai_api_key`, `anthropic_api_key`, `has_active_llm_api_key`, whitelist `ALLOWED_GEMINI_AUDITOR_MODELS`, hay kiểm tra xung đột họ model khi chuyển sang `openai`/`anthropic`.
-- **Cách sửa:** Khai báo extra `providers` trong `pyproject.toml`, khóa trong `uv.lock`, cài `--extra providers` trong `Dockerfile`, cập nhật `.env.example`, bổ sung kiểm tra provider key, whitelist model Gemini, và chặn fail-fast model chéo họ (`detect_model_provider_family`) trong `Settings` + `LLMFactory` + `celery_app.py`.
-- **Commit:** `318d486` & Commit 7 ([pyproject.toml](../pyproject.toml), [Dockerfile](../Dockerfile), [config.py](../src/codesight/core/config.py), [llm_factory.py](../src/codesight/agents/llm_factory.py))
+- **Hiện tượng:** Thiếu `langchain-openai` / `langchain-anthropic` trong dependency optional và Docker image; `Settings` chưa khai báo `openai_api_key`, `anthropic_api_key`, `has_active_llm_api_key`, whitelist `ALLOWED_GEMINI_AUDITOR_MODELS`, hay kiểm tra xung đột họ model khi chuyển sang `openai`/`anthropic`; model reasoning OpenAI (`o1`/`o3`/`o4`) bị gửi kèm `temperature=0.0` và `LLMFactory.__init__` chưa validate chéo họ sớm.
+- **Cách sửa:** Khai báo extra `providers` trong `pyproject.toml`, khóa trong `uv.lock`, cài `--extra providers` trong `Dockerfile`, cập nhật `.env.example`, bổ sung kiểm tra provider key, whitelist model Gemini, chặn fail-fast model chéo họ (`detect_model_provider_family`) trong `Settings` + `LLMFactory.validate_model_configuration()` (gọi pre-flight đầu `run_pr_review_graph`) + `celery_app.py`, và bỏ `temperature` cho model OpenAI `o1`/`o3`/`o4` (`is_openai_reasoning_model`).
+- **Commit:** `318d486`, `5040094` & Commit 8 ([pyproject.toml](../pyproject.toml), [Dockerfile](../Dockerfile), [config.py](../src/codesight/core/config.py), [llm_factory.py](../src/codesight/agents/llm_factory.py))
 
 ### S3-06 (`P1-06`) · CA-21/CA-22 · Nguy cơ publish trùng khi retry worker và thiếu timeout kết nối Redis
 - **Hiện tượng:** Worker có thể gửi lại review lên GitHub cùng `(repo_id, pr_number, head_sha, delivery_id)` khi retry; `fetch_pull_request_diff` và `_fetch_blob_shas_safe` chạy tuần tự; các điểm `redis.from_url` chưa đặt `socket_connect_timeout`.
@@ -53,8 +53,8 @@ Báo cáo tổng kết review toàn bộ codebase trước Sprint 4 (CA-17 đế
 
 ### S3-10 (`P2-04`) · CA-21 · Rò rỉ `TracerProvider` Langfuse khi LangGraph bị `CancelledError`
 - **Hiện tượng:** Khi tác vụ review bị hủy giữa chừng (`asyncio.CancelledError`), phiên `LangfuseTraceSession` không đóng/dọn dẹp non-blocking ngay tại nhánh hủy.
-- **Cách sửa:** Bổ sung `LangfuseTraceSession.abort_and_close()` và gọi dọn tài nguyên khi bắt `CancelledError` trong `run_pr_review_graph`.
-- **Commit:** `318d486` ([observability.py](../src/codesight/core/observability.py), [graph.py](../src/codesight/agents/graph.py))
+- **Cách sửa:** Bổ sung `LangfuseTraceSession.abort_and_close()` (đẩy `client.shutdown()` ở chế độ cô lập sang daemon thread nền để không chặn event loop) và gọi dọn tài nguyên khi bắt `CancelledError` trong `run_pr_review_graph`.
+- **Commit:** `318d486` & Commit 8 ([observability.py](../src/codesight/core/observability.py), [graph.py](../src/codesight/agents/graph.py))
 
 ### S3-11 (`P2-05`) · CA-22 · Time limit task PR review bằng `ping` (`60s`/`90s`) quá chật
 - **Hiện tượng:** Task `handle_pr_event` dùng chung ngưỡng global `60s`/`90s`, dễ bị ngắt sớm khi PR lớn có nhiều batch LLM hoặc độ trễ mạng cao.
@@ -72,10 +72,10 @@ Báo cáo tổng kết review toàn bộ codebase trước Sprint 4 (CA-17 đế
 - **Hiện tượng:** `pytest` thu nhầm class `TestCompanionReport` vì tên bắt đầu bằng `Test*`, và nhánh tính token saving cần xử lý thống nhất với `after_sources`.
 - **Cách sửa:** Gắn `__test__ = False` trên `TestCompanionReport` (`44a9439`) và hợp nhất công thức `after_sources` vào `compute_combined_tokens_saved_pct` (`dde968f`).
 
-### S3-14 (`P3-02`) · CA-6/CA-9 · 8 test `@pytest.mark.integration` nằm trong `tests/unit/`
-- **Hiện tượng:** `tests/unit/test_supersede_lock.py` (2 test Redis live) và `tests/unit/test_webhook_hmac.py` (6 test PostgreSQL/Redis live) chứa test integration thực, khiến chạy unit thuần phụ thuộc Docker; đồng thời `test_incremental_branch_sync.py` dùng slug cố định dễ xung đột Redis lock giữa các lần chạy.
-- **Cách sửa:** Tách 8 test integration sang [test_supersede_lock_redis.py](../tests/integration/test_supersede_lock_redis.py) và [test_webhook_gateway_db.py](../tests/integration/test_webhook_gateway_db.py), và ngẫu nhiên hóa slug + dọn `AsyncRepoIndexLock.lock_key(...)` trong `finally` ở [test_incremental_branch_sync.py](../tests/integration/test_incremental_branch_sync.py).
-- **Commit:** Commit 6
+### S3-14 (`P3-02`) · CA-6/CA-9 · 8 test `@pytest.mark.integration` nằm trong `tests/unit/` & vòng lặp Circular Import
+- **Hiện tượng:** `tests/unit/test_supersede_lock.py` (2 test Redis live) và `tests/unit/test_webhook_hmac.py` (6 test PostgreSQL/Redis live) chứa test integration thực, khiến chạy unit thuần phụ thuộc Docker; `test_incremental_branch_sync.py` dùng slug cố định dễ xung đột Redis lock giữa các lần chạy; đồng thời khi chạy đơn lẻ một số test hoặc `evals/run_m2_eval.py` bị `ImportError` vòng lặp qua `agents/__init__.py` và `rag/doc_chunker.py -> config_reader/repo_config.py`.
+- **Cách sửa:** Tách 8 test integration sang [test_supersede_lock_redis.py](../tests/integration/test_supersede_lock_redis.py) và [test_webhook_gateway_db.py](../tests/integration/test_webhook_gateway_db.py), ngẫu nhiên hóa slug + dọn `AsyncRepoIndexLock.lock_key(...)` trong `finally` ở [test_incremental_branch_sync.py](../tests/integration/test_incremental_branch_sync.py), tách `NoAliasSafeLoader` sang [yaml_loader.py](../src/codesight/core/yaml_loader.py), chuyển [agents/\_\_init\_\_.py](../src/codesight/agents/__init__.py) sang PEP 562 lazy `__getattr__`, và khóa hồi quy bằng [test_module_imports_no_cycles.py](../tests/unit/test_module_imports_no_cycles.py).
+- **Commit:** `753604e` & Commit 8
 
 ### S3-15 (`P3-03`) · CA-12/CA-22 · Lọc thiếu thư mục `alembic/versions` và log nhầm `webhook_pr_stub_received`
 - **Hiện tượng:** `FileFilter` chưa bỏ qua file migration dưới `alembic/versions/**`; `execute_pr_review_lifecycle` vẫn ghi log `webhook_pr_stub_received` dù chạy với `review_fn`/`publish_fn` thật.
@@ -84,12 +84,12 @@ Báo cáo tổng kết review toàn bộ codebase trước Sprint 4 (CA-17 đế
 ## Kết quả kiểm tra cuối cùng trên nhánh `feat/ca-22-sprint3-remediation`
 
 1. `uv run ruff check .` — **PASS** (`All checks passed!`)
-2. `uv run ruff format --check .` — **PASS** (`145 files already formatted`)
-3. `uv run mypy src tests evals alembic` — **PASS** (`Success: no issues found in 132 source files`)
+2. `uv run ruff format --check .` — **PASS** (`147 files already formatted`)
+3. `uv run mypy src tests evals alembic` — **PASS** (`Success: no issues found in 134 source files`)
 4. `zerocode-ast-rag/scripts/audit_qdrant_zerocode.py --self-test` — **PASS** (`clean allowlist + 4 NFR-3 leak/canary detections + pagination + strict input guards`)
 5. `github-diff-suggestion-guard/scripts/validate_diff_and_payload.py --self-test` — **PASS** (`5/5 edge cases verified`)
-6. `uv run pytest -k "not live_gemini and not opt_in_live" --cov=src --cov-fail-under=80` — **PASS** (**596 passed, 7 deselected** trong `294.89s`, branch coverage **89.82%** `>= 80%`, 0 pytest warning từ mã nguồn dự án)
-7. `uv run pytest -m integration -k "not live_gemini and not opt_in_live" -v` — **PASS** (**21 passed, 582 deselected** trong `122.36s` trên PostgreSQL `5433`, Redis `6381`, Qdrant `6333-6334`)
+6. `uv run pytest -k "not live_gemini and not opt_in_live" --cov=src --cov-fail-under=80` — **PASS** (**608 passed, 7 deselected** trong `262.91s`, branch coverage **89.81%** `>= 80%`, 0 pytest warning từ mã nguồn dự án)
+7. `uv run pytest -m integration -k "not live_gemini and not opt_in_live" -v` — **PASS** (**21 passed, 594 deselected** trong `117.80s` trên PostgreSQL `5433`, Redis `6381`, Qdrant `6333-6334`)
 8. `codesight-jira-workflow/scripts/preclose_audit.py --ticket CA-22` — **`[PASS]`** (`ruff`, `ruff-format`, `mypy`, `pytest -k "not live_gemini and not opt_in_live" --cov=src --cov-fail-under=80`, nhánh Git và cổng Docker an toàn đều đạt; có cờ `--include-live-gemini` khi cần chạy test gọi API ngoài)
 
 > **Ghi chú minh bạch về bài test live Gemini (`test_ca18_*`, `test_ca19_*`):** Trong các lượt chạy gọi thẳng Google Gemini API bên ngoài (`gemini-3.1-flash-lite`), `test_ca19_live_gemini_parallel_auditors_under_10s` xác nhận hai auditor chạy song song và phát hiện đủ 4 finding, nhưng độ trễ API ngoài đạt `10.44s–10.61s` (`> 10.0s`) và một lượt chạy `preclose_audit` ghi nhận lỗi tạm thời `503 UNAVAILABLE` từ Google API trên `test_ca18_*`/`test_ca19_*`. Toàn bộ assertion `<= 10.0s` được giữ nguyên không nới lỏng; đồng thời `preclose_audit.py` được cấu hình mặc định deterministic (`-k "not live_gemini and not opt_in_live"`) giống cổng CI nội bộ để tránh phụ thuộc hạ tầng API ngoài khi đóng ticket.

@@ -22,6 +22,7 @@ from codesight.core.errors import (
     is_rate_limited_403,
     parse_retry_after_header,
 )
+from codesight.core.yaml_loader import NoAliasSafeLoader
 from codesight.diff.file_filter import compile_posix_glob
 from codesight.vcs._http import REDIRECT_STATUSES, origin_tuple, resolve_same_origin_redirect
 from codesight.vcs.github_auth import (
@@ -122,13 +123,7 @@ class RepoConfig(BaseModel):
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
-class _NoAliasSafeLoader(yaml.SafeLoader):
-    """YAML SafeLoader rejecting anchors/aliases to prevent Billion Laughs expansion DoS."""
-
-    def compose_node(self, parent: yaml.Node | None, index: Any) -> yaml.Node | None:
-        if self.check_event(yaml.AliasEvent):
-            raise yaml.YAMLError("YAML aliases are disabled for security.")
-        return super().compose_node(parent, index)
+_NoAliasSafeLoader = NoAliasSafeLoader
 
 
 def parse_repo_config_yaml(

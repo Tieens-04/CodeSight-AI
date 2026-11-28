@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -2478,3 +2479,86 @@ class TestLangfuseObservabilityAndNFR3:
             if hasattr(obs_mod, "reset_cached_langfuse_clients"):
                 obs_mod.reset_cached_langfuse_clients()
             LangfuseResourceManager._instances.pop(pk, None)
+
+
+def test_openai_reasoning_models_omit_temperature_while_gpt4o_keeps_zero() -> None:
+    from langchain_core.messages import HumanMessage
+
+    from codesight.agents.llm_factory import _build_openai_chat_model
+
+    cfg = Settings(
+        _env_file=None,
+        llm_provider="openai",
+        auditor_model="o3-mini",
+        critic_model="o4-mini",
+        openai_api_key=SecretStr("sk-openai-test"),
+        langfuse_tracing_enabled=False,
+    )
+    o3_model = _build_openai_chat_model("o3-mini", cfg, None, 15.0, 2048)
+    o3_payload = cast(Any, o3_model)._get_request_payload([HumanMessage(content="hi")])
+    assert "temperature" not in o3_payload
+
+    gpt4o_model = _build_openai_chat_model("gpt-4o", cfg, None, 15.0, 2048)
+    gpt4o_payload = cast(Any, gpt4o_model)._get_request_payload([HumanMessage(content="hi")])
+    assert gpt4o_payload["temperature"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_llm_factory_validate_model_configuration_fails_fast_before_graph_run() -> None:
+    cfg = Settings(_env_file=None, langfuse_tracing_enabled=False)
+    factory = LLMFactory(
+        settings=cfg,
+        provider="openai",
+        auditor_model="gpt-4o",
+    )
+    with pytest.raises(LLMConfigurationError, match="critic_model"):
+        factory.validate_model_configuration()
+
+    diff = _make_patch_diff([("src/preflight.py", ["    return 1"])])
+    with pytest.raises(LLMConfigurationError, match="critic_model"):
+        await run_pr_review_graph(
+            parsed_diff=diff,
+            llm_factory=factory,
+            pr_id="org/repo#preflight",
+            head_sha="sha-preflight",
+            trace_id="trace-preflight",
+        )
+
+
+def test_langfuse_abort_and_close_dispatches_shutdown_off_event_loop() -> None:
+    from langfuse._client.resource_manager import LangfuseResourceManager
+
+    from codesight.agents.schemas import TelemetryStatus
+    from codesight.core import observability as obs_mod
+
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    class _BlockingClient:
+        def shutdown(self) -> None:
+            started.set()
+            release.wait(timeout=2.0)
+            finished.set()
+
+    pk = "pk-lf-abort-nonblocking-001"
+    with obs_mod._CLIENT_CACHE_LOCK:
+        LangfuseResourceManager._instances[pk] = cast(Any, object())
+
+    session = obs_mod.LangfuseTraceSession(
+        client=cast(Any, _BlockingClient()),
+        handler=None,
+        telemetry_status=TelemetryStatus(enabled=True, active=True, status="active"),
+        public_key=pk,
+        isolated=True,
+    )
+    t0 = time.perf_counter()
+    session.abort_and_close()
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    try:
+        assert elapsed_ms < 100.0
+        assert started.wait(timeout=1.0)
+        assert pk not in LangfuseResourceManager._instances
+    finally:
+        release.set()
+        assert finished.wait(timeout=1.0)

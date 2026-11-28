@@ -9,7 +9,7 @@ from typing import Final
 import yaml
 
 from codesight.ast_engine.models import MAX_SIGNATURE_CHARS, sanitize_signature
-from codesight.config_reader.repo_config import _NoAliasSafeLoader
+from codesight.core.yaml_loader import NoAliasSafeLoader
 from codesight.diff.file_filter import CompiledGlob, compile_posix_glob, normalize_diff_path
 from codesight.rag.models import (
     MAX_TRANSIENT_SNIPPET_CHARS,
@@ -89,7 +89,7 @@ def _skip_yaml_frontmatter(lines: list[str]) -> int:
             if not inner.strip():
                 return idx + 1
             try:
-                parsed = yaml.load(inner, Loader=_NoAliasSafeLoader)
+                parsed = yaml.load(inner, Loader=NoAliasSafeLoader)
             except yaml.YAMLError:
                 return 0
             if (
