@@ -1488,3 +1488,274 @@ async def test_sprint3_runner_publish_receipt_prevents_duplicate_github_post() -
     )
     assert lc_out["status"] == "accepted"
     assert "webhook_pr_stub_received" not in buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_cli_review_default_publish_auto_downgrades_and_explicit_publish_fails() -> None:
+    """S3-04: `publish=None` auto-downgrades on third-party public repo; `publish=True` fails."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from codesight.cli.commands import review as review_mod
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    settings = Settings(
+        _env_file=None,
+        github_app_id="123456",
+        github_private_key=SecretStr(pem),
+        gemini_api_key=SecretStr("fake-gemini"),
+    )
+    short_diff = (
+        "diff --git a/src/public.py b/src/public.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/public.py\n"
+        "+++ b/src/public.py\n"
+        "@@ -1 +1,2 @@\n"
+        " def ok():\n"
+        "+    return 1\n"
+    )
+    full_sha = "2" * 40
+    blob_b64 = base64.b64encode(b"def ok():\n    return 1\n").decode("ascii")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/thirdparty/open-repo/installation":
+            return httpx.Response(404, json={"message": "Not Found"})
+        if path == "/repos/thirdparty/open-repo/pulls/12":
+            if "vnd.github.diff" in request.headers.get("accept", ""):
+                return httpx.Response(200, text=short_diff)
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Public PR",
+                    "state": "open",
+                    "base": {
+                        "ref": "main",
+                        "sha": "base000",
+                        "repo": {"id": 777, "default_branch": "main"},
+                    },
+                    "head": {"ref": "feat/pub", "sha": "head999"},
+                },
+            )
+        if path == "/repos/thirdparty/open-repo/pulls/12/files":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "src/public.py",
+                        "status": "modified",
+                        "sha": full_sha,
+                        "patch": "@@ -1 +1,2 @@\n def ok():\n+    return 1\n",
+                    }
+                ],
+            )
+        if path == f"/repos/thirdparty/open-repo/git/blobs/{full_sha}":
+            return httpx.Response(
+                200,
+                json={"sha": full_sha, "size": 22, "encoding": "base64", "content": blob_b64},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        bundle = await review_mod.run_cli_ai_review(
+            review_mod.parse_github_pr_url("https://github.com/thirdparty/open-repo/pull/12"),
+            settings=settings,
+            publish=None,
+            http_client=client,
+            redis_client=_FakeAsyncRedis(),  # type: ignore[arg-type]
+            session_factory=_FakeSessionFactory(uuid.uuid4()),  # type: ignore[arg-type]
+            llm_factory=_StubLLMFactory(settings, emit_critical=False),
+        )
+        assert bundle.published_review is None
+        assert bundle.publish_skipped_reason == "skipped (no repo write auth)"
+        assert any("lack access" in warning for warning in bundle.warnings)
+        pf = bundle.ai_result.parsed_diff.get_file("src/public.py")
+        assert pf is not None and pf.blob_sha == full_sha
+
+        with pytest.raises(review_mod.CLIReviewError, match="do not have access"):
+            await review_mod.run_cli_ai_review(
+                review_mod.parse_github_pr_url("https://github.com/thirdparty/open-repo/pull/12"),
+                settings=settings,
+                publish=True,
+                http_client=client,
+                redis_client=_FakeAsyncRedis(),  # type: ignore[arg-type]
+                session_factory=_FakeSessionFactory(uuid.uuid4()),  # type: ignore[arg-type]
+                llm_factory=_StubLLMFactory(settings, emit_critical=False),
+            )
+
+
+@pytest.mark.asyncio
+async def test_pat_403_public_fallback_in_dry_run_and_blob_fetcher() -> None:
+    """S3-04: scoped PAT returning 403 on public repo falls back to unauthenticated read."""
+    from codesight.cli.commands import review as review_mod
+    from codesight.vcs.blob_fetcher import BlobSliceRequest
+
+    settings = Settings(
+        _env_file=None,
+        github_token=SecretStr("github_pat_scoped_only"),
+    )
+    short_diff = (
+        "diff --git a/src/public.py b/src/public.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/public.py\n"
+        "+++ b/src/public.py\n"
+        "@@ -1 +1,2 @@\n"
+        " def ok():\n"
+        "+    return 1\n"
+    )
+    full_sha = "3" * 40
+    blob_b64 = base64.b64encode(b"def ok():\n    return 1\n").decode("ascii")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "authorization" in request.headers:
+            return httpx.Response(403, json={"message": "Resource not accessible by token"})
+        path = request.url.path
+        if path == "/repos/thirdparty/open-repo/pulls/15":
+            if "vnd.github.diff" in request.headers.get("accept", ""):
+                return httpx.Response(200, text=short_diff)
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Public PAT Fallback",
+                    "state": "open",
+                    "base": {
+                        "ref": "main",
+                        "sha": "base000",
+                        "repo": {"id": 888, "default_branch": "main"},
+                    },
+                    "head": {"ref": "feat/pub", "sha": "head999"},
+                },
+            )
+        if path == f"/repos/thirdparty/open-repo/git/blobs/{full_sha}":
+            return httpx.Response(
+                200,
+                json={"sha": full_sha, "size": 22, "encoding": "base64", "content": blob_b64},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        dry_run = await review_mod.fetch_pull_request_dry_run(
+            review_mod.parse_github_pr_url("https://github.com/thirdparty/open-repo/pull/15"),
+            settings=settings,
+            http_client=client,
+        )
+        assert dry_run.title == "Public PAT Fallback"
+
+        auth_provider = GitHubAuthProvider(settings, http_client=client)
+        fetcher = GitHubBlobFetcher(
+            auth_provider,
+            http_client=client,
+            allow_public_fallback=True,
+        )
+        report = await fetcher.fetch_slices(
+            [
+                BlobSliceRequest(
+                    repo_full_name="thirdparty/open-repo",
+                    file_path="src/public.py",
+                    start_line=1,
+                    end_line=2,
+                    blob_sha=full_sha,
+                )
+            ]
+        )
+        assert len(report.slices) == 1
+        assert report.slices[0].status == "ok"
+
+
+@pytest.mark.asyncio
+async def test_worker_runtime_pr_rag_pools_provider_independent_and_degraded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S3-01: OpenAI worker attaches Qdrant without GEMINI_API_KEY and flags degraded Qdrant."""
+    from types import SimpleNamespace
+
+    from codesight.worker import celery_app as celery_mod
+
+    openai_settings = Settings(
+        _env_file=None,
+        llm_provider="openai",
+        auditor_model="gpt-4o-mini",
+        critic_model="gpt-4o-mini",
+        openai_api_key=SecretStr("sk-test-openai"),
+        github_token=SecretStr("ghp_test"),
+    )
+
+    class _FakeQdrantStore:
+        def __init__(self, *, settings: Settings, exists: bool = True, fail: bool = False) -> None:
+            _ = settings
+            self._exists = exists
+            self._fail = fail
+            self.client = SimpleNamespace(collection_exists=self._collection_exists)
+
+        async def _collection_exists(self, _name: str) -> bool:
+            if self._fail:
+                raise RuntimeError("Qdrant connection refused")
+            return self._exists
+
+        async def aclose(self) -> None:
+            return None
+
+    runtime = celery_mod._WorkerAsyncRuntime()
+    monkeypatch.setattr(
+        celery_mod,
+        "QdrantZeroCodeStore",
+        lambda *, settings: _FakeQdrantStore(settings=settings, exists=True),
+    )
+    store, embedder = await runtime._ensure_pr_rag_pools(openai_settings)
+    assert store is not None
+    assert embedder is None
+
+    # Unindexed collection returns (None, None) without raising
+    runtime_unindexed = celery_mod._WorkerAsyncRuntime()
+    monkeypatch.setattr(
+        celery_mod,
+        "QdrantZeroCodeStore",
+        lambda *, settings: _FakeQdrantStore(settings=settings, exists=False),
+    )
+    store2, embedder2 = await runtime_unindexed._ensure_pr_rag_pools(openai_settings)
+    assert store2 is None
+    assert embedder2 is None
+
+    # Degraded Qdrant inside run_pr_webhook_task_sync propagates rag_degraded=True
+    captured_kwargs: list[dict[str, Any]] = []
+    runtime_degraded = celery_mod._WorkerAsyncRuntime()
+
+    async def _fake_ensure_pools(_cfg: Settings) -> tuple[Any, Any, Any]:
+        return None, None, None
+
+    async def _fake_ensure_auth(_cfg: Settings, **_kw: Any) -> Any:
+        return None
+
+    async def _fake_ensure_pr_rag(_cfg: Settings) -> tuple[Any, Any]:
+        raise RuntimeError("Qdrant down")
+
+    async def _fake_run_pr_task(_payload: Any, **kwargs: Any) -> dict[str, str]:
+        captured_kwargs.append(kwargs)
+        return {"status": "completed"}
+
+    monkeypatch.setattr(runtime_degraded, "_ensure_pools", _fake_ensure_pools)
+    monkeypatch.setattr(runtime_degraded, "_ensure_auth_provider", _fake_ensure_auth)
+    monkeypatch.setattr(runtime_degraded, "_ensure_pr_rag_pools", _fake_ensure_pr_rag)
+    monkeypatch.setattr(celery_mod, "run_pr_webhook_task", _fake_run_pr_task)
+
+    try:
+        out = await asyncio.to_thread(
+            runtime_degraded.run_pr_webhook_task_sync,
+            {
+                "repo_id": "repo-99",
+                "repo_full_name": "acme/app",
+                "pr_number": 99,
+                "head_sha": "a" * 40,
+            },
+            settings=openai_settings,
+        )
+        assert out["status"] == "completed"
+        assert len(captured_kwargs) == 1
+        assert captured_kwargs[0]["rag_degraded"] is True
+    finally:
+        runtime_degraded.shutdown()

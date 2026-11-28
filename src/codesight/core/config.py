@@ -1,11 +1,29 @@
 """Application configuration with dual-topology defaults and SecretStr protection."""
 
+import re
 from functools import lru_cache
 from typing import Final, Literal, Self
 from urllib.parse import quote_plus
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_OPENAI_MODEL_FAMILY_RE: Final[re.Pattern[str]] = re.compile(r"^(?:gpt-|chatgpt-|o[134](?:$|-))")
+
+
+def detect_model_provider_family(
+    model_name: str,
+) -> Literal["gemini", "openai", "anthropic"] | None:
+    """Infer explicit provider family from well-known model prefixes, or None if custom."""
+    cleaned = model_name.strip().lower()
+    if cleaned.startswith("gemini-"):
+        return "gemini"
+    if cleaned.startswith("claude-"):
+        return "anthropic"
+    if _OPENAI_MODEL_FAMILY_RE.match(cleaned):
+        return "openai"
+    return None
+
 
 GEMINI_MODEL_PRICING_USD_PER_1M: Final[dict[str, tuple[float, float]]] = {
     "gemini-2.5-flash": (0.30, 2.50),
@@ -136,6 +154,18 @@ class Settings(BaseSettings):
                     "(e.g. 'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.5-flash-lite') "
                     "when LLM_PROVIDER is 'gemini'."
                 )
+        else:
+            for env_name, model_val in (
+                ("AUDITOR_MODEL", cleaned_auditor),
+                ("CRITIC_MODEL", cleaned_critic),
+            ):
+                family = detect_model_provider_family(model_val)
+                if family is not None and family != self.llm_provider:
+                    raise ValueError(
+                        f"{env_name}='{model_val}' belongs to provider '{family}', "
+                        f"which conflicts with LLM_PROVIDER='{self.llm_provider}'. "
+                        f"Set {env_name} to a valid '{self.llm_provider}' model."
+                    )
         return self
 
     @property

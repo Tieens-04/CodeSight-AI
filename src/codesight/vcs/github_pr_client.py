@@ -336,36 +336,47 @@ class GitHubPullRequestClient:
             FileFilter.from_repo_config(repo_config) if repo_config is not None else FileFilter()
         )
 
-        json_headers, _ = await self._resolve_headers(
+        json_headers, used_public = await self._resolve_headers(
             slug=slug,
             installation_id=installation_id,
         )
-        diff_headers = {**json_headers, "Accept": GITHUB_DIFF_ACCEPT_HEADER}
-        pr_url = f"{self._base_url}/repos/{slug}/pulls/{valid_pr}"
 
-        raw_diff_text = await self._fetch_bounded_raw_diff(
-            pr_url,
-            slug=slug,
-            pull_number=valid_pr,
-            headers=diff_headers,
-            installation_id=installation_id,
-        )
-
-        parser = SmartDiffParser(file_filter=file_filter)
-        diff_source: Literal["diff", "files_api"]
-        if raw_diff_text is None:
-            diff_source = "files_api"
-            entries = await self._fetch_paginated_files(
+        async def _fetch_diff_and_parse(
+            active_headers: dict[str, str], active_installation_id: int | None
+        ) -> tuple[Literal["diff", "files_api"], ParsedPullRequestDiff]:
+            diff_headers = {**active_headers, "Accept": GITHUB_DIFF_ACCEPT_HEADER}
+            pr_url = f"{self._base_url}/repos/{slug}/pulls/{valid_pr}"
+            raw_diff_text = await self._fetch_bounded_raw_diff(
+                pr_url,
                 slug=slug,
                 pull_number=valid_pr,
-                headers=json_headers,
-                installation_id=installation_id,
+                headers=diff_headers,
+                installation_id=active_installation_id,
             )
-            parsed_diff = parser.parse_patch_entries(entries)
-        else:
-            diff_source = "diff"
-            parsed_diff = parser.parse_diff(raw_diff_text)
+
+            parser = SmartDiffParser(file_filter=file_filter)
+            if raw_diff_text is None:
+                entries = await self._fetch_paginated_files(
+                    slug=slug,
+                    pull_number=valid_pr,
+                    headers=active_headers,
+                    installation_id=active_installation_id,
+                )
+                return "files_api", parser.parse_patch_entries(entries)
+
+            parsed_local = parser.parse_diff(raw_diff_text)
             del raw_diff_text
+            return "diff", parsed_local
+
+        try:
+            diff_source, parsed_diff = await _fetch_diff_and_parse(json_headers, installation_id)
+        except GitHubAuthError:
+            if not self._allow_public_fallback or used_public:
+                raise
+            diff_source, parsed_diff = await _fetch_diff_and_parse(
+                _public_github_headers(),
+                None,
+            )
 
         metrics = parsed_diff.metrics
         logger.info(

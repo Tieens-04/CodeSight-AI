@@ -903,6 +903,7 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
         redis_client: redis_async.Redis | None = None,
         qdrant_store: QdrantZeroCodeStore | None = None,
         embedder: GeminiEmbedder | None = None,
+        rag_degraded: bool = False,
         llm_factory: LLMFactory | None = None,
         auth_provider: GitHubAuthProvider | None = None,
         api_base_url: str = "https://api.github.com",
@@ -918,6 +919,7 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
         )
         self._qdrant_store = qdrant_store
         self._embedder = embedder
+        self._rag_degraded = rag_degraded
         self._llm_factory = llm_factory
         self._span_exporter = span_exporter
 
@@ -1065,6 +1067,7 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
                 sha_cache=sha_cache,
                 qdrant_store=self._qdrant_store,
                 embedder=self._embedder,
+                rag_degraded=self._rag_degraded,
                 diff_source=diff_res.diff_source,
                 span_exporter=self._span_exporter,
             )

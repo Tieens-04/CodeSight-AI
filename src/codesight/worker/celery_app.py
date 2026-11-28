@@ -510,9 +510,7 @@ class _WorkerAsyncRuntime:
 
             return self._http_client, self._redis_client, self._session_factory
 
-    async def _ensure_rag_pools(
-        self, settings: Settings
-    ) -> tuple[QdrantZeroCodeStore, GeminiEmbedder]:
+    async def _ensure_qdrant_store(self, settings: Settings) -> QdrantZeroCodeStore:
         if self._pool_lock is None:
             self._pool_lock = asyncio.Lock()
 
@@ -531,7 +529,13 @@ class _WorkerAsyncRuntime:
                         pass
                 self._qdrant_store = QdrantZeroCodeStore(settings=settings)
                 self._qdrant_key = q_key
+            return self._qdrant_store
 
+    async def _ensure_gemini_embedder(self, settings: Settings) -> GeminiEmbedder:
+        if self._pool_lock is None:
+            self._pool_lock = asyncio.Lock()
+
+        async with self._pool_lock:
             raw_gemini = (
                 settings.gemini_api_key.get_secret_value().strip()
                 if settings.gemini_api_key is not None
@@ -546,8 +550,26 @@ class _WorkerAsyncRuntime:
                         pass
                 self._embedder = GeminiEmbedder(settings=settings)
                 self._embedder_key_hash = key_hash
+            return self._embedder
 
-            return self._qdrant_store, self._embedder
+    async def _ensure_rag_pools(
+        self, settings: Settings
+    ) -> tuple[QdrantZeroCodeStore, GeminiEmbedder]:
+        store = await self._ensure_qdrant_store(settings)
+        embedder = await self._ensure_gemini_embedder(settings)
+        return store, embedder
+
+    async def _ensure_pr_rag_pools(
+        self, settings: Settings
+    ) -> tuple[QdrantZeroCodeStore | None, GeminiEmbedder | None]:
+        """Resolve Qdrant store independently of GEMINI_API_KEY and return None when unindexed."""
+        store = await self._ensure_qdrant_store(settings)
+        if not await store.client.collection_exists(settings.qdrant_collection_name):
+            return None, None
+        embedder = (
+            await self._ensure_gemini_embedder(settings) if settings.has_gemini_api_key else None
+        )
+        return store, embedder
 
     async def _aclose_pools(self) -> None:
         if self._embedder is not None:
@@ -713,15 +735,16 @@ class _WorkerAsyncRuntime:
                 )
                 store: QdrantZeroCodeStore | None = None
                 embedder: GeminiEmbedder | None = None
-                if active_settings.has_gemini_api_key:
-                    try:
-                        store, embedder = await self._ensure_rag_pools(active_settings)
-                    except Exception as rag_exc:
-                        logger.warning(
-                            "worker_pr_rag_pools_degraded",
-                            trace_id=get_trace_id() or "-",
-                            error_type=type(rag_exc).__name__,
-                        )
+                rag_degraded = False
+                try:
+                    store, embedder = await self._ensure_pr_rag_pools(active_settings)
+                except Exception as rag_exc:
+                    rag_degraded = True
+                    logger.warning(
+                        "worker_pr_rag_pools_degraded",
+                        trace_id=get_trace_id() or "-",
+                        error_type=type(rag_exc).__name__,
+                    )
                 return await run_pr_webhook_task(
                     payload,
                     settings=active_settings,
@@ -730,6 +753,7 @@ class _WorkerAsyncRuntime:
                     redis_client=redis_client,
                     qdrant_store=store,
                     embedder=embedder,
+                    rag_degraded=rag_degraded,
                     auth_provider=auth_provider,
                     is_final_attempt=is_final_attempt,
                 )
@@ -794,6 +818,7 @@ async def run_pr_webhook_task(
     redis_client: redis_async.Redis | None = None,
     qdrant_store: QdrantZeroCodeStore | None = None,
     embedder: GeminiEmbedder | None = None,
+    rag_degraded: bool = False,
     llm_factory: LLMFactory | None = None,
     auth_provider: GitHubAuthProvider | None = None,
     api_base_url: str = "https://api.github.com",
@@ -813,6 +838,7 @@ async def run_pr_webhook_task(
                 redis_client=redis_client,
                 qdrant_store=qdrant_store,
                 embedder=embedder,
+                rag_degraded=rag_degraded,
                 llm_factory=llm_factory,
                 auth_provider=auth_provider,
                 api_base_url=api_base_url,

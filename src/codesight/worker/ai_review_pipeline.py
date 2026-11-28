@@ -48,6 +48,7 @@ from codesight.vcs.github_publisher import ReviewCommentDraft
 from codesight.worker.sha_cache import (
     CachedFileReview,
     RedisBlobSHACache,
+    SHACacheContextMode,
     build_reduced_parsed_diff,
     compute_combined_tokens_saved_pct,
     compute_patch_fingerprint,
@@ -232,6 +233,7 @@ async def execute_ai_pr_review(
     sha_cache: RedisBlobSHACache | None = None,
     qdrant_store: QdrantZeroCodeStore | None = None,
     embedder: GeminiEmbedder | None = None,
+    rag_degraded: bool = False,
     in_memory_after_sources: Mapping[str, str | bytes] | None = None,
     in_memory_before_sources: Mapping[str, str | bytes] | None = None,
     diff_source: str = "diff",
@@ -239,12 +241,16 @@ async def execute_ai_pr_review(
 ) -> PRReviewExecutionResult:
     """Execute SHA-cached AST + Hybrid RAG + LangGraph review, Debt Scorer, and Smart Gate."""
     started = time.perf_counter()
+    cache_context_mode: SHACacheContextMode = (
+        "rag" if (qdrant_store is not None and blob_fetcher is not None) else "ast_only"
+    )
 
     if sha_cache is not None:
         lookup = await sha_cache.get_many(
             repo_id=repo_id,
             config_hash=repo_config.config_hash,
             files=parsed_diff.files,
+            context_mode=cache_context_mode,
         )
         cached_hits = lookup.hits
         uncached_files = list(lookup.misses)
@@ -264,7 +270,7 @@ async def execute_ai_pr_review(
     fresh_findings: list[VerifiedFinding] = []
     fresh_complexities: dict[str, FileComplexityInput] = {}
     llm_calls = 0
-    rag_degraded = False
+    effective_rag_degraded = rag_degraded
     telemetry: TelemetryStatus | None = None
     packed_metrics: TokenBudgetMetrics | None = None
     uncached_source_tokens = 0
@@ -317,11 +323,11 @@ async def execute_ai_pr_review(
                         in_memory_sources=after_sources,
                     )
                     if assembled_context.retrieval.doc_search_degraded:
-                        rag_degraded = True
+                        effective_rag_degraded = True
                 except (GitHubAuthError, RateLimitTaskError):
                     raise
                 except (RetryableTaskError, Exception) as exc:
-                    rag_degraded = True
+                    effective_rag_degraded = True
                     logger.warning(
                         "ai_pipeline_rag_degraded",
                         trace_id=trace_id,
@@ -354,20 +360,17 @@ async def execute_ai_pr_review(
             if assembled_context is not None:
                 packed_metrics = assembled_context.packed_bundle.metrics
             uncached_source_tokens = sum(
-                max(
-                    estimate_tokens(pf.annotated_diff),
-                    estimate_tokens(
-                        after_sources.get(
-                            normalize_diff_path(pf.file_path).rstrip("/") or pf.file_path,
-                            "",
-                        )
-                    ),
+                estimate_tokens(
+                    after_sources.get(
+                        normalize_diff_path(pf.file_path).rstrip("/") or pf.file_path,
+                        "",
+                    )
                 )
                 for pf in reviewable_uncached
             )
             uncached_aux_tokens = sum(bc.aux_tokens for bc in final_state.batch_contexts.values())
 
-            if sha_cache is not None and not rag_degraded:
+            if sha_cache is not None and not effective_rag_degraded:
                 ineligible_paths: set[str] = {
                     normalize_diff_path(seg.file_path).rstrip("/") or seg.file_path
                     for seg in final_state.unreviewable_segments
@@ -409,6 +412,7 @@ async def execute_ai_pr_review(
                             blob_sha=pf.blob_sha.strip().lower(),
                             config_hash=repo_config.config_hash,
                             patch_fingerprint=compute_patch_fingerprint(pf),
+                            context_mode=cache_context_mode,
                             findings=tuple(fresh_by_file.get(norm_path, ())),
                             net_delta_cc=fc.net_delta_cc,
                             high_cc_count=fc.high_cc_count,
@@ -419,6 +423,7 @@ async def execute_ai_pr_review(
                         repo_id=repo_id,
                         config_hash=repo_config.config_hash,
                         entries=cache_entries,
+                        context_mode=cache_context_mode,
                     )
 
         cached_findings: list[VerifiedFinding] = []

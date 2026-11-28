@@ -30,7 +30,7 @@ from langchain_google_genai.chat_models import (
 from pydantic import BaseModel, SecretStr
 
 from codesight.agents.schemas import LLMRole
-from codesight.core.config import Settings, get_settings
+from codesight.core.config import Settings, detect_model_provider_family, get_settings
 from codesight.core.errors import RateLimitTaskError, RetryableTaskError, parse_retry_after_header
 from codesight.core.logging import get_trace_id
 from codesight.core.observability import estimate_model_cost_usd
@@ -276,6 +276,12 @@ def _build_optional_provider_model(
     timeout_seconds: float,
     max_output_tokens: int,
 ) -> BaseChatModel:
+    detected_family = detect_model_provider_family(model_name)
+    if detected_family is not None and detected_family != provider:
+        raise LLMConfigurationError(
+            f"Model '{model_name}' belongs to provider '{detected_family}', "
+            f"which conflicts with LLM_PROVIDER='{provider}'."
+        )
     try:
         module = importlib.import_module(module_name)
     except ImportError as exc:

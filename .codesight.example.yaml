@@ -18,6 +18,12 @@ ignore_paths:
   - "**/*.snap"
   - "vendor/**"
 
+# Optional POSIX glob override restricting which source files count for missing-test-companion checks.
+# Leave commented out to evaluate all valid Python/TypeScript source files in the repository.
+# source_globs:
+#   - "src/**/*.py"
+#   - "apps/**/*.ts"
+
 # Optional project-specific architectural and security guidelines (<= 4000 chars)
 # injected into ContextBuilder and Critic Agent prompts.
 custom_rules: |

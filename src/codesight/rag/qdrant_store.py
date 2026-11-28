@@ -106,6 +106,7 @@ class QdrantZeroCodeStore:
                 grpc_port=cfg.qdrant_grpc_port,
                 prefer_grpc=True,
                 timeout=timeout_seconds,
+                check_compatibility=False,
             )
             self._owns_client = True
 

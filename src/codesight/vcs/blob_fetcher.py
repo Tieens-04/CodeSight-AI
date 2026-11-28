@@ -547,6 +547,19 @@ class GitHubBlobFetcher:
                     if attempt == 0:
                         stream_body = None
                         continue
+                if (
+                    status_code in {401, 403}
+                    and not is_rate_limited_403(resp_headers)
+                    and self._allow_public_fallback
+                    and "Authorization" in active_headers
+                    and attempt == 0
+                ):
+                    public_headers = _public_github_headers()
+                    async with refresh_lock:
+                        headers_by_slug[slug] = public_headers
+                    active_headers = public_headers
+                    stream_body = None
+                    continue
                 break
 
             if status_code == 404:

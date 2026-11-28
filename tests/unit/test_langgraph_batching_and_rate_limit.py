@@ -399,6 +399,38 @@ class TestConfigAndModelSelection:
         assert anthropic_cfg.has_active_llm_api_key is True
         assert LLMFactory(settings=anthropic_cfg).build_chat_model("critic") is not None
 
+    def test_settings_and_llm_factory_reject_conflicting_provider_models(self) -> None:
+        with pytest.raises(ValidationError, match="AUDITOR_MODEL"):
+            Settings(
+                _env_file=None,
+                llm_provider="openai",
+                openai_api_key=SecretStr("sk-test-openai"),
+            )
+
+        with pytest.raises(ValidationError, match="AUDITOR_MODEL"):
+            Settings(
+                _env_file=None,
+                llm_provider="anthropic",
+                auditor_model="gpt-4o",
+                critic_model="claude-3-5-sonnet-latest",
+                anthropic_api_key=SecretStr("sk-ant-test"),
+            )
+
+        with pytest.raises(ValidationError, match="CRITIC_MODEL"):
+            Settings(
+                _env_file=None,
+                llm_provider="openai",
+                auditor_model="gpt-4o-mini",
+                critic_model="claude-3-5-sonnet-latest",
+                openai_api_key=SecretStr("sk-test-openai"),
+            )
+
+        # Direct LLMFactory override with mismatched model family also fails fast.
+        default_settings = Settings(_env_file=None, openai_api_key=SecretStr("sk-test-openai"))
+        mismatched_factory = LLMFactory(settings=default_settings, provider="openai")
+        with pytest.raises(LLMConfigurationError, match="conflicts with LLM_PROVIDER='openai'"):
+            mismatched_factory.build_chat_model("critic")
+
 
 # ---------------------------------------------------------------------------
 # 2. Pydantic v2 Schema Validation Tests

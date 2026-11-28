@@ -8,7 +8,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import redis.asyncio as redis_async
 import redis.exceptions
@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 DEFAULT_SHA_CACHE_TTL_SECONDS: Final[int] = 604_800  # 7 days
 SHA_CACHE_KEY_PREFIX: Final[str] = "file_review"
 _FULL_BLOB_SHA_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+
+type SHACacheContextMode = Literal["rag", "ast_only"]
 
 logger = structlog.get_logger("codesight.worker.sha_cache")
 
@@ -67,17 +69,23 @@ def build_sha_cache_key(
     *,
     file_path: str | None = None,
     patch_fingerprint: str | None = None,
+    context_mode: SHACacheContextMode = "ast_only",
 ) -> str:
-    """Build deterministic Redis SHA cache key scoped by repo, blob, config, and path/patch."""
+    """Build deterministic Redis SHA cache key scoped by repo, blob, config, and context mode."""
     clean_repo = _validate_key_segment(repo_id, name="repo_id")
     clean_sha = _validate_key_segment(blob_sha, name="blob_sha").lower()
     clean_cfg = _validate_key_segment(config_hash, name="config_hash").lower()
     base = f"{SHA_CACHE_KEY_PREFIX}:{clean_repo}:{clean_sha}:{clean_cfg}"
-    if file_path is None and patch_fingerprint is None:
+    if file_path is None and patch_fingerprint is None and context_mode == "ast_only":
         return base
     norm_path = normalize_diff_path(file_path or "").rstrip("/")
     clean_fp = (patch_fingerprint or "").strip().lower()
-    scope_digest = hashlib.sha256(f"{norm_path}\0{clean_fp}".encode()).hexdigest()[:16]
+    scope_seed = (
+        f"{norm_path}\0{clean_fp}"
+        if context_mode == "ast_only"
+        else f"{norm_path}\0{clean_fp}\0{context_mode}"
+    )
+    scope_digest = hashlib.sha256(scope_seed.encode()).hexdigest()[:16]
     return f"{base}:{scope_digest}"
 
 
@@ -90,6 +98,7 @@ class CachedFileReview(BaseModel):
     blob_sha: str = Field(min_length=1)
     config_hash: str = Field(min_length=1)
     patch_fingerprint: str | None = None
+    context_mode: SHACacheContextMode = "ast_only"
     findings: tuple[VerifiedFinding, ...] = ()
     net_delta_cc: int = 0
     high_cc_count: int = Field(default=0, ge=0)
@@ -166,6 +175,7 @@ class RedisBlobSHACache:
         repo_id: str,
         config_hash: str,
         files: Sequence[ParsedFileDiff],
+        context_mode: SHACacheContextMode = "ast_only",
     ) -> SHACacheLookupResult:
         """Fetch cached file reviews in a single Redis MGET round-trip (< 10ms typical)."""
         started = time.perf_counter()
@@ -189,6 +199,7 @@ class RedisBlobSHACache:
                     config_hash,
                     file_path=pf.file_path,
                     patch_fingerprint=compute_patch_fingerprint(pf),
+                    context_mode=context_mode,
                 )
             except ValueError:
                 continue
@@ -239,6 +250,7 @@ class RedisBlobSHACache:
             if (
                 entry.blob_sha.strip().lower() != expected_sha
                 or entry.config_hash.lower() != config_hash.strip().lower()
+                or entry.context_mode != context_mode
             ):
                 continue
             if entry.patch_fingerprint is not None and (
@@ -284,6 +296,7 @@ class RedisBlobSHACache:
         repo_id: str,
         config_hash: str,
         entries: Sequence[CachedFileReview],
+        context_mode: SHACacheContextMode | None = None,
     ) -> int:
         """Persist file-level review caches via a single Redis pipeline SETEX batch."""
         if not entries:
@@ -293,17 +306,24 @@ class RedisBlobSHACache:
         for entry in entries:
             if not is_full_blob_sha(entry.blob_sha):
                 continue
+            effective_mode = context_mode if context_mode is not None else entry.context_mode
+            stored_entry = (
+                entry
+                if entry.context_mode == effective_mode
+                else entry.model_copy(update={"context_mode": effective_mode})
+            )
             try:
                 key = build_sha_cache_key(
                     repo_id,
-                    entry.blob_sha,
+                    stored_entry.blob_sha,
                     config_hash,
-                    file_path=entry.file_path,
-                    patch_fingerprint=entry.patch_fingerprint,
+                    file_path=stored_entry.file_path,
+                    patch_fingerprint=stored_entry.patch_fingerprint,
+                    context_mode=effective_mode,
                 )
             except ValueError:
                 continue
-            pairs.append((key, entry.model_dump_json()))
+            pairs.append((key, stored_entry.model_dump_json()))
 
         if not pairs:
             return 0
@@ -379,16 +399,17 @@ def compute_combined_tokens_saved_pct(
     uncached_aux_tokens: int = 0,
 ) -> float:
     """Compute combined token reduction across noise filter, SHA cache, and AST/RAG slicing."""
-    raw_tokens = parsed_diff.metrics.raw_estimated_tokens
-    if raw_tokens <= 0 and (packed_metrics is None or packed_metrics.baseline_tokens <= 0):
-        if uncached_source_tokens <= 0:
-            return 0.0
     total_kept_annotated = sum(
         estimate_tokens(pf.annotated_diff) for pf in parsed_diff.files if pf.annotated_diff
     )
     cached_annotated = sum(
         estimate_tokens(pf.annotated_diff) for pf in cached_files if pf.annotated_diff
     )
+    uncached_annotated = max(0, total_kept_annotated - cached_annotated)
+    raw_tokens = parsed_diff.metrics.raw_estimated_tokens
+    if raw_tokens <= 0 and (packed_metrics is None or packed_metrics.baseline_tokens <= 0):
+        if uncached_source_tokens <= 0 and uncached_annotated <= 0:
+            return 0.0
     cached_raw_share = (
         parsed_diff.metrics.kept_estimated_tokens * (cached_annotated / total_kept_annotated)
         if total_kept_annotated > 0
@@ -411,11 +432,9 @@ def compute_combined_tokens_saved_pct(
         total_saved = max(0.0, min(total_baseline, total_baseline - codesight_uncached))
         return round((total_saved / total_baseline) * 100.0, 2)
 
-    if uncached_source_tokens > 0:
-        uncached_diff_f = max(
-            0.0, float(parsed_diff.metrics.kept_estimated_tokens) - cached_raw_share
-        )
-        uncached_baseline_f = max(uncached_diff_f, float(uncached_source_tokens))
+    if uncached_source_tokens > 0 or (uncached_annotated > 0 and uncached_aux_tokens > 0):
+        uncached_diff_f = float(uncached_annotated)
+        uncached_baseline_f = max(uncached_diff_f, float(max(0, uncached_source_tokens)))
         total_baseline = noise_tokens + cached_raw_share + uncached_baseline_f
         if total_baseline <= 0:
             return 0.0
