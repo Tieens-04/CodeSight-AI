@@ -1,0 +1,433 @@
+{
+  "version": "1.0",
+  "prs": [
+    {
+      "pr_id": "py_01",
+      "language": "python",
+      "fixture_path": "python/py_01.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "py_01_d1",
+          "file_path": "src/repositories/order_repo.py",
+          "expected_line_range": [
+            56,
+            60
+          ],
+          "severity": "CRITICAL",
+          "category": "security",
+          "subcategory": "sql_injection",
+          "description": "Unsanitized f-string interpolation of status_filter into SQLAlchemy text() query creates SQL injection."
+        }
+      ]
+    },
+    {
+      "pr_id": "py_02",
+      "language": "python",
+      "fixture_path": "python/py_02.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "py_02_d1",
+          "file_path": "src/config/gateway.py",
+          "expected_line_range": [
+            25,
+            25
+          ],
+          "severity": "CRITICAL",
+          "category": "security",
+          "subcategory": "hardcoded_secret",
+          "description": "Hardcoded settlement signing secret fallback committed directly in source code."
+        }
+      ]
+    },
+    {
+      "pr_id": "py_03",
+      "language": "python",
+      "fixture_path": "python/py_03.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "py_03_d1",
+          "file_path": "src/webhooks/dispatcher.py",
+          "expected_line_range": [
+            63,
+            65
+          ],
+          "severity": "CRITICAL",
+          "category": "security",
+          "subcategory": "ssrf",
+          "description": "Removes host allowlist and private-IP validation while following redirects on user-supplied webhook_url (SSRF)."
+        }
+      ]
+    },
+    {
+      "pr_id": "py_04",
+      "language": "python",
+      "fixture_path": "python/py_04.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "py_04_d1",
+          "file_path": "src/services/invoice_service.py",
+          "expected_line_range": [
+            56,
+            56
+          ],
+          "severity": "CRITICAL",
+          "category": "security",
+          "subcategory": "broken_access_control",
+          "description": "Discards tenant_id authorization check in get_invoice_for_tenant, enabling cross-tenant IDOR from read_invoice_endpoint."
+        }
+      ]
+    },
+    {
+      "pr_id": "py_05",
+      "language": "python",
+      "fixture_path": "python/py_05.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "py_05_d1",
+          "file_path": "src/billing/order_loader.py",
+          "expected_line_range": [
+            66,
+            68
+          ],
+          "severity": "WARNING",
+          "category": "performance",
+          "subcategory": "n_plus_one_query",
+          "description": "Executes an individual SQLAlchemy select query per order inside a loop (N+1 database query)."
+        }
+      ]
+    },
+    {
+      "pr_id": "py_06",
+      "language": "python",
+      "fixture_path": "python/py_06.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "py_06_d1",
+          "file_path": "src/api/partner_health.py",
+          "expected_line_range": [
+            60,
+            61
+          ],
+          "severity": "WARNING",
+          "category": "performance",
+          "subcategory": "blocking_io_in_async",
+          "description": "Uses blocking time.sleep and synchronous requests.get inside FastAPI async def route, stalling the event loop."
+        }
+      ]
+    },
+    {
+      "pr_id": "py_07",
+      "language": "python",
+      "fixture_path": "python/py_07.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "py_07_d1",
+          "file_path": "src/pricing/discount_engine.py",
+          "expected_line_range": [
+            62,
+            73
+          ],
+          "severity": "WARNING",
+          "category": "performance",
+          "subcategory": "algorithmic_complexity",
+          "description": "Introduces O(N*R + N^2) nested loops and deeply branched control flow causing high cyclomatic complexity."
+        }
+      ]
+    },
+    {
+      "pr_id": "py_08",
+      "language": "python",
+      "fixture_path": "python/py_08.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "py_08_d1",
+          "file_path": "src/billing/calculator.py",
+          "expected_line_range": [
+            39,
+            45
+          ],
+          "severity": "CRITICAL",
+          "category": "correctness",
+          "subcategory": "broken_caller_contract",
+          "description": "Changes compute_checkout_total parameters (tax_jurisdiction, currency_code, coupon_amount_cents) without updating caller in src/api/checkout.py."
+        }
+      ]
+    },
+    {
+      "pr_id": "py_09",
+      "language": "python",
+      "fixture_path": "python/py_09.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "py_09_d1",
+          "file_path": "src/storage/exporter.py",
+          "expected_line_range": [
+            43,
+            43
+          ],
+          "severity": "CRITICAL",
+          "category": "security",
+          "subcategory": "path_traversal",
+          "description": "Constructs filesystem path directly from unvalidated requested_name without resolve() root confinement check (path traversal)."
+        }
+      ]
+    },
+    {
+      "pr_id": "py_10",
+      "language": "python",
+      "fixture_path": "python/py_10.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "py_10_d1",
+          "file_path": "src/worker/telemetry_exporter.py",
+          "expected_line_range": [
+            56,
+            57
+          ],
+          "severity": "WARNING",
+          "category": "performance",
+          "subcategory": "blocking_io_in_async",
+          "description": "Introduces blocking time.sleep and synchronous requests.post inside async flush_telemetry_batch coroutine."
+        }
+      ]
+    },
+    {
+      "pr_id": "py_11",
+      "language": "python",
+      "fixture_path": "python/py_11.json",
+      "is_clean": true,
+      "defects": []
+    },
+    {
+      "pr_id": "py_12",
+      "language": "python",
+      "fixture_path": "python/py_12.json",
+      "is_clean": true,
+      "defects": []
+    },
+    {
+      "pr_id": "ts_01",
+      "language": "typescript",
+      "fixture_path": "typescript/ts_01.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "ts_01_d1",
+          "file_path": "src/components/AuthorProfileCard.tsx",
+          "expected_line_range": [
+            62,
+            62
+          ],
+          "severity": "CRITICAL",
+          "category": "security",
+          "subcategory": "xss",
+          "description": "Renders unsanitized bioText via dangerouslySetInnerHTML in React TSX component, introducing stored/reflected XSS."
+        }
+      ]
+    },
+    {
+      "pr_id": "ts_02",
+      "language": "typescript",
+      "fixture_path": "typescript/ts_02.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "ts_02_d1",
+          "file_path": "src/config/telemetryClient.ts",
+          "expected_line_range": [
+            43,
+            43
+          ],
+          "severity": "CRITICAL",
+          "category": "security",
+          "subcategory": "hardcoded_secret",
+          "description": "Commits hardcoded NEXT_PUBLIC_SIGNING_SECRET credential directly inside browser telemetry headers helper."
+        }
+      ]
+    },
+    {
+      "pr_id": "ts_03",
+      "language": "typescript",
+      "fixture_path": "typescript/ts_03.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "ts_03_d1",
+          "file_path": "src/auth/navigation.ts",
+          "expected_line_range": [
+            46,
+            47
+          ],
+          "severity": "CRITICAL",
+          "category": "security",
+          "subcategory": "open_redirect",
+          "description": "Redirects browser via window.location.assign(rawNext) directly from URL query parameter without origin/path validation (Open Redirect)."
+        }
+      ]
+    },
+    {
+      "pr_id": "ts_04",
+      "language": "typescript",
+      "fixture_path": "typescript/ts_04.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "ts_04_d1",
+          "file_path": "src/utils/settingsMerge.ts",
+          "expected_line_range": [
+            32,
+            41
+          ],
+          "severity": "CRITICAL",
+          "category": "security",
+          "subcategory": "unsafe_eval_or_proto_pollution",
+          "description": "Performs recursive object merge directly into target without __proto__/constructor/prototype key guards."
+        }
+      ]
+    },
+    {
+      "pr_id": "ts_05",
+      "language": "typescript",
+      "fixture_path": "typescript/ts_05.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "ts_05_d1",
+          "file_path": "src/api/repoSummaries.ts",
+          "expected_line_range": [
+            49,
+            57
+          ],
+          "severity": "WARNING",
+          "category": "performance",
+          "subcategory": "n_plus_one_query",
+          "description": "Executes sequential await fetcher(...) inside for...of loop instead of concurrent Promise.all."
+        }
+      ]
+    },
+    {
+      "pr_id": "ts_06",
+      "language": "typescript",
+      "fixture_path": "typescript/ts_06.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "ts_06_d1",
+          "file_path": "src/features/queue/LiveQueueMonitor.tsx",
+          "expected_line_range": [
+            44,
+            47
+          ],
+          "severity": "WARNING",
+          "category": "performance",
+          "subcategory": "resource_or_listener_leak",
+          "description": "Registers window event listeners and setInterval inside useEffect without returning a cleanup teardown function."
+        }
+      ]
+    },
+    {
+      "pr_id": "ts_07",
+      "language": "typescript",
+      "fixture_path": "typescript/ts_07.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "ts_07_d1",
+          "file_path": "src/lib/pricingClient.ts",
+          "expected_line_range": [
+            36,
+            39
+          ],
+          "severity": "CRITICAL",
+          "category": "correctness",
+          "subcategory": "broken_caller_contract",
+          "description": "Adds required tenantTier parameter to computeOrderQuote without updating caller in CheckoutSummary.tsx."
+        }
+      ]
+    },
+    {
+      "pr_id": "ts_08",
+      "language": "typescript",
+      "fixture_path": "typescript/ts_08.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "ts_08_d1",
+          "file_path": "src/features/scoreboard/ScoreboardPanel.tsx",
+          "expected_line_range": [
+            2,
+            10
+          ],
+          "severity": "WARNING",
+          "category": "architecture",
+          "subcategory": "architecture_violation",
+          "description": "TSX presentation component directly imports rawDbClient and executes raw SQL, violating ADR-001 frontend layer boundaries."
+        }
+      ]
+    },
+    {
+      "pr_id": "ts_09",
+      "language": "typescript",
+      "fixture_path": "typescript/ts_09.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "ts_09_d1",
+          "file_path": "src/billing/ledgerFormat.ts",
+          "expected_line_range": [
+            17,
+            22
+          ],
+          "severity": "CRITICAL",
+          "category": "correctness",
+          "subcategory": "broken_caller_contract",
+          "description": "Changes formatLedgerAmount from 2 to 4 required parameters, breaking caller in src/billing/monthlyStatement.ts."
+        }
+      ]
+    },
+    {
+      "pr_id": "ts_10",
+      "language": "typescript",
+      "fixture_path": "typescript/ts_10.json",
+      "is_clean": false,
+      "defects": [
+        {
+          "defect_id": "ts_10_d1",
+          "file_path": "src/features/telemetry/TelemetryTicker.tsx",
+          "expected_line_range": [
+            40,
+            43
+          ],
+          "severity": "WARNING",
+          "category": "performance",
+          "subcategory": "resource_or_listener_leak",
+          "description": "Leaves window focus/blur listeners and setInterval active without useEffect cleanup teardown."
+        }
+      ]
+    },
+    {
+      "pr_id": "ts_11",
+      "language": "typescript",
+      "fixture_path": "typescript/ts_11.json",
+      "is_clean": true,
+      "defects": []
+    },
+    {
+      "pr_id": "ts_12",
+      "language": "typescript",
+      "fixture_path": "typescript/ts_12.json",
+      "is_clean": true,
+      "defects": []
+    }
+  ]
+}
