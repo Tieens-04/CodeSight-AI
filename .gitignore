@@ -32,3 +32,4 @@ coverage.xml
 !.ai-workflow/tasks/.gitkeep
 .DS_Store
 Thumbs.db
+graphify-out/
