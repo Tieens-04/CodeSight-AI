@@ -1,0 +1,67 @@
+{
+  "run_id": "2026-12-01T05:26:16Z",
+  "mode": "live",
+  "golden_pr_count": 1,
+  "clean_pr_count": 0,
+  "config": {
+    "auditor_model": "gemini-3.1-flash-lite",
+    "critic_model": "gemini-3.1-flash-lite",
+    "critic_min_confidence": 0.75,
+    "judge_enabled": true,
+    "judge_model": "gemini-3.1-flash-lite",
+    "rpm": 10.0,
+    "commit_sha": "3660966"
+  },
+  "metrics": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "clean_pr_fp_rate": 0.0,
+    "suggestion_syntax_pass_rate": 1.0,
+    "valid_suggestions": 1,
+    "total_suggestions": 1,
+    "token_reduction": 0.276899,
+    "baseline_tokens_total": 632,
+    "codesight_tokens_total": 457,
+    "llm_input_tokens_total": 2974,
+    "mean_faithfulness": 1.0,
+    "avg_e2e_latency_seconds": 21.1505,
+    "p95_e2e_latency_seconds": 21.1505,
+    "tp": 1,
+    "fp": 0,
+    "fn": 0
+  },
+  "per_pr": [
+    {
+      "pr_id": "ts_04",
+      "language": "typescript",
+      "is_clean": false,
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "baseline_tokens": 632,
+      "codesight_tokens": 457,
+      "llm_input_tokens": 2974,
+      "valid_suggestions": 1,
+      "total_suggestions": 1,
+      "e2e_latency_seconds": 21.1505,
+      "mean_faithfulness": 1.0,
+      "matches": [
+        {
+          "candidate_id": "b000-sec-000",
+          "file_path": "src/utils/settingsMerge.ts",
+          "start_line": 32,
+          "end_line": 41,
+          "category": "Prototype Pollution",
+          "mapped_category": "security",
+          "confidence": 0.95,
+          "outcome": "TP",
+          "matched_defect_id": "ts_04_d1",
+          "geval_score": 0.9,
+          "faithfulness_score": 1.0
+        }
+      ],
+      "unmatched_defect_ids": []
+    }
+  ]
+}

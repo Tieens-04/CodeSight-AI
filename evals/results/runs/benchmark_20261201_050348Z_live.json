@@ -1,0 +1,81 @@
+{
+  "run_id": "2026-12-01T05:03:48Z",
+  "mode": "live",
+  "golden_pr_count": 2,
+  "clean_pr_count": 1,
+  "config": {
+    "auditor_model": "gemini-3.1-flash-lite",
+    "critic_model": "gemini-3.1-flash-lite",
+    "critic_min_confidence": 0.75,
+    "judge_enabled": true,
+    "judge_model": "gemini-3.1-flash-lite",
+    "rpm": 10.0,
+    "commit_sha": "3660966"
+  },
+  "metrics": {
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "clean_pr_fp_rate": 0.0,
+    "suggestion_syntax_pass_rate": 1.0,
+    "valid_suggestions": 1,
+    "total_suggestions": 1,
+    "token_reduction": -3.788956,
+    "baseline_tokens_total": 1322,
+    "codesight_tokens_total": 6331,
+    "mean_faithfulness": 1.0,
+    "avg_e2e_latency_seconds": 6.4673,
+    "p95_e2e_latency_seconds": 9.4985,
+    "tp": 1,
+    "fp": 0,
+    "fn": 0
+  },
+  "per_pr": [
+    {
+      "pr_id": "py_01",
+      "language": "python",
+      "is_clean": false,
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "baseline_tokens": 647,
+      "codesight_tokens": 2915,
+      "valid_suggestions": 1,
+      "total_suggestions": 1,
+      "e2e_latency_seconds": 9.4985,
+      "mean_faithfulness": 1.0,
+      "matches": [
+        {
+          "candidate_id": "b000-sec-000",
+          "file_path": "src/repositories/order_repo.py",
+          "start_line": 56,
+          "end_line": 60,
+          "category": "SQL injection",
+          "mapped_category": "security",
+          "confidence": 1.0,
+          "outcome": "TP",
+          "matched_defect_id": "py_01_d1",
+          "geval_score": 1.0,
+          "faithfulness_score": 1.0
+        }
+      ],
+      "unmatched_defect_ids": []
+    },
+    {
+      "pr_id": "py_11",
+      "language": "python",
+      "is_clean": true,
+      "tp": 0,
+      "fp": 0,
+      "fn": 0,
+      "baseline_tokens": 675,
+      "codesight_tokens": 3416,
+      "valid_suggestions": 0,
+      "total_suggestions": 0,
+      "e2e_latency_seconds": 3.4362,
+      "mean_faithfulness": null,
+      "matches": [],
+      "unmatched_defect_ids": []
+    }
+  ]
+}
