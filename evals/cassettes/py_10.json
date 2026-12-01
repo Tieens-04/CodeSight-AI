@@ -1,0 +1,98 @@
+{
+  "entries": {
+    "35bc706a7792c5a621ecaaa163cc89df82e1f2a0904e4743fbba61fef0a8d35a": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000558,
+      "input_tokens": 804,
+      "latency_ms": 1503.45,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 238,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "The diff introduces synchronous blocking I/O (time.sleep and requests.post) into an async function, which will stall the event loop and degrade performance in a concurrent environment. The original implementation using httpx and asyncio was correct for an async context.",
+            "suggestion": {
+              "end_line": 57,
+              "explanation": "Revert to asynchronous I/O to prevent blocking the event loop.",
+              "replacement_code": "    await asyncio.sleep(0.5)\n    async with httpx.AsyncClient(timeout=4.0) as client:\n        response = await client.post(endpoint, content=batch.payload_bytes, headers=headers)",
+              "start_line": 56
+            }
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1042
+    },
+    "521b352896187d4d30baa4d573085d87cad96144de02eeb291247a8801057671": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00066,
+      "input_tokens": 1014,
+      "latency_ms": 2054.36,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 271,
+      "parsed": {
+        "findings": [
+          {
+            "category": "SSRF",
+            "confidence": 0.7,
+            "end_line": 57,
+            "evidence": "async def flush_telemetry_batch(collector_host: str, batch: TelemetryBatch) -> ExportOutcome: ... endpoint = build_collector_url(collector_host) ... response = requests.post(endpoint, data=batch.payload_bytes, headers=headers, timeout=4.0)",
+            "file_path": "src/worker/telemetry_exporter.py",
+            "severity": "WARNING",
+            "start_line": 49,
+            "suggestion": {
+              "end_line": 54,
+              "explanation": "The collector_host parameter is used to construct a URL for an outbound request. Ensure that build_collector_url or a wrapper validates the host against an allowlist to prevent SSRF attacks.",
+              "replacement_code": "    endpoint = validate_and_build_url(collector_host)",
+              "start_line": 54
+            },
+            "title": "Potential SSRF via Unvalidated Collector Host"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1285
+    },
+    "a466ba95ff5ce9bf19c6dd274b3f6d2a04e13d0f89aa75879218655c03b73582": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0006655,
+      "input_tokens": 1042,
+      "latency_ms": 1884.19,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 270,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Blocking I/O",
+            "confidence": 1.0,
+            "end_line": 57,
+            "evidence": "The function 'flush_telemetry_batch' is defined as 'async def' but uses synchronous 'time.sleep' and 'requests.post', which block the entire event loop.",
+            "file_path": "src/worker/telemetry_exporter.py",
+            "severity": "CRITICAL",
+            "start_line": 56,
+            "suggestion": {
+              "end_line": 57,
+              "explanation": "Revert to asynchronous I/O using 'httpx' and 'asyncio.sleep' to prevent blocking the event loop.",
+              "replacement_code": "    await asyncio.sleep(0.5)\n    async with httpx.AsyncClient(timeout=4.0) as client:\n        response = await client.post(endpoint, content=batch.payload_bytes, headers=headers)",
+              "start_line": 56
+            },
+            "title": "Blocking I/O in async function"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1312
+    }
+  },
+  "pr_id": "py_10"
+}

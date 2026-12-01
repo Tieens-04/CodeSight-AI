@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "89ed22138fbc23bec5016bb7d686ff4668e2c585c09c040bcb762ba1c09b5824": {
+      "attempts": 2,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00063,
+      "input_tokens": 1002,
+      "latency_ms": 2746.62,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 253,
+      "parsed": {
+        "findings": [
+          {
+            "category": "SSRF",
+            "confidence": 0.7,
+            "end_line": 61,
+            "evidence": "response = requests.get(probe_url, timeout=3.0)",
+            "file_path": "src/api/partner_health.py",
+            "severity": "WARNING",
+            "start_line": 61,
+            "suggestion": {
+              "end_line": 61,
+              "explanation": "The application performs an outbound request to a URL derived from user input. Without strict validation of the host or domain against an allowlist, this is vulnerable to SSRF. Disabling redirects helps prevent bypasses.",
+              "replacement_code": "    # Ensure probe_url is validated against an allowlist of trusted partner domains\n    response = requests.get(probe_url, timeout=3.0, allow_redirects=False)",
+              "start_line": 61
+            },
+            "title": "Potential Server-Side Request Forgery (SSRF)"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1255
+    },
+    "f892ec477d0aefd806229c9c7de8f76e06cd4b3f8b34758c6602f943288a98de": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000658,
+      "input_tokens": 1030,
+      "latency_ms": 1600.87,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 267,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Blocking I/O in Async",
+            "confidence": 1.0,
+            "end_line": 61,
+            "evidence": "The function 'get_partner_health' is defined as 'async def' but uses 'time.sleep' and 'requests.get', which are blocking synchronous operations that will stall the entire event loop.",
+            "file_path": "src/api/partner_health.py",
+            "severity": "CRITICAL",
+            "start_line": 60,
+            "suggestion": {
+              "end_line": 61,
+              "explanation": "Revert to asynchronous I/O using 'httpx' and 'asyncio.sleep' to prevent blocking the event loop.",
+              "replacement_code": "    await asyncio.sleep(0.25)\n    async with httpx.AsyncClient(timeout=3.0) as client:\n        response = await client.get(probe_url)",
+              "start_line": 60
+            },
+            "title": "Blocking synchronous I/O in async function"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1297
+    },
+    "fec8f77440f1dd511fab27df4ddb7073be8fdd6a719fc770d4e1ec57976932d0": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000761,
+      "input_tokens": 944,
+      "latency_ms": 1927.78,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 350,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "The code introduces blocking synchronous I/O (time.sleep and requests.get) into an async function, which will block the event loop and degrade performance. The suggested fix restores asynchronous behavior.",
+            "suggestion": {
+              "end_line": 61,
+              "explanation": "Revert to asynchronous I/O to prevent blocking the event loop.",
+              "replacement_code": "    await asyncio.sleep(0.25)\n    async with httpx.AsyncClient(timeout=3.0) as client:\n        response = await client.get(probe_url)",
+              "start_line": 60
+            }
+          },
+          {
+            "adjusted_severity": null,
+            "candidate_id": "b000-sec-000",
+            "confidence": 0.7,
+            "decision": "REJECT",
+            "rationale": "This finding overlaps with the critical performance issue (b000-log-000) which replaces the entire blocking block. The security concern is addressed by the transition back to httpx/asyncio, and the suggested fix in b000-sec-000 is insufficient as it keeps the blocking requests library.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1294
+    }
+  },
+  "pr_id": "py_06"
+}

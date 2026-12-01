@@ -1,0 +1,35 @@
+{
+  "entries": {
+    "9b9e292243bf50485113dc8962f1d002b5e978b6b15eac055f969a85aa28c96a": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00018225,
+      "input_tokens": 675,
+      "latency_ms": 1270.28,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 9,
+      "parsed": {
+        "findings": []
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 684
+    },
+    "a09c2379dd7824c55395734beab4693ab4b94fdf904830adcfe3846b8be660d2": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00017525,
+      "input_tokens": 647,
+      "latency_ms": 982.03,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 9,
+      "parsed": {
+        "findings": []
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 656
+    }
+  },
+  "pr_id": "py_12"
+}

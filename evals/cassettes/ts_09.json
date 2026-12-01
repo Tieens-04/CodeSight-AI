@@ -1,0 +1,111 @@
+{
+  "entries": {
+    "2ebacd2f0b865c4c566cacb62b059edfeec3b5ab82f3234cb20e09e5cd00c21b": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00089175,
+      "input_tokens": 1185,
+      "latency_ms": 1910.94,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 397,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Signature Change",
+            "confidence": 1.0,
+            "end_line": 28,
+            "evidence": "The function signature of formatLedgerAmount was changed from (netCents: number, currencyCode: string) to (netCents: number, localeTag: string, currencyCode: string, includeCode: boolean). This breaks the existing caller in src/billing/monthlyStatement.ts which only provides two arguments.",
+            "file_path": "src/billing/ledgerFormat.ts",
+            "severity": "CRITICAL",
+            "start_line": 17,
+            "suggestion": {
+              "end_line": 28,
+              "explanation": "Restored backward compatibility by making new arguments optional with default values, ensuring existing callers like buildMonthlyStatement do not break.",
+              "replacement_code": "export function formatLedgerAmount(\n  netCents: number,\n  currencyCode: string,\n  localeTag: string | null = null,\n  includeCode: boolean = false,\n): string {\n  const cleanCents = clampLedgerCents(netCents);\n  const sign = cleanCents < 0 ? \"-\" : \"\";\n  const absMajor = (Math.abs(cleanCents) / 100).toFixed(2);\n  const currency = parseLedgerCurrency(currencyCode);\n  return includeCode && localeTag ? `${sign}${currency} ${absMajor} (${localeTag})` : `${sign}${currency} ${absMajor}`;\n}",
+              "start_line": 17
+            },
+            "title": "Breaking change to formatLedgerAmount signature"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1582
+    },
+    "8fe72732260b03eafc464568cf89048313e29def4ddd0ae2ba7e64776a528c44": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00083225,
+      "input_tokens": 965,
+      "latency_ms": 2009.48,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 394,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "MODIFY",
+            "rationale": "The signature change is breaking. Providing default values for the new parameters maintains backward compatibility with existing callers.",
+            "suggestion": {
+              "end_line": 22,
+              "explanation": "Restoring the original parameter order and providing defaults ensures existing callers do not break while allowing new functionality.",
+              "replacement_code": "export function formatLedgerAmount(netCents: number, currencyCode: string, localeTag: string = 'en-US', includeCode: boolean = false): string {",
+              "start_line": 17
+            }
+          },
+          {
+            "adjusted_severity": "WARNING",
+            "candidate_id": "b000-sec-000",
+            "confidence": 0.85,
+            "decision": "APPROVE",
+            "rationale": "The inclusion of an unsanitized string directly into the return value could lead to XSS if the localeTag is sourced from user input.",
+            "suggestion": {
+              "end_line": 27,
+              "explanation": "Sanitize the localeTag to prevent injection of malicious characters.",
+              "replacement_code": "  const safeLocale = localeTag.replace(/[^a-zA-Z0-9-]/g, ''); return includeCode ? `${sign}${currency} ${absMajor} (${safeLocale})` : `${sign}${absMajor}`;",
+              "start_line": 27
+            }
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1359
+    },
+    "9cde4fe969a843fcad855be3c7142bc1641f9dda1287c36e45617dbe188180f9": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00069875,
+      "input_tokens": 1157,
+      "latency_ms": 1606.43,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 273,
+      "parsed": {
+        "findings": [
+          {
+            "category": "XSS",
+            "confidence": 0.7,
+            "end_line": 27,
+            "evidence": "return includeCode ? `${sign}${currency} ${absMajor} (${localeTag})` : `${sign}${absMajor}`;",
+            "file_path": "src/billing/ledgerFormat.ts",
+            "severity": "WARNING",
+            "start_line": 27,
+            "suggestion": {
+              "end_line": 27,
+              "explanation": "The localeTag parameter is directly interpolated into the returned string. If this string is rendered in a browser context without proper escaping, it could lead to XSS. Sanitizing the input to allow only safe characters mitigates this risk.",
+              "replacement_code": "    const safeLocale = localeTag.replace(/[^a-zA-Z0-9-]/g, ''); return includeCode ? `${sign}${currency} ${absMajor} (${safeLocale})` : `${sign}${absMajor}`;",
+              "start_line": 27
+            },
+            "title": "Potential XSS via Unsanitized Locale Tag"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1430
+    }
+  },
+  "pr_id": "ts_09"
+}

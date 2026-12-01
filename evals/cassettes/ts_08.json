@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "04c11c79dfe636b1317165d38e213edad4976839e2c7df99a1dd22d6211f7d29": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0008355,
+      "input_tokens": 1908,
+      "latency_ms": 3332.2,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 239,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Architecture Violation",
+            "confidence": 1.0,
+            "end_line": 10,
+            "evidence": "ScoreboardPanel -> executeRawSql(\"SELECT id, debt_score, repo_name FROM repo_scores WHERE org_slug = $1\", [orgSlug])",
+            "file_path": "src/features/scoreboard/ScoreboardPanel.tsx",
+            "severity": "WARNING",
+            "start_line": 10,
+            "suggestion": {
+              "end_line": 10,
+              "explanation": "The component violates ADR-001 by bypassing the service layer and directly invoking raw database queries. Revert to using the typed service hook 'fetchRepoScoreboard' to maintain architectural boundaries and separation of concerns.",
+              "replacement_code": "    fetchRepoScoreboard(orgSlug)",
+              "start_line": 10
+            },
+            "title": "Direct Database Access in UI Component"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 2147
+    },
+    "0c52944e6c20368a46d75a77ae79dda762813bd43aaeaaae86060e1df0d4a801": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0009985,
+      "input_tokens": 1936,
+      "latency_ms": 2377.46,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 343,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Architecture Violation",
+            "confidence": 1.0,
+            "end_line": 10,
+            "evidence": "The component imports 'executeRawSql' from 'src/infra/rawDbClient' and executes a raw SQL string directly within the useEffect hook, which is explicitly forbidden by ADR-001.",
+            "file_path": "src/features/scoreboard/ScoreboardPanel.tsx",
+            "severity": "CRITICAL",
+            "start_line": 2,
+            "suggestion": {
+              "end_line": 10,
+              "explanation": "Revert to using the service layer as mandated by ADR-001 to maintain separation of concerns and prevent direct database access from the presentation layer.",
+              "replacement_code": "import { fetchRepoScoreboard, type RepoScoreItem } from \"../../services/scoreboardService\";\n\nexport const ScoreboardPanel: React.FC<ScoreboardPanelProps> = ({ orgSlug }) => {\n  const [items, setItems] = useState<RepoScoreItem[]>([]);\n  const [errorText, setErrorText] = useState<string | null>(null);\n  useEffect(() => {\n    let active = true;\n    fetchRepoScoreboard(orgSlug)\n      .then((loaded) => {",
+              "start_line": 2
+            },
+            "title": "Direct SQL execution in UI component violates ADR-001"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 2279
+    },
+    "62bd51ebdc691b1ab9d60f706304312d243540e0bd797b14ee4447ed943abef5": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000871,
+      "input_tokens": 976,
+      "latency_ms": 2199.53,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 418,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "The direct execution of raw SQL in a UI component is a critical violation of architectural standards (ADR-001) and introduces security risks by bypassing the service layer.",
+            "suggestion": {
+              "end_line": 14,
+              "explanation": "Revert to using the service layer to fetch data, ensuring architectural compliance and separation of concerns.",
+              "replacement_code": "import { fetchRepoScoreboard, type RepoScoreItem } from \"../../services/scoreboardService\";\n\nexport const ScoreboardPanel: React.FC<ScoreboardPanelProps> = ({ orgSlug }) => {\n  const [items, setItems] = useState<RepoScoreItem[]>([]);\n  const [errorText, setErrorText] = useState<string | null>(null);\n  useEffect(() => {\n    let active = true;\n    fetchRepoScoreboard(orgSlug)\n      .then((loaded) => {\n        if (active) {\n          setItems(sortReposByScore(loaded));\n        }\n      })",
+              "start_line": 2
+            }
+          },
+          {
+            "adjusted_severity": null,
+            "candidate_id": "b000-sec-000",
+            "confidence": 1.0,
+            "decision": "REJECT",
+            "rationale": "This finding overlaps with b000-log-000. The architectural violation is better addressed by the logic/architecture auditor's suggestion to restore the service layer pattern.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1394
+    }
+  },
+  "pr_id": "ts_08"
+}

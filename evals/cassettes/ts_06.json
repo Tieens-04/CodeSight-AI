@@ -1,0 +1,98 @@
+{
+  "entries": {
+    "37b64462a084fc6dce0b3cbf06c2ad3cb93edd5195ed78c95c6f8e604f6eedef": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000625,
+      "input_tokens": 1096,
+      "latency_ms": 1719.36,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 234,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Resource Leak",
+            "confidence": 1.0,
+            "end_line": 47,
+            "evidence": "void timerId;",
+            "file_path": "src/features/queue/LiveQueueMonitor.tsx",
+            "severity": "WARNING",
+            "start_line": 47,
+            "suggestion": {
+              "end_line": 47,
+              "explanation": "The removal of the cleanup function causes a memory leak and potential side effects, as the interval and event listeners are never cleared when the component unmounts or dependencies change.",
+              "replacement_code": "    return () => {\n      window.removeEventListener(\"resize\", handleResize);\n      window.removeEventListener(\"online\", handleOnline);\n      window.clearInterval(timerId);\n    };",
+              "start_line": 47
+            },
+            "title": "Missing cleanup for setInterval and event listeners"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1330
+    },
+    "6b9590a0d7a65da90ce187f44127febffda8c0c310a35b2f24b03bcf24a09554": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00044625,
+      "input_tokens": 537,
+      "latency_ms": 1674.52,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 208,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-sec-000",
+            "confidence": 1.0,
+            "decision": "MODIFY",
+            "rationale": "The removal of the cleanup function in the diff introduces a memory leak and potential state update errors on unmounted components. The original cleanup logic was correct and necessary.",
+            "suggestion": {
+              "end_line": 47,
+              "explanation": "Restore the cleanup function to prevent memory leaks and event listener accumulation.",
+              "replacement_code": "    return () => {\n      window.removeEventListener(\"resize\", handleResize);\n      window.removeEventListener(\"online\", handleOnline);\n      window.clearInterval(timerId);\n    };",
+              "start_line": 47
+            }
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 745
+    },
+    "889d053236fca06a968c525746fb113f2da760d1e5bc43c85f319f6eb95e8033": {
+      "attempts": 2,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0006815,
+      "input_tokens": 1124,
+      "latency_ms": 1799.99,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 267,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Memory Leak",
+            "confidence": 1.0,
+            "end_line": 47,
+            "evidence": "The useEffect hook registers window event listeners and a setInterval timer but the cleanup function was removed, causing memory leaks and potential duplicate execution on re-renders.",
+            "file_path": "src/features/queue/LiveQueueMonitor.tsx",
+            "severity": "CRITICAL",
+            "start_line": 41,
+            "suggestion": {
+              "end_line": 47,
+              "explanation": "Restoring the cleanup function ensures that event listeners are removed and the interval is cleared when the component unmounts or dependencies change.",
+              "replacement_code": "    return () => {\n      window.removeEventListener(\"resize\", handleResize);\n      window.removeEventListener(\"online\", handleOnline);\n      window.clearInterval(timerId);\n    };\n  }, [queueName, boundedInterval, onRefreshTick]);",
+              "start_line": 47
+            },
+            "title": "Uncleaned event listeners and interval timer"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1391
+    }
+  },
+  "pr_id": "ts_06"
+}

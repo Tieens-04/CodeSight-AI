@@ -476,6 +476,7 @@ async def test_sprint3_runner_and_webhook_dispatch_persist_debt_score_and_findin
         _env_file=None,
         github_token=SecretStr("ghp_test"),
         gemini_api_key=SecretStr("fake-gemini-key"),
+        critic_min_confidence=0.75,
     )
     payload = {
         "delivery_id": "deliv-ca21-1",
