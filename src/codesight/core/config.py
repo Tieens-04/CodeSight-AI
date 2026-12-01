@@ -104,6 +104,7 @@ class Settings(BaseSettings):
     llm_provider: Literal["gemini", "openai", "anthropic"] = "gemini"
     auditor_model: str = "gemini-2.5-flash"
     critic_model: str = "gemini-2.5-flash"
+    critic_min_confidence: float = Field(default=0.90, ge=0.75, le=1.0, allow_inf_nan=False)
     llm_max_concurrency: int = Field(default=3, ge=1, le=10)
     langfuse_tracing_enabled: bool = True
 
