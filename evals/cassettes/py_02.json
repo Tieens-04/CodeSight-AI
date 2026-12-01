@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "9308c946be820980a747c8ef8bd44a8435933b44468e5d648db286e896755fcc": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000632,
+      "input_tokens": 800,
+      "latency_ms": 1972.86,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 288,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-sec-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "The code introduces a hardcoded fallback secret, which is a critical security vulnerability. The proposed fix correctly enforces environment-based configuration.",
+            "suggestion": {
+              "end_line": 26,
+              "explanation": "Remove hardcoded fallback secret and enforce environment variable requirement.",
+              "replacement_code": "    signing_secret = os.getenv(\"SETTLEMENT_SIGNING_SECRET\")\n    if not signing_secret:\n        raise RuntimeError(\"SETTLEMENT_SIGNING_SECRET must be configured\")",
+              "start_line": 25
+            }
+          },
+          {
+            "adjusted_severity": null,
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "REJECT",
+            "rationale": "This finding overlaps with b000-sec-000 and is redundant.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1088
+    },
+    "9e298723c7fe6b76c9c7bfcc9c3a5554c6d55f804c2f3e97157b3f0ddf16c7b3": {
+      "attempts": 2,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00055125,
+      "input_tokens": 819,
+      "latency_ms": 2190.01,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 231,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Hardcoded Secret",
+            "confidence": 1.0,
+            "end_line": 26,
+            "evidence": "fallback_signing_secret = \"***REDACTED***\"",
+            "file_path": "src/config/gateway.py",
+            "severity": "CRITICAL",
+            "start_line": 25,
+            "suggestion": {
+              "end_line": 26,
+              "explanation": "Hardcoding secrets in source code exposes them to version control. Always use environment variables or a secure secret management service.",
+              "replacement_code": "    signing_secret = os.getenv(\"SETTLEMENT_SIGNING_SECRET\")\n    if not signing_secret:\n        raise RuntimeError(\"SETTLEMENT_SIGNING_SECRET must be configured\")",
+              "start_line": 25
+            },
+            "title": "Hardcoded sensitive signing secret"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1050
+    },
+    "e7fb3b7a0ec7bb207c4d37f7c12e7a9572a021a4117986e43c0ad5135b2f8a9f": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00058525,
+      "input_tokens": 847,
+      "latency_ms": 1917.0,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 249,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Security/Hardcoded Secret",
+            "confidence": 1.0,
+            "end_line": 26,
+            "evidence": "fallback_signing_secret = \"***REDACTED***\"",
+            "file_path": "src/config/gateway.py",
+            "severity": "CRITICAL",
+            "start_line": 25,
+            "suggestion": {
+              "end_line": 26,
+              "explanation": "Hardcoding fallback secrets, even for development, risks accidental exposure in production environments. Always enforce environment variable configuration for sensitive credentials.",
+              "replacement_code": "    signing_secret = os.getenv(\"SETTLEMENT_SIGNING_SECRET\")\n    if not signing_secret:\n        raise RuntimeError(\"SETTLEMENT_SIGNING_SECRET must be configured\")",
+              "start_line": 25
+            },
+            "title": "Hardcoded fallback secret in production configuration"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1096
+    }
+  },
+  "pr_id": "py_02"
+}

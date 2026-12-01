@@ -1,0 +1,98 @@
+{
+  "entries": {
+    "3b3445c437ce2d46e5a91a6d73e2bf11ac65c28afc8445fb8f28bf1c65cdb277": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00070025,
+      "input_tokens": 1331,
+      "latency_ms": 1910.59,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 245,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Path Traversal / Injection",
+            "confidence": 0.7,
+            "end_line": 50,
+            "evidence": "tax_bps = lookup_tax_bps(tax_jurisdiction)",
+            "file_path": "src/billing/calculator.py",
+            "severity": "WARNING",
+            "start_line": 50,
+            "suggestion": {
+              "end_line": 50,
+              "explanation": "The tax_jurisdiction parameter is passed directly to lookup_tax_bps. If this function performs file system lookups or database queries based on the string, it may be vulnerable to path traversal or injection. Implement a strict allow-list validation for the jurisdiction string.",
+              "replacement_code": "    tax_bps = lookup_tax_bps(validate_jurisdiction(tax_jurisdiction))",
+              "start_line": 50
+            },
+            "title": "Unvalidated tax_jurisdiction input used in lookup"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1576
+    },
+    "549fd247b8d69ad47bc35f0806792b6b713e3e80dd908fa3d32d030e48831e17": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00101025,
+      "input_tokens": 1359,
+      "latency_ms": 2625.82,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 447,
+      "parsed": {
+        "findings": [
+          {
+            "category": "API_BREAKING_CHANGE",
+            "confidence": 1.0,
+            "end_line": 56,
+            "evidence": "The function compute_checkout_total signature was modified (renamed region_code to tax_jurisdiction and discount_cents to coupon_amount_cents), but the caller in src/api/checkout.py still uses the old keyword arguments.",
+            "file_path": "src/billing/calculator.py",
+            "severity": "CRITICAL",
+            "start_line": 39,
+            "suggestion": {
+              "end_line": 56,
+              "explanation": "Reverted signature to maintain backward compatibility with existing callers in src/api/checkout.py. If new parameters are required, they should be added as optional arguments or via a new function version to avoid breaking existing API contracts.",
+              "replacement_code": "def compute_checkout_total(\n    subtotal_cents: int,\n    region_code: str,\n    currency_code: str = \"USD\",\n    *,\n    discount_cents: int = 0,\n) -> TaxQuote:\n    \"\"\"Compute final tax and total cents for a checkout subtotal.\"\"\"\n    applied_discount = clamp_discount(subtotal_cents, discount_cents)\n    taxable_cents = max(0, subtotal_cents - applied_discount)\n    tax_bps = lookup_tax_bps(region_code)\n    tax_cents = compute_tax_cents(taxable_cents, tax_bps)\n    return TaxQuote(\n        subtotal_cents=taxable_cents,\n        tax_cents=tax_cents,\n        total_cents=taxable_cents + tax_cents,\n    )",
+              "start_line": 39
+            },
+            "title": "Signature change breaks Section 4 Callers"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1806
+    },
+    "583e6425d47a8dc5909770e1eb0b3928055bf765fd55f9fb17a8e55859bf0ada": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00048575,
+      "input_tokens": 725,
+      "latency_ms": 1814.33,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 203,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "WARNING",
+            "candidate_id": "b000-sec-000",
+            "confidence": 0.85,
+            "decision": "APPROVE",
+            "rationale": "The input tax_jurisdiction is passed directly to a lookup function without validation, which poses a risk of injection or unexpected behavior if the lookup function relies on the string for file system or database queries.",
+            "suggestion": {
+              "end_line": 50,
+              "explanation": "Sanitize the input string before passing it to the lookup function to prevent potential injection or invalid lookups.",
+              "replacement_code": "    tax_bps = lookup_tax_bps(validate_jurisdiction(tax_jurisdiction))",
+              "start_line": 50
+            }
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 928
+    }
+  },
+  "pr_id": "py_08"
+}

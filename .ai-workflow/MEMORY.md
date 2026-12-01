@@ -29,6 +29,7 @@
 - **Deterministic Scoring, Smart Gate & 7d NFR-3 SHA Cache**: Use `Decimal` `TechnicalDebtScorer` (`70/20/15` caps), route `INFO` to `<details>` with `REQUEST_CHANGES -> COMMENT` self-review `422` fallback (`pre_422_fallback` supersede check), and key `RedisBlobSHACache` on full 40/64-hex `blob_sha` + `patch_fingerprint` while fetching RAM `after_sources` for cached suggestions and skipping writes on degraded RAG or truncated batches (`src/codesight/scoring/debt_scorer.py`, `src/codesight/scoring/report_composer.py`, `src/codesight/worker/sha_cache.py`, `src/codesight/worker/ai_review_pipeline.py`).
 - **Caller-owned OTel `SpanExporter` & Pre-cache CLI UUID Sync**: Pass `close_inner=False` on caller-injected `SpanExporter` and guard `LangfuseResourceManager._instances` with `_CLIENT_CACHE_LOCK` (`src/codesight/core/observability.py`); upsert `Repository` and read `repo_row.id` before `commit()` in CLI (`src/codesight/cli/commands/review.py`) so Webhook and CLI share canonical PostgreSQL UUID cache keys.
 - **Golden PR Benchmark Dataset & Dual-Layer Taxonomy**: Store synthetic PRs as self-contained JSON bundles under `evals/dataset/{python,typescript}/` hydrated in RAM via `evals/loader.py` (SHA-1 unified diff with `\ No newline` handling, AST/`tree-sitter` naive-import `baseline_tokens`, taxonomy-derived `map_runtime_category()`, and `StrictInt` line-range validation).
+- **Context Payload KPI & Production Critic Floor**: Measure KPI `token_reduction` via `TokenBudgetPacker` context payload vs baseline while logging `llm_input_tokens_total` for diagnostics, and default `Settings.critic_min_confidence=0.90` (`evals/run_benchmark.py`, `src/codesight/core/config.py`, `.agents/skills/codesight-kpi-benchmark/SKILL.md`).
 
 ---
 
@@ -46,6 +47,7 @@
 - **Technical Debt Scorer, Smart Gate, SHA Cache & Shared Pipeline**: `src/codesight/scoring/debt_scorer.py`, `src/codesight/scoring/report_composer.py`, `src/codesight/worker/sha_cache.py`, `src/codesight/worker/ai_review_pipeline.py`, `tests/unit/test_debt_scorer_formula.py`, `tests/unit/test_redis_blob_sha_cache.py`, `tests/unit/test_sprint3_runner_and_cli_review.py`
 - **Hermetic Live Docker Integration Suites (`5433` / `6381` / `6333-6334`)**: `tests/integration/test_week1_webhook_to_worker_e2e.py`, `tests/integration/test_week2_dual_lang_rag_e2e.py`, `tests/integration/test_week3_full_pipeline_e2e.py`, `tests/_helpers.py`
 - **Golden PR Dataset & 5-Gate Schema Tests**: `evals/loader.py`, `evals/dataset/ground_truth.json`, `tests/unit/test_eval_dataset_schema.py`
+- **DeepEval Benchmark Harness & Cassette Replay**: `evals/metrics.py`, `evals/judge.py`, `evals/cassette.py`, `evals/run_benchmark.py`, `docs/benchmark_results.md`, `tests/unit/test_eval_benchmark_harness.py`
 
 ---
 
@@ -65,3 +67,4 @@
 - **Docker port coexistence & hermetic teardown**: Scope Compose commands strictly with `docker compose -p codesight ...` (`5433`, `6381`, `6333/6334`, `8082`), never touch `flintflow-*` or `documind-*`, and isolate integration DB/Redis/Qdrant teardown in independent `try ... finally` blocks.
 - **Headed Playwright execution**: Always run Playwright browser checks for `/radar` UI in headed mode (`--headed` / `headless: false`) so browser execution stays visible on screen.
 - **Independent ground-truth evaluation**: Keep answer hints out of fixture snippets and assert strict 1-to-1 `(file_path, start_line, end_line)` spans (rejecting over-wide spans, duplicates, and safe-control false positives) (`tests/integration/test_security_auditor.py`).
+- **Non-deadlocking `LLMFactory` wrapper**: When wrapping an inner `LLMFactory` via `structured_invoker=`, assign the outer factory an unshared `asyncio.Semaphore` and `max_retries=0` so multi-batch `Send()` fan-outs never deadlock on the loop-shared `Semaphore(3)` or multiply retries (`evals/run_benchmark.py`).

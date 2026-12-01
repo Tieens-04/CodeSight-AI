@@ -499,9 +499,11 @@ def build_pr_review_graph(
     *,
     graph_config: ReviewGraphConfig | None = None,
     review_context: PRReviewContext | None = None,
+    settings: Settings | None = None,
 ) -> Any:
     """Compile the in-memory LangGraph StateGraph supporting single-batch and Send() Map-Reduce."""
     cfg = graph_config if graph_config is not None else ReviewGraphConfig()
+    effective_min_confidence = (settings or llm_factory.settings).critic_min_confidence
     auditor_user_budget = cfg.available_auditor_user_tokens()
     critic_user_budget = cfg.available_critic_payload_tokens()
 
@@ -550,6 +552,7 @@ def build_pr_review_graph(
             batch_context=batch_context,
             review_context=review_context,
             config=_node_config(config, role="critic", batch=batch),
+            min_confidence=effective_min_confidence,
         )
 
     async def plan_batches(state: PRReviewState) -> dict[str, Any]:
@@ -813,6 +816,7 @@ async def run_pr_review_graph(
         llm_factory,
         graph_config=cfg,
         review_context=review_context,
+        settings=effective_settings,
     )
     telemetry_session = create_langfuse_trace_session(
         settings=effective_settings,

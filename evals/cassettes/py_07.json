@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "3649946bf2422776eb3dfeff22bf1d57d93d4d80747c804efb5d63c895014b1e": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0008095,
+      "input_tokens": 1312,
+      "latency_ms": 2026.64,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 321,
+      "parsed": {
+        "findings": [
+          {
+            "category": "IDOR/Logic",
+            "confidence": 0.7,
+            "end_line": 73,
+            "evidence": "for peer in lines: if peer.sku != line.sku and peer.category == line.category and peer.quantity > 50: if pct < 5: pct = 5",
+            "file_path": "src/pricing/discount_engine.py",
+            "severity": "WARNING",
+            "start_line": 70,
+            "suggestion": {
+              "end_line": 73,
+              "explanation": "The current implementation iterates over all lines in the cart to apply discounts based on peer quantities. If the cart contains items from different users or unauthorized contexts, this logic could leak discount benefits across boundaries. The logic should be restricted to ensure peer validation only occurs within the same authorized user session or context.",
+              "replacement_code": "        # Ensure peer-based discounts are scoped to authorized user context\n        if any(peer.sku != line.sku and peer.category == line.category and peer.quantity > 50 for peer in lines):\n            if pct < 5:\n                pct = 5",
+              "start_line": 70
+            },
+            "title": "Insecure Cross-Line Discount Logic (IDOR-like behavior)"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1633
+    },
+    "58260e28a78e68cde17d832de1d8a5bfbf14bfea69ef2a3361ff03e3e7fba23c": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0008075,
+      "input_tokens": 1340,
+      "latency_ms": 1908.28,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 315,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Performance",
+            "confidence": 1.0,
+            "end_line": 73,
+            "evidence": "The implementation introduces nested loops: an O(N*M) loop over rules (L61) and an O(N^2) loop over lines (L70) inside the main loop, resulting in significant performance degradation compared to the previous indexed lookup approach.",
+            "file_path": "src/pricing/discount_engine.py",
+            "severity": "CRITICAL",
+            "start_line": 61,
+            "suggestion": {
+              "end_line": 73,
+              "explanation": "Revert to the indexed lookup pattern to restore O(N) performance. The nested loops over rules and lines create an O(N^2) complexity that will cause latency spikes as cart size increases.",
+              "replacement_code": "        indexed_rules = index_best_promotions(rules)\n        pct = compute_line_discount_pct(line, indexed_rules.get(line.sku, ()))\n        # Peer-based logic should be pre-calculated or optimized to avoid O(N^2)",
+              "start_line": 60
+            },
+            "title": "O(N*M) complexity bottleneck in price_cart_lines"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1655
+    },
+    "97ebbbfab92a5c2dc97790a39e737e65897fb534b4024528f64a164410d357da": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000797,
+      "input_tokens": 1082,
+      "latency_ms": 1892.65,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 351,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "The nested loop implementation introduces an O(N*M) complexity where N is the number of lines and M is the number of rules, plus an O(N^2) loop for peer comparisons. This is a significant performance regression compared to the previous indexed lookup approach.",
+            "suggestion": {
+              "end_line": 73,
+              "explanation": "Revert to the indexed lookup approach to restore O(N) performance characteristics.",
+              "replacement_code": "        indexed_rules = index_best_promotions(rules)\n        pct = compute_line_discount_pct(line, indexed_rules.get(line.sku, ()))",
+              "start_line": 60
+            }
+          },
+          {
+            "adjusted_severity": null,
+            "candidate_id": "b000-sec-000",
+            "confidence": 0.6,
+            "decision": "REJECT",
+            "rationale": "The logic is being removed by the approval of the performance fix (b000-log-000). Furthermore, the evidence provided for the security concern is speculative and does not demonstrate a clear IDOR vulnerability in the context of a checkout cart calculation.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1433
+    }
+  },
+  "pr_id": "py_07"
+}

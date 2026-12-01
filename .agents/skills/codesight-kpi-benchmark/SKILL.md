@@ -25,7 +25,7 @@ Defines the non-negotiable measurement contracts for `evals/run_benchmark.py`, D
    - Exact `file_path` match
    - Line window overlap within `±3` lines (`pred_start <= gt_end + 3` and `pred_end >= gt_start - 3`)
    - Matching category (`security` | `performance` | `architecture` | `correctness`) + DeepEval rubric score `>= 0.70`
-3. **Token Accounting:** `baseline_tokens` = full text of all modified files in the PR (pre-`FileFilter`) + naive imported files; `codesight_tokens` = total input tokens across all LangGraph LLM calls for that PR. Count offline or via `count_tokens` (0 generation quota).
+3. **Token Accounting:** `baseline_tokens` = full text of all modified files in the PR (pre-`FileFilter`) + naive imported files; `codesight_tokens` = AST/RAG context payload packed for review (`TokenBudgetPacker` `codesight_tokens`, or `annotated_diff` tokens when no bundle is built). Total billed multi-agent prompt tokens (`sum(m.input_tokens)` across LangGraph LLM calls) MUST still be recorded as `llm_input_tokens_total` for diagnostics. Count offline or via `count_tokens` (0 generation quota).
 
 ## Canonical Benchmark Artifact (`evals/results/latest_benchmark.json`)
 

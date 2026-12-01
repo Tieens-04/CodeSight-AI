@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "af0736c19a3841c23d8791e71174fb25eb024ce92dfbaea7f6168209a5370e97": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000695,
+      "input_tokens": 854,
+      "latency_ms": 2063.01,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 321,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-sec-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "The use of dangerouslySetInnerHTML with unsanitized input poses a critical XSS risk. Replacing it with a safe mapping approach is the correct remediation.",
+            "suggestion": {
+              "end_line": 63,
+              "explanation": "Reverting to safe rendering of paragraphs to prevent XSS injection.",
+              "replacement_code": "      <div className=\"mt-2 space-y-1 text-sm text-slate-300\">\n        {paragraphs.map((line, index) => (\n          <p key={`${authorId}-p-${index}`}>{line}</p>\n        ))}\n      </div>",
+              "start_line": 60
+            }
+          },
+          {
+            "adjusted_severity": null,
+            "candidate_id": "b000-log-000",
+            "confidence": 0.9,
+            "decision": "REJECT",
+            "rationale": "This finding overlaps with the critical security finding b000-sec-000. Per instructions, the security finding takes precedence.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1175
+    },
+    "b369f4390b047186ef5ca428687f2b4692e6d07cf4871cb598cb8e2fe522deb8": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00072,
+      "input_tokens": 1236,
+      "latency_ms": 1809.98,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 274,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Security/Architecture",
+            "confidence": 0.9,
+            "end_line": 63,
+            "evidence": "dangerouslySetInnerHTML={{ __html: bioText }}",
+            "file_path": "src/components/AuthorProfileCard.tsx",
+            "severity": "WARNING",
+            "start_line": 60,
+            "suggestion": {
+              "end_line": 63,
+              "explanation": "Reverting to safe React rendering of pre-processed paragraphs avoids XSS risks associated with raw HTML injection. If HTML rendering is required, ensure bioText is sanitized via a library like DOMPurify before passing to dangerouslySetInnerHTML.",
+              "replacement_code": "      <div className=\"mt-2 space-y-1 text-sm text-slate-300\">\n        {paragraphs.map((line, index) => (\n          <p key={`${authorId}-p-${index}`}>{line}</p>\n        ))}\n      </div>",
+              "start_line": 60
+            },
+            "title": "Unsanitized HTML injection via dangerouslySetInnerHTML"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1510
+    },
+    "fbd9d722190651c2bf33811d5129f661498a81308f6c065b370ad139858d9cda": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000713,
+      "input_tokens": 1208,
+      "latency_ms": 1836.16,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 274,
+      "parsed": {
+        "findings": [
+          {
+            "category": "XSS",
+            "confidence": 1.0,
+            "end_line": 63,
+            "evidence": "dangerouslySetInnerHTML={{ __html: bioText }}",
+            "file_path": "src/components/AuthorProfileCard.tsx",
+            "severity": "CRITICAL",
+            "start_line": 60,
+            "suggestion": {
+              "end_line": 63,
+              "explanation": "Using dangerouslySetInnerHTML with unsanitized input allows for arbitrary script execution. Reverting to rendering text content via React's safe mapping or using a library like DOMPurify is required to prevent XSS.",
+              "replacement_code": "      <div className=\"mt-2 space-y-1 text-sm text-slate-300\">\n        {paragraphs.map((line, index) => (\n          <p key={`${authorId}-p-${index}`}>{line}</p>\n        ))}\n      </div>",
+              "start_line": 60
+            },
+            "title": "Cross-Site Scripting (XSS) via dangerouslySetInnerHTML"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1482
+    }
+  },
+  "pr_id": "ts_01"
+}

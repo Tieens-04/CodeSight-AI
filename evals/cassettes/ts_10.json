@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "6b8fc8ea9792d48f7683e99d6f820ece8411f117712f91df57cfda9d931c4523": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0006485,
+      "input_tokens": 704,
+      "latency_ms": 1901.2,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 315,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-sec-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "The removal of the cleanup function in the useEffect hook causes a critical resource leak by failing to clear the interval and remove event listeners, which will lead to memory exhaustion and unintended side effects.",
+            "suggestion": {
+              "end_line": 43,
+              "explanation": "Restore the cleanup function to properly clear the interval and remove event listeners when the component unmounts or dependencies change.",
+              "replacement_code": "    return () => {\n      window.removeEventListener(\"focus\", handleFocus);\n      window.removeEventListener(\"blur\", handleBlur);\n      window.clearInterval(handleId);\n    };",
+              "start_line": 43
+            }
+          },
+          {
+            "adjusted_severity": null,
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "REJECT",
+            "rationale": "This finding overlaps with b000-sec-000. Per instructions, the security auditor finding is prioritized.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1019
+    },
+    "6f57b6bb6573a988bcfafd8548f3d8cb662d0480fa9bb8409fe4c5685c232f4e": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00063825,
+      "input_tokens": 1071,
+      "latency_ms": 2065.15,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 247,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Resource Leak",
+            "confidence": 1.0,
+            "end_line": 43,
+            "evidence": "The useEffect hook registers event listeners and a setInterval timer but the cleanup function was removed, leading to memory leaks and multiple active intervals on re-renders.",
+            "file_path": "src/features/telemetry/TelemetryTicker.tsx",
+            "severity": "CRITICAL",
+            "start_line": 43,
+            "suggestion": {
+              "end_line": 43,
+              "explanation": "Restore the cleanup function to remove event listeners and clear the interval when the component unmounts or dependencies change.",
+              "replacement_code": "    return () => {\n      window.removeEventListener(\"focus\", handleFocus);\n      window.removeEventListener(\"blur\", handleBlur);\n      window.clearInterval(handleId);\n    };",
+              "start_line": 43
+            },
+            "title": "Uncleaned useEffect side effects"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1318
+    },
+    "c14e1990a33ddc59fb0143960e5561930c257111dcc34df023432bdd355aeb8a": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00062825,
+      "input_tokens": 1043,
+      "latency_ms": 1829.22,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 245,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Resource Leak",
+            "confidence": 1.0,
+            "end_line": 43,
+            "evidence": "void handleId;",
+            "file_path": "src/features/telemetry/TelemetryTicker.tsx",
+            "severity": "CRITICAL",
+            "start_line": 43,
+            "suggestion": {
+              "end_line": 43,
+              "explanation": "The interval created by window.setInterval is never cleared, leading to a memory leak and potential performance degradation as the component re-renders or unmounts. The cleanup function must be restored to clear the interval and remove event listeners.",
+              "replacement_code": "    return () => {\n      window.removeEventListener(\"focus\", handleFocus);\n      window.removeEventListener(\"blur\", handleBlur);\n      window.clearInterval(handleId);\n    };",
+              "start_line": 43
+            },
+            "title": "Missing interval cleanup in useEffect"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1288
+    }
+  },
+  "pr_id": "ts_10"
+}

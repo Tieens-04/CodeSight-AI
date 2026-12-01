@@ -55,6 +55,9 @@ dev = [
     "ruff>=0.8",
     "types-pyyaml>=6.0.12",
 ]
+eval = [
+    "deepeval>=4.3.6",
+]
 
 [tool.ruff]
 target-version = "py312"
@@ -72,10 +75,11 @@ plugins = ["pydantic.mypy"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["asyncpg.*", "billiard.*", "celery.*", "grpc.*"]
+module = ["asyncpg.*", "billiard.*", "celery.*", "deepeval.*", "grpc.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
+addopts = ["-p", "no:deepeval"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]

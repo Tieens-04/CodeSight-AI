@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "028b56bae0c641f58954e5107cf6f75b3686d4b14ed8422561ceee6e678c07f7": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0006895,
+      "input_tokens": 1186,
+      "latency_ms": 1754.39,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 262,
+      "parsed": {
+        "findings": [
+          {
+            "category": "SSRF",
+            "confidence": 0.7,
+            "end_line": 51,
+            "evidence": "const url = buildRepoSummaryEndpoint(baseUrl, repoId); const response = await fetcher(url, { method: \"GET\" });",
+            "file_path": "src/api/repoSummaries.ts",
+            "severity": "WARNING",
+            "start_line": 50,
+            "suggestion": {
+              "end_line": 51,
+              "explanation": "Ensure the constructed URL remains within the expected base domain to prevent SSRF attacks where an attacker might manipulate repoId to point to internal services.",
+              "replacement_code": "    const url = buildRepoSummaryEndpoint(baseUrl, repoId);\n    if (!url.startsWith(baseUrl)) throw new Error(\"Invalid URL\");\n    const response = await fetcher(url, { method: \"GET\" });",
+              "start_line": 50
+            },
+            "title": "Potential SSRF via Unvalidated URL Construction"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1448
+    },
+    "2280b824e88f2e3dd608bca032f8c07c8038ab52dc8d8bd0155b5c47ac9582cb": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0008525,
+      "input_tokens": 1082,
+      "latency_ms": 1902.15,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 388,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "The sequential loop introduces significant performance degradation (N+1 latency) compared to the original Promise.all implementation.",
+            "suggestion": {
+              "end_line": 58,
+              "explanation": "Reverting to Promise.all restores concurrent execution, eliminating the N+1 network latency issue.",
+              "replacement_code": "const results = await Promise.all(uniqueIds.map(async (repoId) => { const url = buildRepoSummaryEndpoint(baseUrl, repoId); const response = await fetcher(url, { method: \"GET\" }); if (!response.ok) return { repoId, summary: null }; const data = (await response.json()) as RepositorySummary; return { repoId, summary: data }; })); const items = results.filter(r => r.summary !== null).map(r => r.summary!); const failedIds = results.filter(r => r.summary === null).map(r => r.repoId);",
+              "start_line": 49
+            }
+          },
+          {
+            "adjusted_severity": "INFO",
+            "candidate_id": "b000-sec-000",
+            "confidence": 0.7,
+            "decision": "REJECT",
+            "rationale": "The SSRF concern is speculative; buildRepoSummaryEndpoint is assumed to be a trusted internal utility. The performance issue is the primary regression here.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1470
+    },
+    "c5a241f6f60275a500a7252604b4c75c4e5489842d0687685398d64d9971ba37": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000812,
+      "input_tokens": 1214,
+      "latency_ms": 3040.66,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 339,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Performance",
+            "confidence": 1.0,
+            "end_line": 58,
+            "evidence": "The refactor replaced a concurrent Promise.all execution with a sequential for-loop containing an await fetcher(url) call, causing N+1 network latency.",
+            "file_path": "src/api/repoSummaries.ts",
+            "severity": "CRITICAL",
+            "start_line": 49,
+            "suggestion": {
+              "end_line": 58,
+              "explanation": "Restore concurrent execution using Promise.all to avoid blocking the event loop sequentially for each network request.",
+              "replacement_code": "    const results = await Promise.all(uniqueIds.map(async (repoId) => {\n      const url = buildRepoSummaryEndpoint(baseUrl, repoId);\n      const response = await fetcher(url, { method: \"GET\" });\n      if (!response.ok) return { repoId, data: null };\n      return { repoId, data: (await response.json()) as RepositorySummary };\n    }));\n    for (const { repoId, data } of results) {\n      if (data) items.push(data);\n      else failedIds.push(repoId);\n    }",
+              "start_line": 49
+            },
+            "title": "Sequential await loop in async function"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1553
+    }
+  },
+  "pr_id": "ts_05"
+}

@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "23da6c751b2e84d34a41a4bacc41c655818563e21d13bfed36036810639ae62e": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00071725,
+      "input_tokens": 1015,
+      "latency_ms": 2008.56,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 309,
+      "parsed": {
+        "findings": [
+          {
+            "category": "SQL injection",
+            "confidence": 1.0,
+            "end_line": 60,
+            "evidence": "raw_sql = (f\"FROM orders WHERE status = '{status_filter}' ORDER BY created_at DESC LIMIT {safe_limit}\")\nrows = (await session.execute(text(raw_sql))).all()",
+            "file_path": "src/repositories/order_repo.py",
+            "severity": "CRITICAL",
+            "start_line": 56,
+            "suggestion": {
+              "end_line": 60,
+              "explanation": "Reverted to using parameterized queries. Using f-strings to construct SQL queries allows for SQL injection attacks if the input variables are not properly sanitized.",
+              "replacement_code": "    stmt = text(\n        \"SELECT id, customer_id, status, total_cents, created_at \"\n        \"FROM orders WHERE status = :status ORDER BY created_at DESC LIMIT :limit\"\n    )\n    rows = (await session.execute(stmt, {\"status\": status_filter, \"limit\": safe_limit})).all()",
+              "start_line": 56
+            },
+            "title": "SQL Injection via f-string interpolation"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1324
+    },
+    "334af6fd941b0c53e402fcdb17bae801c6a32749f8d11f78cec5fb2fd4dfe5d9": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00066875,
+      "input_tokens": 1043,
+      "latency_ms": 1874.34,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 272,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Security/SQL Injection",
+            "confidence": 1.0,
+            "end_line": 60,
+            "evidence": "raw_sql = (f\"FROM orders WHERE status = '{status_filter}' ORDER BY created_at DESC LIMIT {safe_limit}\")",
+            "file_path": "src/repositories/order_repo.py",
+            "severity": "CRITICAL",
+            "start_line": 56,
+            "suggestion": {
+              "end_line": 60,
+              "explanation": "Reverted to parameterized queries to prevent SQL injection vulnerabilities introduced by f-string interpolation.",
+              "replacement_code": "    stmt = text(\"SELECT id, customer_id, status, total_cents, created_at FROM orders WHERE status = :status ORDER BY created_at DESC LIMIT :limit\")\n    rows = (await session.execute(stmt, {\"status\": status_filter, \"limit\": safe_limit})).all()",
+              "start_line": 56
+            },
+            "title": "SQL Injection via f-string interpolation"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1315
+    },
+    "fe6ceeec58267aa6db2c35c4aeef22eabbf5a41bac488d6739e6c4aeed9ee189": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00068975,
+      "input_tokens": 875,
+      "latency_ms": 1595.24,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 314,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-sec-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "The code introduces a critical SQL injection vulnerability by replacing parameterized queries with f-string interpolation. This must be reverted to use bind parameters.",
+            "suggestion": {
+              "end_line": 60,
+              "explanation": "Revert to using SQLAlchemy bind parameters to prevent SQL injection.",
+              "replacement_code": "    stmt = text(\"SELECT id, customer_id, status, total_cents, created_at FROM orders WHERE status = :status ORDER BY created_at DESC LIMIT :limit\")\n    rows = (await session.execute(stmt, {\"status\": status_filter, \"limit\": safe_limit})).all()",
+              "start_line": 56
+            }
+          },
+          {
+            "adjusted_severity": null,
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "REJECT",
+            "rationale": "This finding overlaps with b000-sec-000 and is redundant.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1189
+    }
+  },
+  "pr_id": "py_01"
+}
