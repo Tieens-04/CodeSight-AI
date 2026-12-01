@@ -1,0 +1,35 @@
+{
+  "entries": {
+    "b20227c4e31603a3c2e1c98a9220d24b4c1bea07fe9bd3f1356a4ae0d41a3de3": {
+      "attempts": 2,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00034025,
+      "input_tokens": 1307,
+      "latency_ms": 1282.95,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 9,
+      "parsed": {
+        "findings": []
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1316
+    },
+    "ca064475ba3de17c77cdaa90f832e3b49115c34605da0f8ed2e43cb7384314d7": {
+      "attempts": 4,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00033325,
+      "input_tokens": 1279,
+      "latency_ms": 1104.32,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 9,
+      "parsed": {
+        "findings": []
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1288
+    }
+  },
+  "pr_id": "ts_11"
+}

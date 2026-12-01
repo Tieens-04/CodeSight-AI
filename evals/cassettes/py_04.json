@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "086c35493faf1d9d67f56805b9955ec43d1262d95483b634084ceb066b0dcf7d": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0006175,
+      "input_tokens": 652,
+      "latency_ms": 1746.29,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 303,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-sec-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "The removal of the tenant_id check creates a critical IDOR vulnerability. The proposed fix correctly enforces tenant isolation.",
+            "suggestion": {
+              "end_line": 56,
+              "explanation": "Re-implementing the tenant isolation check to prevent unauthorized access to invoices belonging to other tenants.",
+              "replacement_code": "    if record.tenant_id != tenant_id:\n        raise PermissionError(\"Unauthorized access to invoice\")",
+              "start_line": 56
+            }
+          },
+          {
+            "adjusted_severity": null,
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "REJECT",
+            "rationale": "This finding overlaps with b000-sec-000. The security-focused fix is preferred over the logic-focused one as it explicitly raises a PermissionError rather than returning None, which is more appropriate for an access control violation.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 955
+    },
+    "454b4686770ffc9d5ca2e851a26fef789013957ad74459f43337672cd57c4050": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00059425,
+      "input_tokens": 991,
+      "latency_ms": 1630.55,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 231,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Security/Logic",
+            "confidence": 1.0,
+            "end_line": 56,
+            "evidence": "The function get_invoice_for_tenant removes the tenant_id validation check (record.tenant_id != tenant_id), allowing any authenticated user to access any invoice record regardless of workspace ownership.",
+            "file_path": "src/services/invoice_service.py",
+            "severity": "CRITICAL",
+            "start_line": 56,
+            "suggestion": {
+              "end_line": 56,
+              "explanation": "Restore the tenant_id validation check to ensure that users can only access invoices belonging to their own tenant.",
+              "replacement_code": "    if record.tenant_id != tenant_id:\n        return None",
+              "start_line": 56
+            },
+            "title": "Broken Access Control: Tenant Isolation Bypass"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1222
+    },
+    "82b95ba68ea8e5932bf3af6b450a8ef729838840ff5095b169578887bfda5fb2": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00059775,
+      "input_tokens": 963,
+      "latency_ms": 1638.87,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 238,
+      "parsed": {
+        "findings": [
+          {
+            "category": "IDOR",
+            "confidence": 1.0,
+            "end_line": 56,
+            "evidence": "L056 | +     _ = tenant_id",
+            "file_path": "src/services/invoice_service.py",
+            "severity": "CRITICAL",
+            "start_line": 56,
+            "suggestion": {
+              "end_line": 56,
+              "explanation": "The removal of the tenant_id ownership check allows any authenticated user to access any invoice ID, leading to an Insecure Direct Object Reference (IDOR) vulnerability. The check must be restored to ensure the invoice belongs to the requesting tenant.",
+              "replacement_code": "    if record.tenant_id != tenant_id:\n        raise PermissionError(\"Unauthorized access to invoice\")",
+              "start_line": 56
+            },
+            "title": "Missing Authorization Check (Broken Access Control)"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1201
+    }
+  },
+  "pr_id": "py_04"
+}

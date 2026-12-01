@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "1032512914009438ec26b68a8de5eb8a4904ac5ecc9e30069bca98c3fc080dcb": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000636,
+      "input_tokens": 948,
+      "latency_ms": 1923.07,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 266,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Security/Architecture",
+            "confidence": 1.0,
+            "end_line": 65,
+            "evidence": "The removal of validate_webhook_url(webhook_url) at L063 allows arbitrary URLs to be passed to the httpx client, potentially enabling SSRF attacks.",
+            "file_path": "src/webhooks/dispatcher.py",
+            "severity": "CRITICAL",
+            "start_line": 63,
+            "suggestion": {
+              "end_line": 65,
+              "explanation": "Re-introduce the validation logic to ensure the target URL is safe before dispatching the request.",
+              "replacement_code": "    safe_url = validate_webhook_url(webhook_url)\n    async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:\n        response = await client.post(safe_url, json=event_payload)",
+              "start_line": 63
+            },
+            "title": "Removal of URL validation in webhook dispatcher"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1214
+    },
+    "4625ac60c96fd3e4a6766fbd03cb5261270518a57f37c22e5915e9d9447e0ddd": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00072825,
+      "input_tokens": 897,
+      "latency_ms": 1779.59,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 336,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-sec-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "The removal of URL validation introduces a critical SSRF vulnerability. The proposed fix restores validation and correctly disables redirects to prevent bypasses.",
+            "suggestion": {
+              "end_line": 65,
+              "explanation": "Re-introduce URL validation and disable redirects to mitigate SSRF risks.",
+              "replacement_code": "    target_url = validate_webhook_url(webhook_url.strip())\n    async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:\n        response = await client.post(target_url, json=event_payload)",
+              "start_line": 63
+            }
+          },
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "REJECT",
+            "rationale": "This candidate overlaps with the security finding b000-sec-000. The security finding is prioritized, and this candidate's suggestion incorrectly enables redirects (follow_redirects=True), which is insecure.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1233
+    },
+    "703acda1d13fcb4b9288a8df9c46103c67ef77a76acf2e092f85063889c1ae53": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000626,
+      "input_tokens": 920,
+      "latency_ms": 1626.98,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 264,
+      "parsed": {
+        "findings": [
+          {
+            "category": "SSRF",
+            "confidence": 1.0,
+            "end_line": 65,
+            "evidence": "target_url = webhook_url.strip() ... response = await client.post(target_url, json=event_payload)",
+            "file_path": "src/webhooks/dispatcher.py",
+            "severity": "CRITICAL",
+            "start_line": 63,
+            "suggestion": {
+              "end_line": 65,
+              "explanation": "Re-introduced URL validation to prevent SSRF attacks and disabled follow_redirects to prevent open redirect exploitation.",
+              "replacement_code": "    target_url = validate_webhook_url(webhook_url.strip())\n    async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:\n        response = await client.post(target_url, json=event_payload)",
+              "start_line": 63
+            },
+            "title": "Unvalidated URL in Webhook Dispatcher"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1184
+    }
+  },
+  "pr_id": "py_03"
+}

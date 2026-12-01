@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "60ef13857cf6ea6ea8f32ca4c37d2546689b97f8e5eb8924529dbdfb08e539e9": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00073375,
+      "input_tokens": 1009,
+      "latency_ms": 3482.84,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 321,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Side Effect / Mutation",
+            "confidence": 1.0,
+            "end_line": 41,
+            "evidence": "The function now casts 'target' to 'mutable' and performs direct assignment (mutable[key] = val), which mutates the input object instead of returning a new object as the original implementation did.",
+            "file_path": "src/utils/settingsMerge.ts",
+            "severity": "CRITICAL",
+            "start_line": 32,
+            "suggestion": {
+              "end_line": 41,
+              "explanation": "Revert to immutable pattern to prevent side effects on the original 'target' object, which is critical for state management consistency.",
+              "replacement_code": "  const result = { ...target };\n  for (const key of Object.keys(overrides)) {\n    const val = overrides[key];\n    if (isPlainRecord(result[key]) && isPlainRecord(val)) {\n      result[key] = mergeWorkspaceSettings(result[key] as JsonObject, val);\n    } else {\n      result[key] = val;\n    }\n  }\n  return result;",
+              "start_line": 32
+            },
+            "title": "In-place mutation of input object in merge function"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1330
+    },
+    "b20ec5c4b78cd98bbf3ab0a48271e4c2ccf4b754fb8efe712d76f23eae4a8e8d": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000816,
+      "input_tokens": 984,
+      "latency_ms": 2180.69,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 380,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-sec-000",
+            "confidence": 0.95,
+            "decision": "MODIFY",
+            "rationale": "The current implementation mutates the input object and is vulnerable to prototype pollution. The security fix must also address the mutation issue to ensure functional correctness and safety.",
+            "suggestion": {
+              "end_line": 41,
+              "explanation": "Reverts to immutable pattern to prevent side effects while adding explicit checks to block prototype pollution keys.",
+              "replacement_code": "  const result = { ...target };\n  for (const key of Object.keys(overrides)) {\n    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;\n    const val = overrides[key];\n    if (isPlainRecord(result[key]) && isPlainRecord(val)) {\n      result[key] = mergeWorkspaceSettings(result[key] as JsonObject, val);\n    } else {\n      result[key] = val;\n    }\n  }\n  return result;",
+              "start_line": 32
+            }
+          },
+          {
+            "adjusted_severity": null,
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "REJECT",
+            "rationale": "This finding is superseded by the security-focused modification which addresses both the mutation and the prototype pollution vulnerability.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1364
+    },
+    "f62078b004e102fdd93f75526455d0dfe86b368ce964fc58f24f879732e7540d": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00075225,
+      "input_tokens": 981,
+      "latency_ms": 3135.16,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 338,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Prototype Pollution",
+            "confidence": 0.85,
+            "end_line": 41,
+            "evidence": "const mutable = target as Record<string, unknown>; ... mutable[key] = val;",
+            "file_path": "src/utils/settingsMerge.ts",
+            "severity": "WARNING",
+            "start_line": 32,
+            "suggestion": {
+              "end_line": 41,
+              "explanation": "The removal of the isSafePropertyKey check allows arbitrary keys to be assigned to the target object, which can lead to prototype pollution if the input is attacker-controlled. Added a check to block sensitive prototype keys.",
+              "replacement_code": "  const mutable = target as Record<string, unknown>;\n  for (const key of Object.keys(overrides)) {\n    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;\n    const val = overrides[key];\n    if (isPlainRecord(mutable[key]) && isPlainRecord(val)) {\n      mutable[key] = mergeWorkspaceSettings(mutable[key] as JsonObject, val);\n    } else {\n      mutable[key] = val;\n    }\n  }\n  return mutable;",
+              "start_line": 32
+            },
+            "title": "Prototype Pollution via Object Property Assignment"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1319
+    }
+  },
+  "pr_id": "ts_04"
+}

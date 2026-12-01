@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "006a8b6cb14cd249aaeb8c91e5b8957f1a521e2156cdec6936d8b3eb6e767ed2": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00079725,
+      "input_tokens": 933,
+      "latency_ms": 2158.96,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 376,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "The candidate correctly identifies a critical N+1 query performance issue introduced in the diff. The proposed batching strategy is the standard and correct fix.",
+            "suggestion": {
+              "end_line": 68,
+              "explanation": "Revert to batch query pattern to avoid N+1 database roundtrips.",
+              "replacement_code": "    order_ids = [order.id for order in orders]\n    stmt = select(line_item_table).where(getattr(line_item_table, \"order_id\").in_(order_ids))\n    rows = (await session.execute(stmt)).scalars().all()\n    grouped = group_items_by_order(list(rows))\n    for order in orders:\n        items = grouped.get(order.id, [])",
+              "start_line": 66
+            }
+          },
+          {
+            "adjusted_severity": null,
+            "candidate_id": "b000-sec-000",
+            "confidence": 0.9,
+            "decision": "REJECT",
+            "rationale": "This candidate covers the same issue as b000-log-000 but with lower confidence and redundant reporting. Per instructions, the security auditor finding is superseded by the logic auditor finding on the same lines.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1309
+    },
+    "4dbd75091b8cdf2982b0ab5842d2891f9b70cc29889d41baf48c5abf32fa78c4": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0007315,
+      "input_tokens": 1042,
+      "latency_ms": 2285.41,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 314,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Performance",
+            "confidence": 1.0,
+            "end_line": 68,
+            "evidence": "The loop at line 66 executes an await session.execute(stmt) call for every order in the sequence, resulting in N database roundtrips instead of a single batch query.",
+            "file_path": "src/billing/order_loader.py",
+            "severity": "CRITICAL",
+            "start_line": 66,
+            "suggestion": {
+              "end_line": 68,
+              "explanation": "Reverting to batch fetching using the SQL IN operator to reduce database roundtrips from O(N) to O(1).",
+              "replacement_code": "    order_ids = [order.id for order in orders]\n    stmt = select(line_item_table).where(getattr(line_item_table, \"order_id\").in_(order_ids))\n    rows = (await session.execute(stmt)).scalars().all()\n    grouped = group_items_by_order(list(rows))\n    for order in orders:\n        items = grouped.get(order.id, [])",
+              "start_line": 66
+            },
+            "title": "N+1 Database Query Pattern"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1356
+    },
+    "54934f255993edca3e63c34a09fd5142884fd5c95e4174349237f0c3c7630551": {
+      "attempts": 2,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0007785,
+      "input_tokens": 1014,
+      "latency_ms": 2186.73,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 350,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Performance/N+1 Query",
+            "confidence": 0.9,
+            "end_line": 68,
+            "evidence": "for order in orders: stmt = select(line_item_table).where(getattr(line_item_table, \"order_id\") == order.id); items = list((await session.execute(stmt)).scalars().all())",
+            "file_path": "src/billing/order_loader.py",
+            "severity": "WARNING",
+            "start_line": 66,
+            "suggestion": {
+              "end_line": 68,
+              "explanation": "The current implementation executes a database query inside a loop (N+1 problem). It is more efficient to fetch all related items in a single query using an 'IN' clause and group them in memory.",
+              "replacement_code": "        order_ids = [o.id for o in orders]\n        stmt = select(line_item_table).where(getattr(line_item_table, \"order_id\").in_(order_ids))\n        all_items = (await session.execute(stmt)).scalars().all()\n        grouped = group_items_by_order(list(all_items))\n        for order in orders:\n            items = grouped.get(order.id, [])",
+              "start_line": 66
+            },
+            "title": "N+1 Query Pattern Introduced"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1364
+    }
+  },
+  "pr_id": "py_05"
+}

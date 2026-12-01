@@ -1,0 +1,106 @@
+{
+  "entries": {
+    "b418640bbd2d5629b9c85fddb9946938cb7d6171292131615ac722d655f83ce8": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.00072625,
+      "input_tokens": 799,
+      "latency_ms": 2177.22,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 351,
+      "parsed": {
+        "verdicts": [
+          {
+            "adjusted_severity": "CRITICAL",
+            "candidate_id": "b000-sec-000",
+            "confidence": 1.0,
+            "decision": "APPROVE",
+            "rationale": "Hardcoded secrets in client-side code pose a critical security risk as they are exposed to end-users. The proposed fix correctly moves the secret to an environment variable.",
+            "suggestion": {
+              "end_line": 47,
+              "explanation": "Replace hardcoded secret with environment variable access to prevent credential exposure.",
+              "replacement_code": "  const NEXT_PUBLIC_SIGNING_SECRET = process.env.NEXT_PUBLIC_SIGNING_SECRET;\n  return {\n    \"Content-Type\": \"application/json\",\n    \"X-Public-App-Id\": config.publicAppId,\n    \"X-Client-Token\": NEXT_PUBLIC_SIGNING_SECRET,\n    \"X-Deploy-Env\": config.environment\n  };",
+              "start_line": 43
+            }
+          },
+          {
+            "adjusted_severity": null,
+            "candidate_id": "b000-log-000",
+            "confidence": 1.0,
+            "decision": "REJECT",
+            "rationale": "This finding overlaps with b000-sec-000 and is redundant. The security auditor finding is prioritized.",
+            "suggestion": null
+          }
+        ]
+      },
+      "role": "critic",
+      "schema_name": "LLMCriticDraftOutput",
+      "total_tokens": 1150
+    },
+    "d374443121ee6655f9bc20a2e46a38f6ad3672370c5773011db7f241a45a7712": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.0006495,
+      "input_tokens": 768,
+      "latency_ms": 3545.63,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 305,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Hardcoded Secrets",
+            "confidence": 1.0,
+            "end_line": 47,
+            "evidence": "const NEXT_PUBLIC_SIGNING_SECRET = \"***REDACTED***\"; ... \"X-Client-Token\": NEXT_PUBLIC_SIGNING_SECRET,",
+            "file_path": "src/config/telemetryClient.ts",
+            "severity": "CRITICAL",
+            "start_line": 43,
+            "suggestion": {
+              "end_line": 47,
+              "explanation": "Hardcoded secrets should never be committed to source control. Use environment variables to inject sensitive configuration at runtime.",
+              "replacement_code": "  const NEXT_PUBLIC_SIGNING_SECRET = process.env.NEXT_PUBLIC_SIGNING_SECRET;\n  return {\n    \"Content-Type\": \"application/json\",\n    \"X-Public-App-Id\": config.publicAppId,\n    \"X-Client-Token\": NEXT_PUBLIC_SIGNING_SECRET || \"\",\n    \"X-Deploy-Env\": config.environment,\n  };",
+              "start_line": 43
+            },
+            "title": "Hardcoded API Secret in Client-Side Configuration"
+          }
+        ]
+      },
+      "role": "security_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1073
+    },
+    "eba33dab65002a286968f1debfdaac9d5bbe8ada97959ba303d32dd35b0f2321": {
+      "attempts": 1,
+      "batch_index": 0,
+      "estimated_cost_usd": 0.000589,
+      "input_tokens": 796,
+      "latency_ms": 1866.35,
+      "model_name": "gemini-3.1-flash-lite",
+      "output_tokens": 260,
+      "parsed": {
+        "findings": [
+          {
+            "category": "Security",
+            "confidence": 1.0,
+            "end_line": 47,
+            "evidence": "const NEXT_PUBLIC_SIGNING_SECRET = \"***REDACTED***\";",
+            "file_path": "src/config/telemetryClient.ts",
+            "severity": "CRITICAL",
+            "start_line": 43,
+            "suggestion": {
+              "end_line": 47,
+              "explanation": "Hardcoded secrets must be removed. Use environment variables to manage sensitive configuration tokens.",
+              "replacement_code": "    const NEXT_PUBLIC_SIGNING_SECRET = process.env.NEXT_PUBLIC_SIGNING_SECRET;\n    return {\n      \"Content-Type\": \"application/json\",\n      \"X-Public-App-Id\": config.publicAppId,\n      \"X-Client-Token\": NEXT_PUBLIC_SIGNING_SECRET || \"\",",
+              "start_line": 43
+            },
+            "title": "Hardcoded Secret Detected"
+          }
+        ]
+      },
+      "role": "logic_performance_auditor",
+      "schema_name": "LLMAuditorDraftOutput",
+      "total_tokens": 1056
+    }
+  },
+  "pr_id": "ts_02"
+}
