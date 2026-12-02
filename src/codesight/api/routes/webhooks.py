@@ -24,6 +24,9 @@ from codesight.core.config import Settings, get_settings
 from codesight.db.models import Repository, WebhookEvent
 from codesight.db.repositories import upsert_repository
 from codesight.vcs.github_auth import GitHubAuthConfigError, validate_repo_full_name
+from codesight.worker.celery_app import (
+    PRMergedWebhookDispatchPayload as PRMergedWebhookDispatchPayload,
+)
 from codesight.worker.celery_app import celery_app
 from codesight.worker.supersede_lock import (
     PR_SUPERSEDE_TTL_SECONDS,
@@ -90,6 +93,10 @@ class WebhookDispatcher(Protocol):
 
     async def dispatch_pull_request(self, payload: PRWebhookDispatchPayload) -> str | None:
         """Enqueue a pull_request review job and return its task ID, or None if stale."""
+        ...
+
+    async def dispatch_pull_request_merged(self, payload: PRMergedWebhookDispatchPayload) -> str:
+        """Enqueue a merged-PR suggestion acceptance job and return its task ID."""
         ...
 
     async def dispatch_push(self, payload: PushWebhookDispatchPayload) -> str:
@@ -215,6 +222,15 @@ class CeleryWebhookDispatcher:
 
         return task_id
 
+    async def dispatch_pull_request_merged(self, payload: PRMergedWebhookDispatchPayload) -> str:
+        target = self._app if self._app is not None else celery_app
+        return await self._publish_task(
+            target,
+            "codesight.webhook.handle_pr_merged",
+            payload.model_dump(mode="json"),
+            countdown=0,
+        )
+
     async def dispatch_push(self, payload: PushWebhookDispatchPayload) -> str:
         target = self._app if self._app is not None else celery_app
         return await self._publish_task(
@@ -242,6 +258,19 @@ class _QueuedPRWebhook:
     base_sha: str | None
     before_sha: str | None = None
     updated_at_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class _QueuedPRMergedWebhook:
+    action: str
+    repo_full_name: str
+    github_repo_id: int | None
+    default_branch: str
+    installation_id: int | None
+    pr_number: int
+    merge_commit_sha: str | None
+    base_ref: str
+    pr_head_sha: str | None = None
 
 
 def _parse_iso_timestamp_ms(raw: Any) -> int | None:
@@ -274,7 +303,9 @@ class _QueuedPushWebhook:
     after_sha: str
 
 
-type _ClassifiedWebhook = _IgnoredWebhook | _QueuedPRWebhook | _QueuedPushWebhook
+type _ClassifiedWebhook = (
+    _IgnoredWebhook | _QueuedPRWebhook | _QueuedPRMergedWebhook | _QueuedPushWebhook
+)
 
 
 def verify_github_signature(
@@ -420,6 +451,49 @@ def _classify_webhook(event_type: str, payload: dict[str, Any]) -> _ClassifiedWe
         return _IgnoredWebhook(ack_status="pong", action=action)
 
     if event_type == "pull_request":
+        if action == "closed":
+            pr_raw = payload.get("pull_request")
+            if not isinstance(pr_raw, dict) or pr_raw.get("merged") is not True:
+                return _IgnoredWebhook(ack_status="ignored", action=action)
+            full_name, gh_repo_id, default_branch, inst_id = _extract_repo_meta(payload)
+            pr_number = pr_raw.get("number")
+            if not _is_strict_positive_int(pr_number, max_value=_MAX_INT32):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Webhook payload missing pull_request number.",
+                )
+            merge_sha_raw = pr_raw.get("merge_commit_sha")
+            merge_sha_clean = merge_sha_raw.strip() if isinstance(merge_sha_raw, str) else ""
+            merge_commit_sha = (
+                merge_sha_clean if merge_sha_clean and len(merge_sha_clean) <= 64 else None
+            )
+            head_raw = pr_raw.get("head")
+            head_sha_raw = head_raw.get("sha") if isinstance(head_raw, dict) else None
+            head_sha_clean = head_sha_raw.strip() if isinstance(head_sha_raw, str) else ""
+            pr_head_sha = (
+                head_sha_clean
+                if head_sha_clean and len(head_sha_clean) <= 64 and head_sha_clean != _ZERO_SHA
+                else None
+            )
+            base_raw = pr_raw.get("base")
+            base_ref_raw = base_raw.get("ref") if isinstance(base_raw, dict) else None
+            base_ref = (
+                base_ref_raw.strip()
+                if isinstance(base_ref_raw, str) and base_ref_raw.strip()
+                else default_branch
+            )
+            return _QueuedPRMergedWebhook(
+                action=action,
+                repo_full_name=full_name,
+                github_repo_id=gh_repo_id,
+                default_branch=default_branch,
+                installation_id=inst_id,
+                pr_number=pr_number,
+                merge_commit_sha=merge_commit_sha,
+                base_ref=base_ref,
+                pr_head_sha=pr_head_sha,
+            )
+
         if action is None or action not in ACTIONABLE_PR_ACTIONS:
             return _IgnoredWebhook(ack_status="ignored", action=action)
 
@@ -729,6 +803,21 @@ async def receive_github_webhook(
                     before_sha=classified.before_sha,
                     updated_at_ms=classified.updated_at_ms,
                     action=classified.action,
+                )
+            )
+        elif isinstance(classified, _QueuedPRMergedWebhook):
+            task_id = await dispatcher.dispatch_pull_request_merged(
+                PRMergedWebhookDispatchPayload(
+                    delivery_id=delivery_id,
+                    repo_id=repo_id_str,
+                    github_repo_id=repo_gh_id,
+                    repo_full_name=repo_full_name,
+                    default_branch=repo_default_branch,
+                    installation_id=repo_inst_id,
+                    pr_number=classified.pr_number,
+                    merge_commit_sha=classified.merge_commit_sha,
+                    base_ref=classified.base_ref,
+                    pr_head_sha=classified.pr_head_sha,
                 )
             )
         else:
