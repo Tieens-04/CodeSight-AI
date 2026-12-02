@@ -14,6 +14,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from codesight import __version__
 from codesight.api.health import HealthProbe, HealthResponse, run_health_checks
+from codesight.api.routes.radar import router as radar_router
 from codesight.api.routes.webhooks import (
     CeleryWebhookDispatcher,
     WebhookDispatcher,
@@ -146,6 +147,7 @@ def create_app(
     )
     application.add_middleware(TraceIdMiddleware)
     application.include_router(webhooks_router)
+    application.include_router(radar_router)
 
     @application.get("/health", response_model=HealthResponse)
     async def health_check(response: Response) -> HealthResponse:
