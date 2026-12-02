@@ -745,6 +745,26 @@ def _normalize_langfuse_trace_id(raw_trace_id: str | None) -> str:
     return Langfuse.create_trace_id()
 
 
+def build_langfuse_trace_url(
+    raw_trace_id: str | None,
+    settings: Settings | None = None,
+) -> str | None:
+    """Build deterministic Langfuse trace URL without making any network calls."""
+    if raw_trace_id is None:
+        return None
+    cleaned = raw_trace_id.strip()
+    if not cleaned or cleaned == "-":
+        return None
+
+    cfg = settings if settings is not None else get_settings()
+    lf_trace_id = _normalize_langfuse_trace_id(cleaned)
+    host = (cfg.langfuse_host.strip() or "https://cloud.langfuse.com").rstrip("/")
+    project_id = cfg.langfuse_project_id.strip() if cfg.langfuse_project_id else ""
+    if project_id:
+        return f"{host}/project/{project_id}/traces/{lf_trace_id}"
+    return f"{host}/trace/{lf_trace_id}"
+
+
 class LangfuseTraceSession:
     """Manages an isolated or cached Langfuse trace session with non-blocking flush."""
 
