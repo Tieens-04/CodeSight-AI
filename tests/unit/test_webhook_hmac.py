@@ -19,8 +19,12 @@ from codesight.api.main import create_app
 from codesight.api.routes.webhooks import (
     MAX_WEBHOOK_BODY_BYTES,
     CeleryWebhookDispatcher,
+    PRMergedWebhookDispatchPayload,
     PRWebhookDispatchPayload,
     PushWebhookDispatchPayload,
+    _classify_webhook,
+    _IgnoredWebhook,
+    _QueuedPRMergedWebhook,
     verify_github_signature,
 )
 from codesight.core.config import Settings
@@ -37,6 +41,7 @@ def _sign_body(raw_body: bytes, secret: str = TEST_WEBHOOK_SECRET) -> str:
 class _SpyDispatcher:
     def __init__(self, *, fail_next: bool = False) -> None:
         self.pr_calls: list[PRWebhookDispatchPayload] = []
+        self.pr_merged_calls: list[PRMergedWebhookDispatchPayload] = []
         self.push_calls: list[PushWebhookDispatchPayload] = []
         self.fail_next = fail_next
 
@@ -46,6 +51,13 @@ class _SpyDispatcher:
             raise ConnectionError("redis broker temporarily down")
         self.pr_calls.append(payload)
         return f"task-pr-{len(self.pr_calls)}"
+
+    async def dispatch_pull_request_merged(self, payload: PRMergedWebhookDispatchPayload) -> str:
+        if self.fail_next:
+            self.fail_next = False
+            raise ConnectionError("redis broker temporarily down")
+        self.pr_merged_calls.append(payload)
+        return f"task-pr-merged-{len(self.pr_merged_calls)}"
 
     async def dispatch_push(self, payload: PushWebhookDispatchPayload) -> str:
         if self.fail_next:
@@ -243,10 +255,12 @@ async def test_dispatcher_retry_rollback_and_fail_open_guards() -> None:
             self.fail_revoke = fail_revoke
             self.calls = 0
             self.revoked: list[str] = []
+            self.sent_names: list[str] = []
             self.control = self
 
         def send_task(self, name: str, **_: Any) -> SimpleNamespace:
             self.calls += 1
+            self.sent_names.append(name)
             if self.calls <= self.fail_count:
                 raise ConnectionError("transient broker error")
             return SimpleNamespace(id=f"ok-task-{self.calls}")
@@ -373,3 +387,45 @@ async def test_dispatcher_retry_rollback_and_fail_open_guards() -> None:
         )
         is False
     )
+
+    # 6. pull_request.closed classifies merged=True vs merged=False and dispatches handle_pr_merged
+    unmerged_closed = _classify_webhook(
+        "pull_request",
+        _pr_payload(action="closed"),
+    )
+    assert isinstance(unmerged_closed, _IgnoredWebhook)
+    assert unmerged_closed.ack_status == "ignored"
+
+    merged_payload = _pr_payload(action="closed")
+    merged_payload["pull_request"]["merged"] = True
+    merged_payload["pull_request"]["merge_commit_sha"] = "deadbeef" * 5
+    merged_payload["pull_request"]["base"]["ref"] = "main"
+    merged_classified = _classify_webhook("pull_request", merged_payload)
+    assert isinstance(merged_classified, _QueuedPRMergedWebhook)
+    assert merged_classified.merge_commit_sha == "deadbeef" * 5
+    assert merged_classified.base_ref == "main"
+    assert merged_classified.pr_head_sha == "a1b2c3d4e5f6"
+
+    zero_head_merged_payload = _pr_payload(action="closed", head_sha="0" * 40)
+    zero_head_merged_payload["pull_request"]["merged"] = True
+    zero_head_merged_payload["pull_request"]["base"]["ref"] = "main"
+    zero_head_classified = _classify_webhook("pull_request", zero_head_merged_payload)
+    assert isinstance(zero_head_classified, _QueuedPRMergedWebhook)
+    assert zero_head_classified.pr_head_sha is None
+
+    merge_task_id = await fail_open_disp.dispatch_pull_request_merged(
+        PRMergedWebhookDispatchPayload(
+            delivery_id="deliv-merged-1",
+            repo_id="r1",
+            github_repo_id=9001,
+            repo_full_name="Tieens-04/CodeSight-AI",
+            default_branch="main",
+            installation_id=555,
+            pr_number=42,
+            merge_commit_sha="deadbeef" * 5,
+            base_ref="main",
+            pr_head_sha="a1b2c3d4e5f6",
+        )
+    )
+    assert merge_task_id == "ok-task-2"
+    assert healthy_celery.sent_names[-1] == "codesight.webhook.handle_pr_merged"

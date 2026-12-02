@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from codesight.api.main import create_app
 from codesight.api.routes.webhooks import (
     CeleryWebhookDispatcher,
+    PRMergedWebhookDispatchPayload,
     PRWebhookDispatchPayload,
     PushWebhookDispatchPayload,
     _upsert_repository,
@@ -52,6 +53,7 @@ def _sign_body(raw_body: bytes, secret: str = TEST_WEBHOOK_SECRET) -> str:
 class _SpyDispatcher:
     def __init__(self, *, fail_next: bool = False) -> None:
         self.pr_calls: list[PRWebhookDispatchPayload] = []
+        self.pr_merged_calls: list[PRMergedWebhookDispatchPayload] = []
         self.push_calls: list[PushWebhookDispatchPayload] = []
         self.fail_next = fail_next
 
@@ -61,6 +63,13 @@ class _SpyDispatcher:
             raise ConnectionError("redis broker temporarily down")
         self.pr_calls.append(payload)
         return f"task-pr-{len(self.pr_calls)}"
+
+    async def dispatch_pull_request_merged(self, payload: PRMergedWebhookDispatchPayload) -> str:
+        if self.fail_next:
+            self.fail_next = False
+            raise ConnectionError("redis broker temporarily down")
+        self.pr_merged_calls.append(payload)
+        return f"task-pr-merged-{len(self.pr_merged_calls)}"
 
     async def dispatch_push(self, payload: PushWebhookDispatchPayload) -> str:
         if self.fail_next:
@@ -226,11 +235,24 @@ async def test_webhook_idempotency_filtering_cli_upsert_and_broker_rollback(
                 "deliv-pr-closed",
                 _pr_payload(action="closed", repo_id=777),
             )
+            merged_pr_body = _pr_payload(action="closed", pr_number=43, repo_id=777)
+            merged_pr_body["pull_request"]["merged"] = True
+            merged_pr_body["pull_request"]["merge_commit_sha"] = "deadbeef" * 5
+            merged_pr_body["pull_request"]["base"]["ref"] = "main"
+            r_merged = await _send(
+                "pull_request",
+                "deliv-pr-merged",
+                merged_pr_body,
+            )
             assert r_sync.status_code == 202
             assert r_reopen.status_code == 202
             assert r_closed.status_code == 200
             assert r_closed.json()["status"] == "ignored"
+            assert r_merged.status_code == 202
+            assert r_merged.json()["status"] == "queued"
             assert len(spy.pr_calls) == 3
+            assert len(spy.pr_merged_calls) == 1
+            assert spy.pr_merged_calls[0].merge_commit_sha == "deadbeef" * 5
 
             # 5. push filtering: default branch -> 202; zero before_sha normalized to None;
             #    feature branch or deleted -> 200 ignored
@@ -799,6 +821,11 @@ async def test_webhook_commits_before_dispatch_and_handles_repo_rename_collision
                 return None
             return "task-vis-1"
 
+        async def dispatch_pull_request_merged(
+            self, payload: PRMergedWebhookDispatchPayload
+        ) -> str:
+            return "task-merged-vis-1"
+
         async def dispatch_push(self, payload: PushWebhookDispatchPayload) -> str:
             return "task-push-vis-1"
 
@@ -1052,6 +1079,11 @@ async def test_webhook_stale_received_reclaim_null_repo_id_and_concurrent_upsert
                     )
                     await worker_session.commit()
                 return "fast-worker-task-1"
+
+            async def dispatch_pull_request_merged(
+                self, payload: PRMergedWebhookDispatchPayload
+            ) -> str:
+                return "fast-merged-1"
 
             async def dispatch_push(self, payload: PushWebhookDispatchPayload) -> str:
                 return "fast-push-1"

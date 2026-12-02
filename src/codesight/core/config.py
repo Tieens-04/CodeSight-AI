@@ -119,6 +119,8 @@ class Settings(BaseSettings):
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None
     langfuse_host: str = "https://cloud.langfuse.com"
+    langfuse_project_id: str | None = None
+    benchmark_report_path: str = "evals/results/latest_benchmark.json"
 
     # Optional Milestone 2 live evaluation overrides
     codesight_live_py_repo: str | None = None

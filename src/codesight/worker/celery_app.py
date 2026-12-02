@@ -10,6 +10,7 @@ import hashlib
 import os
 import random
 import threading
+import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from typing import Any, Final, ParamSpec, Protocol, TypeVar, cast
 
@@ -17,6 +18,7 @@ import httpx
 import redis as redis_sync
 import redis.asyncio as redis_async
 import redis.exceptions
+import sqlalchemy as sa
 import structlog
 from celery import Celery, Task
 from celery.exceptions import SoftTimeLimitExceeded
@@ -28,6 +30,7 @@ from celery.signals import (
     worker_process_init,
     worker_process_shutdown,
 )
+from pydantic import BaseModel, Field, StrictInt, ValidationError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from codesight.agents.llm_factory import LLMFactory
@@ -39,9 +42,12 @@ from codesight.core.logging import (
     configure_logging,
     get_trace_id,
 )
+from codesight.db.models import WebhookEvent
 from codesight.db.session import create_db_engine, create_session_factory
 from codesight.rag.embedder import GeminiEmbedder
 from codesight.rag.qdrant_store import QdrantZeroCodeStore
+from codesight.scoring.acceptance_tracker import SuggestionAcceptanceTracker
+from codesight.vcs.blob_fetcher import GitHubBlobFetcher
 from codesight.vcs.github_auth import GitHubAuthConfigError, GitHubAuthProvider
 from codesight.worker.lifecycle import (
     PRReviewLifecycleContext,
@@ -77,6 +83,21 @@ _R_co = TypeVar("_R_co", covariant=True)
 _SYSTEM_RNG: Final[random.Random] = random.SystemRandom()
 
 logger = structlog.get_logger("codesight.worker")
+
+
+class PRMergedWebhookDispatchPayload(BaseModel):
+    """Typed payload enqueued to Celery when a pull_request is closed and merged."""
+
+    delivery_id: str | None = None
+    repo_id: str
+    github_repo_id: int | None = None
+    repo_full_name: str
+    default_branch: str = "main"
+    installation_id: StrictInt | None = None
+    pr_number: StrictInt = Field(gt=0)
+    merge_commit_sha: str | None = None
+    base_ref: str | None = None
+    pr_head_sha: str | None = None
 
 
 def inject_trace_id_header(
@@ -804,6 +825,40 @@ class _WorkerAsyncRuntime:
 
         return self.run_coro(_dispatch())
 
+    def run_pr_merged_webhook_task_sync(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        settings: Settings | None = None,
+        is_final_attempt: bool = False,
+    ) -> dict[str, str]:
+        async def _dispatch() -> dict[str, str]:
+            active_settings = settings if settings is not None else get_settings()
+            if has_github_credentials(active_settings) or active_settings.app_env == "production":
+                http_client, redis_client, session_factory = await self._ensure_pools(
+                    active_settings
+                )
+                auth_provider = await self._ensure_auth_provider(
+                    active_settings,
+                    http_client=http_client,
+                    redis_client=redis_client,
+                )
+                return await run_pr_merged_webhook_task(
+                    payload,
+                    settings=active_settings,
+                    http_client=http_client,
+                    session_factory=session_factory,
+                    auth_provider=auth_provider,
+                    is_final_attempt=is_final_attempt,
+                )
+            return await run_pr_merged_webhook_task(
+                payload,
+                settings=active_settings,
+                is_final_attempt=is_final_attempt,
+            )
+
+        return self.run_coro(_dispatch())
+
 
 _WORKER_RUNTIME = _WorkerAsyncRuntime()
 atexit.register(_WORKER_RUNTIME.shutdown)
@@ -874,6 +929,15 @@ async def run_pr_webhook_task(
 _TASK_SETTINGS = get_settings()
 
 
+def _is_final_attempt(task_obj: Any) -> bool:
+    req = getattr(task_obj, "request", None)
+    is_worker_delivery = not bool(getattr(req, "called_directly", True)) and bool(
+        getattr(req, "id", None)
+    )
+    current_retries = int(getattr(req, "retries", 0) or 0)
+    return (not is_worker_delivery) or (current_retries >= MAX_TASK_RETRIES)
+
+
 @_typed_task(
     celery_app,
     name="codesight.webhook.handle_pr_event",
@@ -891,16 +955,10 @@ def handle_pr_event(payload: dict[str, Any]) -> dict[str, str]:
     # In configured live mode, delegate entry-supersede to pooled async runner so DB audit
     # ('superseded' / 'processed') is recorded without opening per-task sync Redis sockets.
     if coords is not None and has_repo_slug and has_github_credentials(active_settings):
-        req = getattr(handle_pr_event, "request", None)
-        is_worker_delivery = not bool(getattr(req, "called_directly", True)) and bool(
-            getattr(req, "id", None)
-        )
-        current_retries = int(getattr(req, "retries", 0) or 0)
-        is_final_attempt = (not is_worker_delivery) or (current_retries >= MAX_TASK_RETRIES)
         return _WORKER_RUNTIME.run_pr_webhook_task_sync(
             payload,
             settings=active_settings,
-            is_final_attempt=is_final_attempt,
+            is_final_attempt=_is_final_attempt(handle_pr_event),
         )
 
     if is_pr_event_superseded(payload):
@@ -922,16 +980,10 @@ def _dispatch_push_task(task_obj: Any, payload: dict[str, Any]) -> dict[str, str
     if coords is not None and (
         can_run_live_push_sync(active_settings) or active_settings.app_env == "production"
     ):
-        req = getattr(task_obj, "request", None)
-        is_worker_delivery = not bool(getattr(req, "called_directly", True)) and bool(
-            getattr(req, "id", None)
-        )
-        current_retries = int(getattr(req, "retries", 0) or 0)
-        is_final_attempt = (not is_worker_delivery) or (current_retries >= MAX_TASK_RETRIES)
         return _WORKER_RUNTIME.run_push_webhook_task_sync(
             payload,
             settings=active_settings,
-            is_final_attempt=is_final_attempt,
+            is_final_attempt=_is_final_attempt(task_obj),
         )
 
     log_push_stub_fallback(payload, settings=active_settings, trace_id=trace_id)
@@ -963,6 +1015,141 @@ def sync_default_branch(payload: dict[str, Any]) -> dict[str, str]:
     return _dispatch_push_task(sync_default_branch, payload)
 
 
+async def run_pr_merged_webhook_task(
+    payload: Mapping[str, Any],
+    *,
+    settings: Settings | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    auth_provider: GitHubAuthProvider | None = None,
+    is_final_attempt: bool = False,
+    in_memory_sources: Mapping[str, str | bytes] | None = None,
+    head_in_memory_sources: Mapping[str, str | bytes] | None = None,
+) -> dict[str, str]:
+    """Evaluate merged PR suggestions in RAM and mark accepted_on_merge flags."""
+    active_settings = settings if settings is not None else get_settings()
+    trace_id = get_trace_id() or "-"
+
+    try:
+        parsed = PRMergedWebhookDispatchPayload.model_validate(payload)
+    except ValidationError:
+        logger.warning("pr_merged_invalid_payload", trace_id=trace_id)
+        return {"status": "ignored", "trace_id": trace_id}
+
+    repo_slug = parsed.repo_full_name.strip()
+    if not repo_slug:
+        logger.warning("pr_merged_invalid_payload", trace_id=trace_id)
+        return {"status": "ignored", "trace_id": trace_id}
+    try:
+        repo_uuid = uuid.UUID(parsed.repo_id)
+    except ValueError:
+        logger.warning("pr_merged_invalid_repo_id", trace_id=trace_id)
+        return {"status": "ignored", "trace_id": trace_id}
+
+    if (
+        active_settings.app_env == "production"
+        and auth_provider is None
+        and not has_github_credentials(active_settings)
+    ):
+        raise GitHubAuthConfigError(
+            "GitHub App credentials are required in production worker mode."
+        )
+
+    merge_commit_sha = (
+        parsed.merge_commit_sha.strip()
+        if parsed.merge_commit_sha and parsed.merge_commit_sha.strip()
+        else None
+    )
+    base_ref = (parsed.base_ref or parsed.default_branch or "main").strip() or "main"
+    pr_head_sha = (
+        parsed.pr_head_sha.strip() if parsed.pr_head_sha and parsed.pr_head_sha.strip() else None
+    )
+    delivery_id = (
+        parsed.delivery_id.strip() if parsed.delivery_id and parsed.delivery_id.strip() else None
+    )
+
+    owned_engine: AsyncEngine | None = None
+    owned_client: httpx.AsyncClient | None = None
+    active_session_factory = session_factory
+    active_http = http_client
+    try:
+        if active_session_factory is None:
+            owned_engine = create_db_engine(active_settings)
+            active_session_factory = create_session_factory(owned_engine)
+        if active_http is None:
+            owned_client = httpx.AsyncClient(http2=True, timeout=15.0, follow_redirects=False)
+            active_http = owned_client
+
+        fetcher = GitHubBlobFetcher(
+            auth_provider,
+            http_client=active_http,
+            allow_public_fallback=active_settings.app_env != "production",
+        )
+        tracker = SuggestionAcceptanceTracker(active_session_factory, fetcher)
+        try:
+            summary = await tracker.track_merged_pr(
+                repo_id=repo_uuid,
+                repo_full_name=repo_slug,
+                pr_number=parsed.pr_number,
+                merge_commit_sha=merge_commit_sha,
+                base_ref=base_ref,
+                pr_head_sha=pr_head_sha,
+                is_final_attempt=is_final_attempt,
+                installation_id=parsed.installation_id,
+                delivery_id=delivery_id,
+                in_memory_sources=in_memory_sources,
+                head_in_memory_sources=head_in_memory_sources,
+            )
+        except Exception as exc:
+            retryable, _ = classify_retryable_exception(exc)
+            if delivery_id and (is_final_attempt or not retryable):
+                try:
+                    async with active_session_factory() as fail_session:
+                        await fail_session.execute(
+                            sa.update(WebhookEvent)
+                            .where(
+                                WebhookEvent.delivery_id == delivery_id,
+                                WebhookEvent.status != "processed",
+                            )
+                            .values(status="failed")
+                        )
+                        await fail_session.commit()
+                except Exception:
+                    logger.warning(
+                        "pr_merged_mark_failed_error",
+                        trace_id=trace_id,
+                        delivery_id=delivery_id,
+                    )
+            raise
+        return {
+            "status": summary.status,
+            "trace_id": trace_id,
+            "evaluated": str(summary.evaluated_count),
+            "accepted": str(summary.accepted_count),
+        }
+    finally:
+        if owned_client is not None:
+            await owned_client.aclose()
+        if owned_engine is not None:
+            await owned_engine.dispose()
+
+
+@_typed_task(
+    celery_app,
+    name="codesight.webhook.handle_pr_merged",
+    soft_time_limit=_TASK_SETTINGS.pr_task_soft_time_limit_seconds,
+    time_limit=_TASK_SETTINGS.pr_task_hard_time_limit_seconds,
+)
+def handle_pr_merged(payload: dict[str, Any]) -> dict[str, str]:
+    """Handle pull_request.closed (merged=true) webhook events for acceptance tracking."""
+    active_settings = get_settings()
+    return _WORKER_RUNTIME.run_pr_merged_webhook_task_sync(
+        payload,
+        settings=active_settings,
+        is_final_attempt=_is_final_attempt(handle_pr_merged),
+    )
+
+
 __all__ = [
     "MAX_TASK_RETRIES",
     "RETRY_BASE_SECONDS",
@@ -970,6 +1157,7 @@ __all__ = [
     "TASK_HARD_TIME_LIMIT_SECONDS",
     "TASK_SOFT_TIME_LIMIT_SECONDS",
     "CodeSightTask",
+    "PRMergedWebhookDispatchPayload",
     "PRReviewLifecycleContext",
     "celery_app",
     "classify_retryable_exception",
@@ -977,6 +1165,7 @@ __all__ = [
     "create_celery_app",
     "execute_pr_review_lifecycle",
     "handle_pr_event",
+    "handle_pr_merged",
     "handle_push_event",
     "inject_trace_id_header",
     "is_pr_event_superseded",
@@ -987,6 +1176,7 @@ __all__ = [
     "ping",
     "redis_async",
     "redis_sync",
+    "run_pr_merged_webhook_task",
     "run_pr_webhook_task",
     "sync_default_branch",
 ]

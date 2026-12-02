@@ -10,6 +10,7 @@ dependencies = [
     "fastapi>=0.115",
     "google-genai>=3.6.1",
     "httpx[http2]>=0.28",
+    "jinja2>=3.1.6",
     "langchain-core>=1.8.4",
     "langchain-google-genai>=4.5.2",
     "langfuse>=5.2.0",
