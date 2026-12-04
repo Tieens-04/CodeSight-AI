@@ -107,6 +107,9 @@ class Settings(BaseSettings):
     critic_min_confidence: float = Field(default=0.90, ge=0.75, le=1.0, allow_inf_nan=False)
     llm_max_concurrency: int = Field(default=3, ge=1, le=10)
     langfuse_tracing_enabled: bool = True
+    max_reviewable_files: int = Field(default=40, ge=1, le=500)
+    max_diff_batches: int = Field(default=5, ge=1, le=20)
+    pr_review_sla_budget_seconds: float = Field(default=22.0, gt=0.0, le=120.0)
 
     # Optional Phase 2+ secrets (kept None until configured)
     github_app_id: str | None = None

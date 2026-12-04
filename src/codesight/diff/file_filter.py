@@ -14,6 +14,7 @@ from codesight.diff.models import (
     FilterDecision,
     FilterMetrics,
     FilterReason,
+    ParsedPullRequestDiff,
     SkippedFileRecord,
 )
 
@@ -565,3 +566,93 @@ class FileFilter:
             saved_estimated_tokens=saved_tokens,
             tokens_saved_pct=tokens_saved_pct,
         )
+
+
+_CORE_CODE_EXTENSIONS: Final[frozenset[str]] = frozenset(
+    {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".rs", ".rb", ".php", ".sql"}
+)
+_HIGH_RISK_PATH_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|/)(?:auth|security|crypto|token|oauth|jwt|rbac|acl|perm|session|db|sql|query|"
+    r"api|route|routes|webhook|payment|billing|middleware|worker|runner)(?:[/_.]|$)",
+    re.IGNORECASE,
+)
+_TEST_PATH_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec)(?:/|$)|(?:^|/)test_[^/]+\.py$|"
+    r"_(?:test|spec)\.[^/]+$|\.(?:test|spec)\.[^/]+$",
+    re.IGNORECASE,
+)
+_DOC_OR_META_EXTENSIONS: Final[frozenset[str]] = frozenset({".md", ".rst", ".txt", ".adoc"})
+
+
+def file_risk_tier(norm_path: str) -> int:
+    """Classify normalized file path into risk priority tier (0=highest, 3=lowest)."""
+    lowered = norm_path.lower()
+    basename = lowered.rsplit("/", 1)[-1]
+    dot_idx = basename.rfind(".")
+    ext = basename[dot_idx:] if dot_idx != -1 else ""
+    if _TEST_PATH_RE.search(lowered):
+        return 2
+    if ext in _CORE_CODE_EXTENSIONS:
+        return 0 if _HIGH_RISK_PATH_RE.search(lowered) else 1
+    if ext in _DOC_OR_META_EXTENSIONS:
+        return 3
+    return 2
+
+
+def cap_reviewable_files_by_risk(
+    parsed_diff: ParsedPullRequestDiff,
+    *,
+    max_files: int = 40,
+) -> tuple[ParsedPullRequestDiff, int]:
+    """Keep at most `max_files` ranked by risk sensitivity while recording overflow skips."""
+    if isinstance(max_files, bool) or max_files < 1:
+        raise ValueError("max_files must be a positive integer.")
+    if len(parsed_diff.files) <= max_files:
+        return parsed_diff, 0
+
+    indexed = list(enumerate(parsed_diff.files))
+    ranked = sorted(
+        indexed,
+        key=lambda item: (
+            0
+            if (
+                item[1].change_type != "deleted"
+                and item[1].hunks
+                and item[1].annotated_diff.strip()
+            )
+            else 1,
+            file_risk_tier(normalize_diff_path(item[1].file_path).rstrip("/")),
+            -len(item[1].changed_right_lines),
+            normalize_diff_path(item[1].file_path).rstrip("/"),
+            item[0],
+        ),
+    )
+    kept_files = [pf for _, pf in ranked[:max_files]]
+    overflow_records: list[SkippedFileRecord] = []
+    pattern = f"max_reviewable_files={max_files}"
+
+    for _, pf in ranked[max_files:]:
+        raw_text = pf.annotated_diff or ""
+        overflow_records.append(
+            SkippedFileRecord(
+                file_path=pf.file_path,
+                reason=FilterReason.MAX_FILES_EXCEEDED,
+                matched_pattern=pattern,
+                raw_lines=count_text_lines(raw_text),
+                raw_bytes=len(raw_text.encode("utf-8")),
+                estimated_tokens=estimate_tokens(raw_text),
+            )
+        )
+
+    all_skipped = (*parsed_diff.skipped_files, *overflow_records)
+    metrics = FileFilter().compute_metrics(
+        kept_patches=[pf.annotated_diff for pf in kept_files],
+        skipped_records=all_skipped,
+    )
+    updated_diff = ParsedPullRequestDiff(
+        files=tuple(kept_files),
+        skipped_files=all_skipped,
+        metrics=metrics,
+        annotated_diff="\n\n".join(pf.annotated_diff for pf in kept_files if pf.annotated_diff),
+    )
+    return updated_diff, len(overflow_records)

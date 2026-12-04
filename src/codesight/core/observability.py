@@ -34,6 +34,7 @@ from pydantic import BaseModel
 
 from codesight.agents.schemas import TelemetryStatus
 from codesight.core.config import GEMINI_MODEL_PRICING_USD_PER_1M, Settings, get_settings
+from codesight.core.logging import contains_secret_leak
 
 logger = structlog.get_logger("codesight.observability")
 
@@ -132,11 +133,6 @@ _IO_ATTRIBUTES: Final[frozenset[str]] = frozenset(
 _STATUS_MESSAGE_ATTRIBUTE: Final[str] = "langfuse.observation.status_message"
 _SAFE_ERROR_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 _TRACE_HEX_32_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{32}$")
-_SECRET_LEAK_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:AIza[0-9A-Za-z_-]{8,}|sk-lf-[^\s]+|pk-lf-[^\s]+|sk-[A-Za-z0-9_-]{12,}"
-    r"|gh[psou]_[A-Za-z0-9_]{8,}|Bearer\s+[A-Za-z0-9._-]+|BEGIN\s+.*PRIVATE\s+KEY)",
-    re.IGNORECASE,
-)
 
 
 def _normalize_model_name(model_name: str) -> str:
@@ -168,7 +164,7 @@ def estimate_model_cost_usd(
 def _is_safe_short_string(value: str) -> bool:
     if len(value) > 128 or "\n" in value or "\r" in value:
         return False
-    return _SECRET_LEAK_RE.search(value) is None
+    return not contains_secret_leak(value)
 
 
 def _sanitize_primitive(value: Any) -> Any:
@@ -187,7 +183,7 @@ def _sanitize_error_identifier(raw: Any) -> str:
         token = first if _SAFE_ERROR_TOKEN_RE.fullmatch(first) else "Error"
     else:
         token = "Error"
-    if not _SAFE_ERROR_TOKEN_RE.fullmatch(token) or _SECRET_LEAK_RE.search(token):
+    if not _SAFE_ERROR_TOKEN_RE.fullmatch(token) or contains_secret_leak(token):
         return "Error"
     return token
 
@@ -290,7 +286,7 @@ def mask_otel_spans_allowlist(params: MaskOtelSpansParams) -> MaskOtelSpansResul
 
         for key, value in attrs.items():
             if key in ALLOWED_OTEL_EXACT_ATTRIBUTES:
-                if isinstance(value, str) and _SECRET_LEAK_RE.search(value):
+                if isinstance(value, str) and contains_secret_leak(value):
                     del_attrs.append(key)
                 continue
 
