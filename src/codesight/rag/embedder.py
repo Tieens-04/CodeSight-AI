@@ -415,6 +415,10 @@ class GeminiEmbedder:
         consume_texts: Callable[[], list[str]] | None = None,
         task_type: EmbeddingTaskType,
         abort_event: asyncio.Event | None = None,
+        fast_fail: bool = False,
+        request_timeout_seconds: float | None = None,
+        max_retries_override: int | None = None,
+        retry_cap_override: float | None = None,
     ) -> list[tuple[float, ...]]:
         config = types.EmbedContentConfig(
             task_type=task_type,
@@ -422,32 +426,74 @@ class GeminiEmbedder:
         )
         client = await self._ensure_client()
         materialized: list[str] | None = list(texts) if texts is not None else None
+        effective_max_retries = (
+            max_retries_override if max_retries_override is not None else self._max_retries
+        )
+        effective_retry_cap = (
+            retry_cap_override if retry_cap_override is not None else self._retry_cap_seconds
+        )
+        overall_deadline: float | None = (
+            (time.monotonic() + request_timeout_seconds)
+            if fast_fail and request_timeout_seconds is not None
+            else None
+        )
+
+        def _cap_delay(attempt_idx: int, *, retry_after: float | None = None) -> float | None:
+            if retry_after is not None and retry_after > effective_retry_cap and fast_fail:
+                return None
+            delay = min(
+                effective_retry_cap,
+                self._compute_backoff_delay(attempt_idx, retry_after=retry_after),
+            )
+            if overall_deadline is not None:
+                remaining_budget = overall_deadline - time.monotonic()
+                if remaining_budget <= 0.0:
+                    return None
+                if retry_after is not None and retry_after >= remaining_budget:
+                    return None
+                if delay >= remaining_budget:
+                    return None
+            return delay
 
         try:
-            for attempt in range(self._max_retries + 1):
+            for attempt in range(effective_max_retries + 1):
                 if abort_event is not None and abort_event.is_set():
                     raise asyncio.CancelledError("Embedding run aborted after sibling failure.")
                 try:
-                    async with self._semaphore:
-                        if abort_event is not None and abort_event.is_set():
-                            raise asyncio.CancelledError(
-                                "Embedding run aborted after sibling failure."
+                    if materialized is None:
+                        if consume_texts is None:
+                            raise ValueError("Either texts or consume_texts must be provided.")
+                        materialized = consume_texts()
+                    if self._tpm_limiter is not None and not fast_fail:
+                        await self._tpm_limiter.acquire(materialized)
+                    if abort_event is not None and abort_event.is_set():
+                        raise asyncio.CancelledError("Embedding run aborted after sibling failure.")
+
+                    async def _acquire_and_embed(batch_contents: list[str] = materialized) -> Any:
+                        async with self._semaphore:
+                            if abort_event is not None and abort_event.is_set():
+                                raise asyncio.CancelledError(
+                                    "Embedding run aborted after sibling failure."
+                                )
+                            return await client.aio.models.embed_content(
+                                model=self._model,
+                                contents=batch_contents,
+                                config=config,
                             )
-                        if materialized is None:
-                            if consume_texts is None:
-                                raise ValueError("Either texts or consume_texts must be provided.")
-                            materialized = consume_texts()
-                        if self._tpm_limiter is not None:
-                            await self._tpm_limiter.acquire(materialized)
-                        if abort_event is not None and abort_event.is_set():
-                            raise asyncio.CancelledError(
-                                "Embedding run aborted after sibling failure."
+
+                    if overall_deadline is not None:
+                        remaining = overall_deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            raise RetryableTaskError(
+                                "Gemini embedding fast-fail deadline exhausted."
                             )
-                        response = await client.aio.models.embed_content(
-                            model=self._model,
-                            contents=materialized,
-                            config=config,
+                        response = await asyncio.wait_for(_acquire_and_embed(), timeout=remaining)
+                    elif request_timeout_seconds is not None:
+                        response = await asyncio.wait_for(
+                            _acquire_and_embed(), timeout=request_timeout_seconds
                         )
+                    else:
+                        response = await _acquire_and_embed()
                     return self._parse_and_normalize_response(
                         response,
                         expected_count=len(materialized),
@@ -460,7 +506,8 @@ class GeminiEmbedder:
                         ) from exc
                     headers = _extract_response_headers(exc)
                     retry_after = parse_gemini_retry_delay(exc, headers)
-                    if attempt >= self._max_retries:
+                    delay = _cap_delay(attempt, retry_after=retry_after)
+                    if attempt >= effective_max_retries or delay is None:
                         if status_code == 429:
                             raise RateLimitTaskError(
                                 "Gemini embedding rate limit exhausted after retries.",
@@ -470,7 +517,6 @@ class GeminiEmbedder:
                             f"Gemini embedding request timed out (HTTP {status_code}) "
                             "after retries."
                         ) from exc
-                    delay = self._compute_backoff_delay(attempt, retry_after=retry_after)
                     logger.warning(
                         "gemini_embed_batch_retry",
                         attempt=attempt + 1,
@@ -483,11 +529,11 @@ class GeminiEmbedder:
                     status_code = getattr(exc, "code", 500)
                     headers = _extract_response_headers(exc)
                     retry_after = parse_gemini_retry_delay(exc, headers)
-                    if attempt >= self._max_retries:
+                    delay = _cap_delay(attempt, retry_after=retry_after)
+                    if attempt >= effective_max_retries or delay is None:
                         raise RetryableTaskError(
                             f"Gemini embedding server error (HTTP {status_code}) after retries."
                         ) from exc
-                    delay = self._compute_backoff_delay(attempt, retry_after=retry_after)
                     logger.warning(
                         "gemini_embed_batch_retry",
                         attempt=attempt + 1,
@@ -499,12 +545,12 @@ class GeminiEmbedder:
                 except Exception as exc:
                     if not _is_transient_transport_error(exc):
                         raise
-                    if attempt >= self._max_retries:
+                    delay = _cap_delay(attempt)
+                    if attempt >= effective_max_retries or delay is None:
                         raise RetryableTaskError(
                             f"Gemini embedding transport failure ({type(exc).__name__}) "
                             "after retries."
                         ) from exc
-                    delay = self._compute_backoff_delay(attempt)
                     logger.warning(
                         "gemini_embed_batch_retry",
                         attempt=attempt + 1,
@@ -700,10 +746,32 @@ class GeminiEmbedder:
         ]
         return await self.embed_items(items, existing_id_checker=existing_id_checker)
 
-    async def embed_query(self, query_text: str) -> tuple[float, ...]:
+    async def embed_query(
+        self,
+        query_text: str,
+        *,
+        fast_fail: bool = False,
+        timeout_seconds: float = 4.0,
+    ) -> tuple[float, ...]:
         """Embed a single retrieval query with `RETRIEVAL_QUERY` and 768-dim L2 normalization."""
         cleaned = query_text.strip()
         if not cleaned:
             raise ValueError("query_text must be a non-empty string.")
-        vectors = await self._embed_batch_with_retry([cleaned], task_type="RETRIEVAL_QUERY")
+        if (
+            isinstance(timeout_seconds, bool)
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0.0
+        ):
+            raise ValueError("timeout_seconds must be a finite positive number.")
+        if fast_fail:
+            vectors = await self._embed_batch_with_retry(
+                [cleaned],
+                task_type="RETRIEVAL_QUERY",
+                fast_fail=True,
+                request_timeout_seconds=timeout_seconds,
+                max_retries_override=min(self._max_retries, 1),
+                retry_cap_override=min(self._retry_cap_seconds, 3.0),
+            )
+        else:
+            vectors = await self._embed_batch_with_retry([cleaned], task_type="RETRIEVAL_QUERY")
         return vectors[0]

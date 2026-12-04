@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import importlib
+import math
 import random
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Final, NoReturn, Protocol, TypeVar, cast
 from weakref import WeakKeyDictionary
@@ -61,8 +64,37 @@ _SYSTEM_RNG: Final[random.SystemRandom] = random.SystemRandom()
 _SHARED_LOOP_SEMAPHORES: Final[
     WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Semaphore]]
 ] = WeakKeyDictionary()
+_PR_SLA_DEADLINE_VAR: contextvars.ContextVar[tuple[float, ClockFn] | None] = contextvars.ContextVar(
+    "codesight_pr_sla_deadline", default=None
+)
 
 logger = structlog.get_logger("codesight.agents.llm_factory")
+
+
+@contextmanager
+def bind_pr_sla_deadline(
+    budget_seconds: float,
+    *,
+    clock_fn: ClockFn = time.monotonic,
+) -> Iterator[float]:
+    """Bind a PR-scoped SLA monotonic deadline across async LangGraph LLM invocations."""
+    if (
+        isinstance(budget_seconds, bool)
+        or not math.isfinite(budget_seconds)
+        or budget_seconds <= 0.0
+    ):
+        raise ValueError("budget_seconds must be a finite number > 0.")
+    candidate = clock_fn() + budget_seconds
+    current = _PR_SLA_DEADLINE_VAR.get()
+    if current is not None and current[1] is clock_fn:
+        effective = min(current[0], candidate)
+    else:
+        effective = candidate
+    token = _PR_SLA_DEADLINE_VAR.set((effective, clock_fn))
+    try:
+        yield effective
+    finally:
+        _PR_SLA_DEADLINE_VAR.reset(token)
 
 
 class LLMConfigurationError(RuntimeError):
@@ -688,9 +720,18 @@ class LLMFactory:
             if self._max_total_wait_seconds is not None
             else None
         )
+        bound_sla = _PR_SLA_DEADLINE_VAR.get()
+        if bound_sla is not None and bound_sla[1] is self._clock_fn:
+            deadline = bound_sla[0] if deadline is None else min(deadline, bound_sla[0])
 
         for attempt in range(self._max_retries + 1):
-            try:
+            remaining_before = (deadline - self._clock_fn()) if deadline is not None else None
+            if remaining_before is not None and remaining_before <= 0.0:
+                raise RetryableTaskError("PR review SLA deadline exhausted before LLM invocation.")
+
+            async def _acquire_and_invoke(
+                attempt_num: int = attempt + 1,
+            ) -> StructuredInvocationResult[T]:
                 async with semaphore:
                     return await self._invoke_once(
                         role=role,
@@ -698,8 +739,18 @@ class LLMFactory:
                         schema=schema,
                         messages=msg_list,
                         config=config,
-                        attempt_number=attempt + 1,
+                        attempt_number=attempt_num,
                     )
+
+            try:
+                if self._clock_fn is time.monotonic:
+                    call_timeout = (
+                        self._request_timeout_seconds
+                        if remaining_before is None
+                        else min(self._request_timeout_seconds, remaining_before)
+                    )
+                    return await asyncio.wait_for(_acquire_and_invoke(), timeout=call_timeout)
+                return await _acquire_and_invoke()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -713,18 +764,16 @@ class LLMFactory:
                 hint = classification.retry_after_seconds
                 if hint is not None:
                     if hint > self._retry_cap_seconds or (
-                        remaining is not None and hint > remaining
+                        remaining is not None and hint >= remaining
                     ):
                         self._raise_retry_exhausted(exc, classification, attempt + 1)
                     delay = self._compute_backoff_delay(attempt, retry_after=hint)
-                    if remaining is not None:
-                        delay = min(delay, remaining)
+                    if remaining is not None and delay >= remaining:
+                        delay = hint
                 else:
-                    if remaining is not None and remaining <= 0.0:
-                        self._raise_retry_exhausted(exc, classification, attempt + 1)
                     delay = self._compute_backoff_delay(attempt)
-                    if remaining is not None:
-                        delay = min(delay, remaining)
+                    if remaining is not None and (remaining <= 0.0 or delay >= remaining):
+                        self._raise_retry_exhausted(exc, classification, attempt + 1)
 
                 logger.warning(
                     "llm_factory_retry",

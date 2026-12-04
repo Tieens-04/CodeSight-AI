@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -24,7 +25,12 @@ from codesight.core.errors import (
 )
 from codesight.core.yaml_loader import NoAliasSafeLoader
 from codesight.diff.file_filter import compile_posix_glob
-from codesight.vcs._http import REDIRECT_STATUSES, origin_tuple, resolve_same_origin_redirect
+from codesight.vcs._http import (
+    REDIRECT_STATUSES,
+    build_http2_client,
+    origin_tuple,
+    resolve_same_origin_redirect,
+)
 from codesight.vcs.github_auth import (
     GitHubAuthError,
     GitHubAuthProvider,
@@ -218,7 +224,7 @@ class RepoConfigLoader:
         if self._http_client is not None:
             yield self._http_client
             return
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with build_http2_client(timeout=10.0) as client:
             yield client
 
     async def _get_same_origin(
@@ -266,20 +272,53 @@ class RepoConfigLoader:
         )
 
         async with self._borrow_http_client() as client:
-            for filename in CONFIG_FILENAMES:
-                url = f"{self._base_url}/repos/{slug}/contents/{filename}?ref={encoded_ref}"
-                try:
-                    resp = await self._get_same_origin(client, url, headers=headers)
-                except (httpx.TimeoutException, httpx.TransportError) as exc:
-                    logger.warning(
-                        "repo_config_transient_error",
-                        repo=slug,
-                        error_type=type(exc).__name__,
-                    )
-                    raise RetryableTaskError(
-                        f"Transient network failure reading {filename} from '{slug}'."
-                    ) from exc
+            urls = [
+                f"{self._base_url}/repos/{slug}/contents/{filename}?ref={encoded_ref}"
+                for filename in CONFIG_FILENAMES
+            ]
+            # Probe .codesight.yaml and .codesight.yml concurrently; cancel .yml if .yaml resolves.
+            probe_tasks = [
+                asyncio.create_task(self._get_same_origin(client, url, headers=headers))
+                for url in urls
+            ]
+            try:
+                outcomes: list[httpx.Response | None] = []
+                for idx, task in enumerate(probe_tasks):
+                    try:
+                        resp = await task
+                    except BaseException as exc:
+                        for remaining_task in probe_tasks[idx + 1 :]:
+                            if not remaining_task.done():
+                                remaining_task.cancel()
+                        if probe_tasks[idx + 1 :]:
+                            await asyncio.gather(*probe_tasks[idx + 1 :], return_exceptions=True)
+                        if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
+                            logger.warning(
+                                "repo_config_transient_error",
+                                repo=slug,
+                                error_type=type(exc).__name__,
+                            )
+                            raise RetryableTaskError(
+                                f"Transient network failure reading "
+                                f"{CONFIG_FILENAMES[idx]} from '{slug}'."
+                            ) from exc
+                        raise
+                    outcomes.append(resp)
+                    if resp is None or resp.status_code != 404:
+                        for remaining_task in probe_tasks[idx + 1 :]:
+                            if not remaining_task.done():
+                                remaining_task.cancel()
+                        if probe_tasks[idx + 1 :]:
+                            await asyncio.gather(*probe_tasks[idx + 1 :], return_exceptions=True)
+                        break
+            finally:
+                pending = [task for task in probe_tasks if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
 
+            for filename, resp in zip(CONFIG_FILENAMES, outcomes, strict=False):
                 if resp is None:
                     logger.warning(
                         "repo_config_invalid_fallback",

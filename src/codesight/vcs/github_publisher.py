@@ -25,6 +25,7 @@ from codesight.diff.file_filter import normalize_diff_path, resolve_after_source
 from codesight.diff.models import ParsedFileDiff, ParsedPullRequestDiff
 from codesight.vcs._http import (
     METHOD_PRESERVING_REDIRECT_STATUSES,
+    build_http2_client,
     origin_tuple,
     resolve_same_origin_redirect,
     validate_positive_int,
@@ -487,11 +488,7 @@ class GitHubReviewPublisher:
         if self._client is not None and not self._owns_client and self._client.is_closed:
             raise RuntimeError("Injected HTTP client has been closed externally.")
         if self._client is None or (self._owns_client and self._client.is_closed):
-            self._client = httpx.AsyncClient(
-                http2=True,
-                timeout=self._timeout_seconds,
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-            )
+            self._client = build_http2_client(timeout=self._timeout_seconds)
         return self._client
 
     async def __aenter__(self) -> Self:
