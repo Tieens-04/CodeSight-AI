@@ -47,6 +47,7 @@ from codesight.db.session import create_db_engine, create_session_factory
 from codesight.rag.embedder import GeminiEmbedder
 from codesight.rag.qdrant_store import QdrantZeroCodeStore
 from codesight.scoring.acceptance_tracker import SuggestionAcceptanceTracker
+from codesight.vcs._http import build_http2_client
 from codesight.vcs.blob_fetcher import GitHubBlobFetcher
 from codesight.vcs.github_auth import GitHubAuthConfigError, GitHubAuthProvider
 from codesight.worker.lifecycle import (
@@ -496,12 +497,7 @@ class _WorkerAsyncRuntime:
 
         async with self._pool_lock:
             if self._http_client is None or self._http_client.is_closed:
-                self._http_client = httpx.AsyncClient(
-                    http2=True,
-                    timeout=15.0,
-                    follow_redirects=False,
-                    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-                )
+                self._http_client = build_http2_client(timeout=15.0)
 
             if self._redis_client is None or self._redis_url != settings.redis_url:
                 if self._redis_client is not None:
@@ -1077,7 +1073,7 @@ async def run_pr_merged_webhook_task(
             owned_engine = create_db_engine(active_settings)
             active_session_factory = create_session_factory(owned_engine)
         if active_http is None:
-            owned_client = httpx.AsyncClient(http2=True, timeout=15.0, follow_redirects=False)
+            owned_client = build_http2_client(timeout=15.0)
             active_http = owned_client
 
         fetcher = GitHubBlobFetcher(

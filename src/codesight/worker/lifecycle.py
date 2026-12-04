@@ -147,6 +147,7 @@ async def execute_pr_review_lifecycle(
     publish_fn: Callable[[PRReviewLifecycleContext], Awaitable[None]] | None = None,
     on_superseded_fn: Callable[[PRReviewLifecycleContext], Awaitable[None]] | None = None,
     check_entry_supersede: bool = True,
+    defer_config_load: bool = False,
     redis_from_url: Callable[..., redis_async.Redis] | None = None,
 ) -> dict[str, str]:
     """Execute the NFR-3 workspace, .codesight.yaml load, and pre-publish supersede spine."""
@@ -193,7 +194,9 @@ async def execute_pr_review_lifecycle(
                 inst_raw if isinstance(inst_raw, int) and not isinstance(inst_raw, bool) else None
             )
 
-            if config_loader is not None and isinstance(repo_full_name, str) and repo_full_name:
+            if defer_config_load:
+                repo_config = RepoConfig()
+            elif config_loader is not None and isinstance(repo_full_name, str) and repo_full_name:
                 repo_config = await config_loader.load(
                     repo_full_name,
                     default_branch=default_branch,
