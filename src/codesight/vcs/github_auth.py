@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import SecretStr
 
 from codesight.core.config import Settings
+from codesight.vcs._http import build_http2_client
 
 INSTALLATION_TOKEN_TTL_SECONDS: Final[int] = 3000  # 50 minutes (GitHub tokens expire at 60m)
 REPO_INSTALLATION_TTL_SECONDS: Final[int] = 3600  # 1 hour cache for repo -> installation_id
@@ -135,7 +136,7 @@ class GitHubAuthProvider:
         if self._http_client is not None:
             yield self._http_client
             return
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with build_http2_client(timeout=10.0) as client:
             yield client
 
     @asynccontextmanager

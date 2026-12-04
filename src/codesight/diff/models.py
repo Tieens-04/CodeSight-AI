@@ -23,6 +23,7 @@ class FilterReason(StrEnum):
     GENERATED = "generated"
     PATCH_TRUNCATED = "patch_truncated"
     CUSTOM_IGNORE = "custom_ignore"
+    MAX_FILES_EXCEEDED = "max_files_exceeded"
 
 
 @dataclass(frozen=True, slots=True)

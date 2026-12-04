@@ -13,6 +13,20 @@ from codesight.diff.models import PatchFileEntry
 
 REDIRECT_STATUSES: Final[frozenset[int]] = frozenset({301, 302, 303, 307, 308})
 METHOD_PRESERVING_REDIRECT_STATUSES: Final[frozenset[int]] = frozenset({307, 308})
+DEFAULT_HTTP_LIMITS: Final[httpx.Limits] = httpx.Limits(
+    max_connections=32,
+    max_keepalive_connections=20,
+)
+
+
+def build_http2_client(*, timeout: float = 15.0) -> httpx.AsyncClient:
+    """Create an async HTTP/2 client using the unified CodeSight connection pool limits."""
+    return httpx.AsyncClient(
+        http2=True,
+        timeout=timeout,
+        follow_redirects=False,
+        limits=DEFAULT_HTTP_LIMITS,
+    )
 
 
 def validate_positive_int(value: int, *, name: str) -> int:

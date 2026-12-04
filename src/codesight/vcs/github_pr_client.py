@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, Literal, Self
@@ -21,6 +23,7 @@ from codesight.diff.models import ParsedPullRequestDiff, PatchFileEntry
 from codesight.diff.smart_diff_parser import SmartDiffParser
 from codesight.vcs._http import (
     REDIRECT_STATUSES,
+    build_http2_client,
     origin_tuple,
     parse_github_files_page,
     resolve_same_origin_redirect,
@@ -42,6 +45,8 @@ if TYPE_CHECKING:
 GITHUB_DIFF_ACCEPT_HEADER: Final[str] = "application/vnd.github.diff"
 MAX_DIFF_BYTES: Final[int] = 20 * 1024 * 1024
 MAX_FILE_PAGES: Final[int] = 30
+PAGINATION_BATCH_SIZE: Final[int] = 4
+_LINK_LAST_PAGE_RE: Final[re.Pattern[str]] = re.compile(r'<[^>]*[?&]page=(\d+)[^>]*>;\s*rel="last"')
 
 logger = structlog.get_logger("codesight.vcs.pr_client")
 
@@ -52,6 +57,17 @@ class FetchedPullRequestDiff:
 
     parsed_diff: ParsedPullRequestDiff
     diff_source: Literal["diff", "files_api"]
+
+
+@dataclass(frozen=True, slots=True)
+class RawPullRequestDiffPayload:
+    """Unfiltered PR diff or patch entries fetched in RAM prior to RepoConfig FileFilter."""
+
+    repo_full_name: str
+    pull_number: int
+    diff_source: Literal["diff", "files_api"]
+    raw_diff_text: str | None = None
+    patch_entries: tuple[PatchFileEntry, ...] = ()
 
 
 def _make_publish_error(message: str, status_code: int | None) -> GitHubPublishError:
@@ -151,12 +167,7 @@ class GitHubPullRequestClient:
         if self._client is not None and not self._owns_client and self._client.is_closed:
             raise RuntimeError("Injected HTTP client has been closed externally.")
         if self._client is None or (self._owns_client and self._client.is_closed):
-            self._client = httpx.AsyncClient(
-                http2=True,
-                timeout=self._timeout_seconds,
-                follow_redirects=False,
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-            )
+            self._client = build_http2_client(timeout=self._timeout_seconds)
         return self._client
 
     async def __aenter__(self) -> Self:
@@ -270,6 +281,49 @@ class GitHubPullRequestClient:
 
         return stream_res.body_bytes.decode("utf-8", errors="replace")
 
+    async def _fetch_files_page_items(
+        self,
+        *,
+        slug: str,
+        pull_number: int,
+        page: int,
+        headers: dict[str, str],
+        installation_id: int | None = None,
+    ) -> tuple[list[object], int | None]:
+        url = f"{self._base_url}/repos/{slug}/pulls/{pull_number}/files?per_page=100&page={page}"
+        resp = await self._get_same_origin(url, slug=slug, headers=headers)
+        if resp.status_code == 401 and installation_id is not None and self._auth is not None:
+            await self._auth.invalidate_installation_token(installation_id)
+        _raise_for_github_status(
+            resp.status_code,
+            resp.headers,
+            slug=slug,
+            context=f"PR {slug}#{pull_number} files",
+        )
+        try:
+            items = resp.json()
+        except ValueError as exc:
+            raise GitHubPublishError(
+                "GitHub PR files endpoint returned invalid JSON.",
+                status_code=resp.status_code,
+            ) from exc
+
+        if not isinstance(items, list):
+            raise GitHubPublishError(
+                "GitHub PR files endpoint returned non-list payload.",
+                status_code=resp.status_code,
+            )
+
+        last_page: int | None = None
+        link_header = resp.headers.get("link")
+        if isinstance(link_header, str):
+            match = _LINK_LAST_PAGE_RE.search(link_header)
+            if match:
+                parsed_last = int(match.group(1))
+                if parsed_last >= 1:
+                    last_page = min(parsed_last, MAX_FILE_PAGES)
+        return items, last_page
+
     async def _fetch_paginated_files(
         self,
         *,
@@ -279,47 +333,160 @@ class GitHubPullRequestClient:
         installation_id: int | None = None,
     ) -> list[PatchFileEntry]:
         entries: list[PatchFileEntry] = []
-        for page in range(1, MAX_FILE_PAGES + 1):
-            url = (
-                f"{self._base_url}/repos/{slug}/pulls/{pull_number}/files?per_page=100&page={page}"
-            )
-            resp = await self._get_same_origin(url, slug=slug, headers=headers)
-            if resp.status_code == 401 and installation_id is not None and self._auth is not None:
-                await self._auth.invalidate_installation_token(installation_id)
-            _raise_for_github_status(
-                resp.status_code,
-                resp.headers,
-                slug=slug,
-                context=f"PR {slug}#{pull_number} files",
-            )
-            try:
-                items = resp.json()
-            except ValueError as exc:
-                raise GitHubPublishError(
-                    "GitHub PR files endpoint returned invalid JSON.",
-                    status_code=resp.status_code,
-                ) from exc
+        first_items, known_last_page = await self._fetch_files_page_items(
+            slug=slug,
+            pull_number=pull_number,
+            page=1,
+            headers=headers,
+            installation_id=installation_id,
+        )
+        entries.extend(parse_github_files_page(first_items))
+        if len(first_items) < 100 or known_last_page == 1:
+            return entries
 
-            if not isinstance(items, list):
-                raise GitHubPublishError(
-                    "GitHub PR files endpoint returned non-list payload.",
-                    status_code=resp.status_code,
+        if known_last_page is not None and known_last_page >= 2:
+            # GitHub Link rel="last" gives exact upper bound so we can fetch batches of 4 safely.
+            for batch_start in range(2, known_last_page + 1, PAGINATION_BATCH_SIZE):
+                pages = list(
+                    range(
+                        batch_start,
+                        min(known_last_page + 1, batch_start + PAGINATION_BATCH_SIZE),
+                    )
                 )
-
-            entries.extend(parse_github_files_page(items))
-
-            if len(items) < 100:
-                break
-            if page == MAX_FILE_PAGES:
-                logger.warning(
-                    "github_pr_files_pagination_cap_reached",
-                    repo=slug,
-                    pr_number=pull_number,
-                    max_pages=MAX_FILE_PAGES,
-                    fetched_files=len(entries),
+                page_tasks = [
+                    asyncio.create_task(
+                        self._fetch_files_page_items(
+                            slug=slug,
+                            pull_number=pull_number,
+                            page=page_num,
+                            headers=headers,
+                            installation_id=installation_id,
+                        )
+                    )
+                    for page_num in pages
+                ]
+                try:
+                    page_results = await asyncio.gather(*page_tasks)
+                except BaseException:
+                    for task in page_tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*page_tasks, return_exceptions=True)
+                    raise
+                done = False
+                for items, _ in page_results:
+                    entries.extend(parse_github_files_page(items))
+                    if len(items) < 100:
+                        done = True
+                        break
+                if done:
+                    break
+        else:
+            for page in range(2, MAX_FILE_PAGES + 1):
+                items, _ = await self._fetch_files_page_items(
+                    slug=slug,
+                    pull_number=pull_number,
+                    page=page,
+                    headers=headers,
+                    installation_id=installation_id,
                 )
+                entries.extend(parse_github_files_page(items))
+                if len(items) < 100:
+                    break
+
+        if len(entries) >= MAX_FILE_PAGES * 100:
+            logger.warning(
+                "github_pr_files_pagination_cap_reached",
+                repo=slug,
+                pr_number=pull_number,
+                max_pages=MAX_FILE_PAGES,
+                fetched_files=len(entries),
+            )
 
         return entries
+
+    async def fetch_raw_pull_request_diff(
+        self,
+        repo_full_name: str,
+        pull_number: int,
+        *,
+        installation_id: int | None = None,
+    ) -> RawPullRequestDiffPayload:
+        """Fetch PR unified diff (or paginated /files entries) in RAM prior to filtering."""
+        slug = validate_repo_full_name(repo_full_name)
+        valid_pr = validate_positive_int(pull_number, name="pull_number")
+        json_headers, used_public = await self._resolve_headers(
+            slug=slug,
+            installation_id=installation_id,
+        )
+
+        async def _fetch_raw(
+            active_headers: dict[str, str], active_installation_id: int | None
+        ) -> RawPullRequestDiffPayload:
+            diff_headers = {**active_headers, "Accept": GITHUB_DIFF_ACCEPT_HEADER}
+            pr_url = f"{self._base_url}/repos/{slug}/pulls/{valid_pr}"
+            raw_diff_text = await self._fetch_bounded_raw_diff(
+                pr_url,
+                slug=slug,
+                pull_number=valid_pr,
+                headers=diff_headers,
+                installation_id=active_installation_id,
+            )
+            if raw_diff_text is None:
+                entries = await self._fetch_paginated_files(
+                    slug=slug,
+                    pull_number=valid_pr,
+                    headers=active_headers,
+                    installation_id=active_installation_id,
+                )
+                return RawPullRequestDiffPayload(
+                    repo_full_name=slug,
+                    pull_number=valid_pr,
+                    diff_source="files_api",
+                    patch_entries=tuple(entries),
+                )
+            return RawPullRequestDiffPayload(
+                repo_full_name=slug,
+                pull_number=valid_pr,
+                diff_source="diff",
+                raw_diff_text=raw_diff_text,
+            )
+
+        try:
+            return await _fetch_raw(json_headers, installation_id)
+        except GitHubAuthError:
+            if not self._allow_public_fallback or used_public:
+                raise
+            return await _fetch_raw(_public_github_headers(), None)
+
+    @staticmethod
+    def parse_raw_pull_request_diff(
+        raw_payload: RawPullRequestDiffPayload,
+        *,
+        repo_config: RepoConfig | None = None,
+    ) -> FetchedPullRequestDiff:
+        """Apply RepoConfig FileFilter and SmartDiffParser to an in-memory raw diff payload."""
+        file_filter = (
+            FileFilter.from_repo_config(repo_config) if repo_config is not None else FileFilter()
+        )
+        parser = SmartDiffParser(file_filter=file_filter)
+        if raw_payload.diff_source == "files_api":
+            parsed_diff = parser.parse_patch_entries(raw_payload.patch_entries)
+        else:
+            parsed_diff = parser.parse_diff(raw_payload.raw_diff_text or "")
+
+        metrics = parsed_diff.metrics
+        logger.info(
+            "github_pr_diff_fetched",
+            repo=raw_payload.repo_full_name,
+            pr_number=raw_payload.pull_number,
+            diff_source=raw_payload.diff_source,
+            total_files=metrics.total_files,
+            kept_files=metrics.kept_files,
+            skipped_files=metrics.skipped_files,
+            tokens_saved_pct=metrics.tokens_saved_pct,
+        )
+        return FetchedPullRequestDiff(parsed_diff=parsed_diff, diff_source=raw_payload.diff_source)
 
     async def fetch_pull_request_diff(
         self,
@@ -330,66 +497,12 @@ class GitHubPullRequestClient:
         installation_id: int | None = None,
     ) -> FetchedPullRequestDiff:
         """Fetch PR unified diff in RAM, falling back to /pulls/{pr}/files when needed."""
-        slug = validate_repo_full_name(repo_full_name)
-        valid_pr = validate_positive_int(pull_number, name="pull_number")
-        file_filter = (
-            FileFilter.from_repo_config(repo_config) if repo_config is not None else FileFilter()
-        )
-
-        json_headers, used_public = await self._resolve_headers(
-            slug=slug,
+        raw_payload = await self.fetch_raw_pull_request_diff(
+            repo_full_name,
+            pull_number,
             installation_id=installation_id,
         )
-
-        async def _fetch_diff_and_parse(
-            active_headers: dict[str, str], active_installation_id: int | None
-        ) -> tuple[Literal["diff", "files_api"], ParsedPullRequestDiff]:
-            diff_headers = {**active_headers, "Accept": GITHUB_DIFF_ACCEPT_HEADER}
-            pr_url = f"{self._base_url}/repos/{slug}/pulls/{valid_pr}"
-            raw_diff_text = await self._fetch_bounded_raw_diff(
-                pr_url,
-                slug=slug,
-                pull_number=valid_pr,
-                headers=diff_headers,
-                installation_id=active_installation_id,
-            )
-
-            parser = SmartDiffParser(file_filter=file_filter)
-            if raw_diff_text is None:
-                entries = await self._fetch_paginated_files(
-                    slug=slug,
-                    pull_number=valid_pr,
-                    headers=active_headers,
-                    installation_id=active_installation_id,
-                )
-                return "files_api", parser.parse_patch_entries(entries)
-
-            parsed_local = parser.parse_diff(raw_diff_text)
-            del raw_diff_text
-            return "diff", parsed_local
-
-        try:
-            diff_source, parsed_diff = await _fetch_diff_and_parse(json_headers, installation_id)
-        except GitHubAuthError:
-            if not self._allow_public_fallback or used_public:
-                raise
-            diff_source, parsed_diff = await _fetch_diff_and_parse(
-                _public_github_headers(),
-                None,
-            )
-
-        metrics = parsed_diff.metrics
-        logger.info(
-            "github_pr_diff_fetched",
-            repo=slug,
-            pr_number=valid_pr,
-            diff_source=diff_source,
-            total_files=metrics.total_files,
-            kept_files=metrics.kept_files,
-            skipped_files=metrics.skipped_files,
-            tokens_saved_pct=metrics.tokens_saved_pct,
-        )
-        return FetchedPullRequestDiff(parsed_diff=parsed_diff, diff_source=diff_source)
+        return self.parse_raw_pull_request_diff(raw_payload, repo_config=repo_config)
 
     async def fetch_pr_file_blob_shas(
         self,

@@ -10,10 +10,14 @@ from dataclasses import dataclass
 
 import structlog
 
-from codesight.agents.schemas import VerifiedFinding, neutralize_suggestion_fences
+from codesight.agents.schemas import (
+    UnreviewableDiffSegment,
+    VerifiedFinding,
+    neutralize_suggestion_fences,
+)
 from codesight.config_reader.repo_config import RepoConfig
 from codesight.diff.file_filter import normalize_diff_path
-from codesight.diff.models import ParsedPullRequestDiff
+from codesight.diff.models import FilterReason, ParsedPullRequestDiff
 from codesight.scoring.debt_scorer import DebtScoreBreakdown, FileComplexityInput
 from codesight.vcs.github_publisher import (
     CheckConclusion,
@@ -178,6 +182,7 @@ class ReportComposer:
         tokens_saved_pct: float | None = None,
         latency_ms: int | None = None,
         diff_source: str = "diff",
+        unreviewable_segments: Sequence[UnreviewableDiffSegment] = (),
     ) -> str:
         """Build the PR Summary Markdown with score badge, module table, Mermaid pie, and INFO."""
         score_color = _score_badge_color(breakdown.score)
@@ -238,6 +243,31 @@ class ReportComposer:
             lines.append(
                 f"- **Test Coverage Guard:** Added `{breakdown.added_source_logic_lines}` "
                 "source logic lines with `0` companion test lines (`-15` penalty)."
+            )
+
+        files_capped_count = sum(
+            1 for rec in parsed_diff.skipped_files if rec.reason == FilterReason.MAX_FILES_EXCEEDED
+        )
+        batches_capped_paths = sorted(
+            {
+                normalize_diff_path(seg.file_path).rstrip("/") or seg.file_path
+                for seg in unreviewable_segments
+                if seg.reason == "max_batches_exceeded"
+            }
+        )
+        if files_capped_count > 0 or batches_capped_paths:
+            cap_parts: list[str] = []
+            if files_capped_count > 0:
+                cap_parts.append(f"`{files_capped_count}` lower-risk overflow file(s) skipped")
+            if batches_capped_paths:
+                cap_parts.append(
+                    f"`{len(batches_capped_paths)}` file(s) dropped past "
+                    "`max_diff_batches` Map-Reduce cap"
+                )
+            lines.append(
+                "> ⚠️ **Large PR Safety Cap Applied:** "
+                + "; ".join(cap_parts)
+                + " to protect the latency SLA (SHA cache writes skipped for truncated coverage)."
             )
 
         counts_by_file: dict[str, dict[str, int]] = defaultdict(

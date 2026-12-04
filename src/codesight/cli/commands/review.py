@@ -48,6 +48,7 @@ from codesight.rag.qdrant_store import QdrantZeroCodeStore
 from codesight.vcs._http import (
     REDIRECT_STATUSES,
     BoundedStreamResult,
+    build_http2_client,
     origin_tuple,
     parse_github_files_page,
     resolve_same_origin_redirect,
@@ -444,12 +445,7 @@ async def fetch_pull_request_dry_run(
     owned_client: httpx.AsyncClient | None = None
     client = http_client
     if client is None:
-        owned_client = httpx.AsyncClient(
-            http2=True,
-            timeout=15.0,
-            follow_redirects=False,
-            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
-        )
+        owned_client = build_http2_client(timeout=15.0)
         client = owned_client
 
     try:
@@ -679,12 +675,7 @@ async def run_cli_ai_review(
 
     client = http_client
     if client is None:
-        owned_client = httpx.AsyncClient(
-            http2=True,
-            timeout=15.0,
-            follow_redirects=False,
-            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-        )
+        owned_client = build_http2_client(timeout=15.0)
         client = owned_client
 
     try:

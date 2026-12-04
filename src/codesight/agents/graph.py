@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, cast
 
@@ -37,13 +37,14 @@ from codesight.agents.schemas import (
     LLMCallMetrics,
     LLMCriticDraftOutput,
     PRReviewState,
+    TelemetryStatus,
     UnreviewableDiffSegment,
     VerifiedFinding,
 )
 from codesight.core.config import Settings
 from codesight.core.logging import get_trace_id, sanitize_trace_id
 from codesight.core.observability import create_langfuse_trace_session
-from codesight.diff.file_filter import estimate_tokens, normalize_diff_path
+from codesight.diff.file_filter import estimate_tokens, file_risk_tier, normalize_diff_path
 from codesight.diff.models import DiffHunk, ParsedFileDiff, ParsedPullRequestDiff
 
 DEFAULT_BATCH_DIFF_TOKEN_LIMIT: Final[int] = 12_000
@@ -73,6 +74,7 @@ class ReviewGraphConfig:
     batch_diff_token_limit: int = DEFAULT_BATCH_DIFF_TOKEN_LIMIT
     max_request_tokens: int = DEFAULT_MAX_REQUEST_TOKENS
     output_reserve_tokens: int = DEFAULT_OUTPUT_RESERVE_TOKENS
+    max_batches: int = 5
 
     def __post_init__(self) -> None:
         if self.batch_diff_token_limit < 1:
@@ -83,6 +85,8 @@ class ReviewGraphConfig:
             raise ValueError("output_reserve_tokens must be >= 0.")
         if self.output_reserve_tokens >= self.max_request_tokens:
             raise ValueError("output_reserve_tokens must be < max_request_tokens.")
+        if self.max_batches < 1:
+            raise ValueError("max_batches must be >= 1.")
 
     def available_auditor_diff_tokens(self) -> int:
         """Compute max diff tokens per batch after reserving instructions, schema, and output."""
@@ -334,10 +338,13 @@ def split_parsed_diff_into_batches(
     parsed_diff: ParsedPullRequestDiff,
     *,
     max_batch_tokens: int = DEFAULT_BATCH_DIFF_TOKEN_LIMIT,
+    max_batches: int | None = None,
 ) -> tuple[tuple[DiffBatch, ...], tuple[UnreviewableDiffSegment, ...]]:
     """Partition a filtered ParsedPullRequestDiff hierarchically (file -> hunk -> line)."""
     if max_batch_tokens < 1:
         raise ValueError("max_batch_tokens must be >= 1.")
+    if max_batches is not None and max_batches < 1:
+        raise ValueError("max_batches must be >= 1.")
 
     reviewable_files = [
         f
@@ -370,6 +377,15 @@ def split_parsed_diff_into_batches(
             left_deleted_hunks_by_file=left_deleted_by_file,
         )
         return (single_batch,), ()
+
+    if max_batches is not None:
+        reviewable_files.sort(
+            key=lambda pf: (
+                file_risk_tier(normalize_diff_path(pf.file_path).rstrip("/")),
+                -len(pf.changed_right_lines),
+                normalize_diff_path(pf.file_path).rstrip("/"),
+            )
+        )
 
     accumulator = _BatchAccumulator(max_batch_tokens=max_batch_tokens)
     unreviewable: list[UnreviewableDiffSegment] = []
@@ -434,7 +450,22 @@ def split_parsed_diff_into_batches(
                 unreviewable=unreviewable,
             )
 
-    return accumulator.finalize(), tuple(unreviewable)
+    final_batches = accumulator.finalize()
+    if max_batches is not None and len(final_batches) > max_batches:
+        dropped_batches = final_batches[max_batches:]
+        final_batches = final_batches[:max_batches]
+        for dropped in dropped_batches:
+            per_file_tokens = max(1, dropped.estimated_tokens // max(1, len(dropped.file_paths)))
+            for fp in dropped.file_paths:
+                unreviewable.append(
+                    UnreviewableDiffSegment(
+                        file_path=fp,
+                        estimated_tokens=per_file_tokens,
+                        reason="max_batches_exceeded",
+                    )
+                )
+
+    return final_batches, tuple(unreviewable)
 
 
 # ---------------------------------------------------------------------------
@@ -771,6 +802,14 @@ def build_pr_review_graph(
     return graph.compile()
 
 
+@dataclass(frozen=True, slots=True)
+class DeferredTelemetryHandle:
+    """Deferred Langfuse flush and immediate abort callbacks for post-publish Stage 3."""
+
+    flush: Callable[[], Awaitable[TelemetryStatus]]
+    abort: Callable[[], None]
+
+
 async def run_pr_review_graph(
     *,
     parsed_diff: ParsedPullRequestDiff,
@@ -783,11 +822,17 @@ async def run_pr_review_graph(
     settings: Settings | None = None,
     span_exporter: Any = None,
     telemetry_flush_timeout_seconds: float = 2.0,
+    defer_telemetry_flush: bool = False,
+    deferred_flush_sink: list[DeferredTelemetryHandle] | None = None,
 ) -> PRReviewState:
     """Execute the full in-memory LangGraph PR review pipeline on a ParsedPullRequestDiff."""
     llm_factory.validate_model_configuration()
-    cfg = graph_config if graph_config is not None else ReviewGraphConfig()
     effective_settings = settings if settings is not None else llm_factory.settings
+    cfg = (
+        graph_config
+        if graph_config is not None
+        else ReviewGraphConfig(max_batches=effective_settings.max_diff_batches)
+    )
     raw_trace = trace_id if trace_id is not None else get_trace_id()
     if raw_trace is not None and raw_trace.strip() in {"", "-"}:
         raw_trace = None
@@ -797,6 +842,7 @@ async def run_pr_review_graph(
     batches, unreviewable = split_parsed_diff_into_batches(
         parsed_diff,
         max_batch_tokens=effective_batch_limit,
+        max_batches=cfg.max_batches,
     )
     total_diff_tokens = estimate_tokens(parsed_diff.annotated_diff)
 
@@ -838,6 +884,7 @@ async def run_pr_review_graph(
 
     was_cancelled = False
     final_telemetry = telemetry_session.telemetry_status
+    deferred_registered = False
     try:
         raw_final = await compiled.ainvoke(initial_state, config=run_config)
         final_state = (
@@ -845,13 +892,27 @@ async def run_pr_review_graph(
             if isinstance(raw_final, PRReviewState)
             else PRReviewState.model_validate(raw_final)
         )
+        if defer_telemetry_flush and deferred_flush_sink is not None:
+
+            async def _deferred_flush() -> TelemetryStatus:
+                return await telemetry_session.aflush_and_close(
+                    timeout_seconds=telemetry_flush_timeout_seconds
+                )
+
+            deferred_flush_sink.append(
+                DeferredTelemetryHandle(
+                    flush=_deferred_flush,
+                    abort=telemetry_session.abort_and_close,
+                )
+            )
+            deferred_registered = True
     except asyncio.CancelledError:
         was_cancelled = True
         raise
     finally:
         if was_cancelled:
             telemetry_session.abort_and_close()
-        else:
+        elif not deferred_registered:
             final_telemetry = await telemetry_session.aflush_and_close(
                 timeout_seconds=telemetry_flush_timeout_seconds
             )

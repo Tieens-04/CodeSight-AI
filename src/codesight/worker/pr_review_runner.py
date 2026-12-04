@@ -16,7 +16,7 @@ import sqlalchemy as sa
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from codesight.agents.llm_factory import LLMFactory
+from codesight.agents.llm_factory import LLMFactory, bind_pr_sla_deadline
 from codesight.config_reader.repo_config import RepoConfigLoader
 from codesight.core.config import Settings, get_settings
 from codesight.core.errors import RateLimitTaskError, RetryableTaskError
@@ -26,6 +26,7 @@ from codesight.diff.models import ParsedPullRequestDiff
 from codesight.rag.embedder import GeminiEmbedder
 from codesight.rag.qdrant_store import QdrantZeroCodeStore
 from codesight.scoring.report_composer import ReportComposer
+from codesight.vcs._http import build_http2_client
 from codesight.vcs.blob_fetcher import GitHubBlobFetcher
 from codesight.vcs.github_auth import GitHubAuthError, GitHubAuthProvider
 from codesight.vcs.github_pr_client import (
@@ -383,6 +384,8 @@ class _BasePRReviewRunner:
             Coroutine[Any, Any, None],
         ],
         cleanup_extra_fn: Callable[[], None] | None = None,
+        async_cleanup_extra_fn: Callable[[str, bool], Coroutine[Any, Any, None]] | None = None,
+        defer_config_load: bool = False,
     ) -> dict[str, str]:
         repo_id = str(payload["repo_id"])
         repo_full_name = str(payload["repo_full_name"])
@@ -419,12 +422,7 @@ class _BasePRReviewRunner:
 
         active_http = self._http_client
         if active_http is None:
-            owned_http = httpx.AsyncClient(
-                http2=True,
-                timeout=15.0,
-                follow_redirects=False,
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-            )
+            owned_http = build_http2_client(timeout=15.0)
             active_http = owned_http
 
         active_redis = self._redis_client
@@ -471,7 +469,7 @@ class _BasePRReviewRunner:
         state = _LifecycleRunState()
 
         async def _review_fn(ctx: PRReviewLifecycleContext) -> None:
-            if ctx.supersede_lock is not None:
+            if ctx.supersede_lock is not None and not defer_config_load:
                 await ctx.supersede_lock.ensure_active(
                     repo_id,
                     pr_number,
@@ -511,6 +509,7 @@ class _BasePRReviewRunner:
                     success_event="worker_pr_check_run_superseded",
                 )
 
+        was_cancelled = False
         try:
             res = await execute_pr_review_lifecycle(
                 payload,
@@ -521,6 +520,7 @@ class _BasePRReviewRunner:
                 publish_fn=_publish_fn,
                 on_superseded_fn=_on_superseded_fn,
                 check_entry_supersede=True,
+                defer_config_load=defer_config_load,
             )
             if res.get("status") == "superseded":
                 if not state.audit_recorded:
@@ -535,6 +535,7 @@ class _BasePRReviewRunner:
                 return res
             return {"status": "completed", "trace_id": res["trace_id"]}
         except asyncio.CancelledError:
+            was_cancelled = True
             trace_id = get_trace_id() or "-"
             will_retry_cancel = not is_final_attempt
             if will_retry_cancel:
@@ -621,20 +622,27 @@ class _BasePRReviewRunner:
                 state.audit_recorded = True
             raise
         finally:
-            if cleanup_extra_fn is not None:
-                cleanup_extra_fn()
-            if owned_redis is not None:
-                try:
-                    await owned_redis.aclose()
-                except (redis.exceptions.RedisError, OSError):
-                    pass
-            if owned_http is not None:
-                try:
-                    await owned_http.aclose()
-                except (httpx.HTTPError, OSError):
-                    pass
-            if bound_here:
-                clear_trace_context()
+            try:
+                if async_cleanup_extra_fn is not None:
+                    try:
+                        await async_cleanup_extra_fn(active_trace_id, was_cancelled)
+                    except Exception:
+                        pass
+            finally:
+                if cleanup_extra_fn is not None:
+                    cleanup_extra_fn()
+                if owned_redis is not None:
+                    try:
+                        await owned_redis.aclose()
+                    except (redis.exceptions.RedisError, OSError):
+                        pass
+                if owned_http is not None:
+                    try:
+                        await owned_http.aclose()
+                    except (httpx.HTTPError, OSError):
+                        pass
+                if bound_here:
+                    clear_trace_context()
 
 
 class Week1PRReviewRunner(_BasePRReviewRunner):
@@ -995,22 +1003,38 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
 
         fetched_diff: FetchedPullRequestDiff | None = None
         ai_result: PRReviewExecutionResult | None = None
+        pre_review_ms = 0
+        telemetry_flushed = False
+
+        async def _flush_pending_telemetry(trace_id: str, *, abort_only: bool = False) -> None:
+            nonlocal telemetry_flushed
+            if telemetry_flushed or ai_result is None or ai_result.pending_telemetry_flush is None:
+                return
+            handle = ai_result.pending_telemetry_flush
+            telemetry_flushed = True
+            if abort_only:
+                handle.abort()
+                return
+            try:
+                await asyncio.wait_for(handle.flush(), timeout=2.5)
+            except asyncio.CancelledError:
+                handle.abort()
+                raise
+            except Exception as exc:
+                handle.abort()
+                logger.warning(
+                    "worker_deferred_telemetry_flush_failed",
+                    trace_id=trace_id,
+                    error_type=type(exc).__name__,
+                )
 
         async def _run_review(
             ctx: PRReviewLifecycleContext,
             infra: _RunnerInfra,
             state: _LifecycleRunState,
         ) -> None:
-            nonlocal fetched_diff, ai_result
-            state.check_run_id = await self._create_check_run_best_effort(
-                infra.publisher,
-                repo_full_name=repo_full_name,
-                head_sha=head_sha,
-                trace_id=ctx.trace_id,
-                pr_number=pr_number,
-                installation_id=installation_id,
-                output_summary="Running AST/RAG analysis, SHA cache lookup, and Debt Scorer.",
-            )
+            nonlocal fetched_diff, ai_result, pre_review_ms
+            pre_started = time.perf_counter()
 
             async def _fetch_blob_shas_safe() -> dict[str, str]:
                 try:
@@ -1030,16 +1054,58 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
                     )
                     return {}
 
-            diff_res, sha_map = await asyncio.gather(
-                infra.pr_client.fetch_pull_request_diff(
+            async def _create_and_record_check_run() -> int | None:
+                cid = await self._create_check_run_best_effort(
+                    infra.publisher,
+                    repo_full_name=repo_full_name,
+                    head_sha=head_sha,
+                    trace_id=ctx.trace_id,
+                    pr_number=pr_number,
+                    installation_id=installation_id,
+                    output_summary="Running AST/RAG analysis, SHA cache lookup, and Debt Scorer.",
+                )
+                if cid is not None:
+                    state.check_run_id = cid
+                return cid
+
+            config_task = asyncio.create_task(
+                infra.config_loader.load(
+                    repo_full_name,
+                    default_branch=default_branch,
+                    installation_id=installation_id,
+                )
+            )
+            check_run_task = asyncio.create_task(_create_and_record_check_run())
+            raw_diff_task = asyncio.create_task(
+                infra.pr_client.fetch_raw_pull_request_diff(
                     repo_full_name,
                     pr_number,
-                    repo_config=ctx.repo_config,
                     installation_id=installation_id,
-                ),
-                _fetch_blob_shas_safe(),
+                )
             )
+            sha_map_task = asyncio.create_task(_fetch_blob_shas_safe())
+            stage1_tasks: tuple[asyncio.Task[Any], ...] = (
+                config_task,
+                check_run_task,
+                raw_diff_task,
+                sha_map_task,
+            )
+            try:
+                loaded_cfg, _, raw_diff_payload, sha_map = await asyncio.gather(*stage1_tasks)
+            except BaseException:
+                for task in stage1_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*stage1_tasks, return_exceptions=True)
+                raise
+
+            diff_res = infra.pr_client.parse_raw_pull_request_diff(
+                raw_diff_payload,
+                repo_config=loaded_cfg,
+            )
+            del raw_diff_payload
             fetched_diff = diff_res
+            pre_review_ms = max(0, int((time.perf_counter() - pre_started) * 1000))
             enriched_diff = (
                 apply_blob_shas_to_parsed_diff(diff_res.parsed_diff, sha_map)
                 if sha_map and diff_res.diff_source == "diff"
@@ -1057,7 +1123,7 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
                 pr_number=pr_number,
                 head_sha=head_sha,
                 parsed_diff=enriched_diff,
-                repo_config=ctx.repo_config,
+                repo_config=loaded_cfg,
                 settings=self._settings,
                 trace_id=ctx.trace_id,
                 base_ref=base_sha or default_branch,
@@ -1070,6 +1136,7 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
                 rag_degraded=self._rag_degraded,
                 diff_source=diff_res.diff_source,
                 span_exporter=self._span_exporter,
+                defer_telemetry_flush=True,
             )
 
         async def _load_publish_receipt(
@@ -1136,10 +1203,12 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
                 raise RuntimeError(
                     "_publish_fn invoked before ai_result was populated by _review_fn."
                 )
+            publish_started = time.perf_counter()
             receipt_key = (
                 f"pr_publish_receipt:{repo_id}:{pr_number}:{head_sha}:{delivery_id or 'nodelivery'}"
             )
             published = await _load_publish_receipt(receipt_key, infra.active_redis)
+            reused_receipt = published is not None
             if published is not None:
                 logger.info(
                     "worker_pr_publish_receipt_reused",
@@ -1164,14 +1233,12 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
                     installation_id=installation_id,
                     after_sources_by_file=ai_result.after_sources_by_file,
                 )
-                await _save_publish_receipt(
-                    receipt_key,
-                    infra.active_redis,
-                    published,
-                    trace_id=ctx.trace_id,
-                )
+
             latency_ms = max(0, int((time.perf_counter() - started_perf) * 1000))
-            if state.check_run_id is not None:
+
+            async def _finalize_check_run() -> bool:
+                if state.check_run_id is None:
+                    return False
                 check_title, check_summary = ReportComposer().compose_check_summary(
                     ai_result.breakdown,
                     ai_result.gate,
@@ -1180,7 +1247,7 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
                     cache_hits=ai_result.cache_hits,
                     total_files=len(ai_result.parsed_diff.files),
                 )
-                state.check_run_finalized = await self._complete_check_run_with_retry(
+                finalized = await self._complete_check_run_with_retry(
                     infra.publisher,
                     repo_full_name=repo_full_name,
                     check_run_id=state.check_run_id,
@@ -1190,22 +1257,56 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
                     installation_id=installation_id,
                     trace_id=ctx.trace_id,
                 )
-            await self._record_audit_best_effort(
-                delivery_id=delivery_id,
-                repo_id=repo_id,
-                repo_full_name=repo_full_name,
-                pr_number=pr_number,
-                head_sha=head_sha,
-                default_branch=default_branch,
-                installation_id=installation_id,
-                review_status="completed",
-                webhook_status="processed",
-                result=ai_result,
-                tokens_saved_pct=ai_result.tokens_saved_pct,
-                latency_ms=latency_ms,
-                trace_id=ctx.trace_id,
+                if finalized:
+                    state.check_run_finalized = True
+                return finalized
+
+            async def _save_receipt_if_needed() -> None:
+                if not reused_receipt:
+                    await _save_publish_receipt(
+                        receipt_key,
+                        infra.active_redis,
+                        published,
+                        trace_id=ctx.trace_id,
+                    )
+
+            async def _record_completed_audit() -> None:
+                await self._record_audit_best_effort(
+                    delivery_id=delivery_id,
+                    repo_id=repo_id,
+                    repo_full_name=repo_full_name,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                    default_branch=default_branch,
+                    installation_id=installation_id,
+                    review_status="completed",
+                    webhook_status="processed",
+                    result=ai_result,
+                    tokens_saved_pct=ai_result.tokens_saved_pct,
+                    latency_ms=latency_ms,
+                    trace_id=ctx.trace_id,
+                )
+
+            receipt_task = asyncio.create_task(_save_receipt_if_needed())
+            finalize_task = asyncio.create_task(_finalize_check_run())
+            audit_task = asyncio.create_task(_record_completed_audit())
+            telemetry_task = asyncio.create_task(_flush_pending_telemetry(ctx.trace_id))
+            stage3_tasks: tuple[asyncio.Task[Any], ...] = (
+                receipt_task,
+                finalize_task,
+                audit_task,
+                telemetry_task,
             )
+            try:
+                await asyncio.gather(*stage3_tasks)
+            except BaseException:
+                for task in stage3_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*stage3_tasks, return_exceptions=True)
+                raise
             state.audit_recorded = True
+            publish_ms = max(0, int((time.perf_counter() - publish_started) * 1000))
             logger.info(
                 "worker_pr_review_completed",
                 trace_id=ctx.trace_id,
@@ -1220,6 +1321,8 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
                 downgraded_count=published.downgraded_count,
                 cache_hits=ai_result.cache_hits,
                 tokens_saved_pct=ai_result.tokens_saved_pct,
+                pre_review_ms=pre_review_ms,
+                publish_ms=publish_ms,
                 latency_ms=latency_ms,
             )
 
@@ -1254,11 +1357,17 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
             if ai_result is not None:
                 ai_result.after_sources_by_file.clear()
 
-        return await self._run_lifecycle_execute(
-            payload,
-            is_final_attempt=is_final_attempt,
-            run_review_fn=_run_review,
-            run_publish_fn=_run_publish,
-            record_outcome_audit_fn=_record_outcome_audit,
-            cleanup_extra_fn=_cleanup_extra,
-        )
+        async def _async_cleanup_extra(trace_id: str, was_cancelled: bool) -> None:
+            await _flush_pending_telemetry(trace_id, abort_only=was_cancelled)
+
+        with bind_pr_sla_deadline(self._settings.pr_review_sla_budget_seconds):
+            return await self._run_lifecycle_execute(
+                payload,
+                is_final_attempt=is_final_attempt,
+                run_review_fn=_run_review,
+                run_publish_fn=_run_publish,
+                record_outcome_audit_fn=_record_outcome_audit,
+                cleanup_extra_fn=_cleanup_extra,
+                async_cleanup_extra_fn=_async_cleanup_extra,
+                defer_config_load=True,
+            )

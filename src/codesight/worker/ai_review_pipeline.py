@@ -14,11 +14,12 @@ import sqlalchemy as sa
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from codesight.agents.graph import run_pr_review_graph
-from codesight.agents.llm_factory import LLMFactory
+from codesight.agents.graph import DeferredTelemetryHandle, run_pr_review_graph
+from codesight.agents.llm_factory import LLMFactory, bind_pr_sla_deadline
 from codesight.agents.nodes.context_builder import PRReviewContext
 from codesight.agents.nodes.critic_agent import deduplicate_verified_findings
-from codesight.agents.schemas import TelemetryStatus, VerifiedFinding
+from codesight.agents.schemas import TelemetryStatus, UnreviewableDiffSegment, VerifiedFinding
+from codesight.ast_engine.complexity import detect_missing_test_companion
 from codesight.ast_engine.models import PRFileContext
 from codesight.ast_engine.registry import ASTParserRegistry
 from codesight.config_reader.repo_config import RepoConfig
@@ -26,9 +27,14 @@ from codesight.core.config import Settings
 from codesight.core.errors import RateLimitTaskError, RetryableTaskError
 from codesight.db.models import PRReview, Repository, ReviewFinding, WebhookEvent
 from codesight.db.repositories import upsert_repository
-from codesight.diff.file_filter import estimate_tokens, normalize_diff_path
+from codesight.diff.file_filter import (
+    cap_reviewable_files_by_risk,
+    estimate_tokens,
+    normalize_diff_path,
+)
 from codesight.diff.models import ParsedFileDiff, ParsedPullRequestDiff
 from codesight.rag.embedder import GeminiEmbedder
+from codesight.rag.models import QdrantStoredPoint
 from codesight.rag.qdrant_store import QdrantZeroCodeStore
 from codesight.rag.retriever import AssembledPRContext, HybridContextRetriever
 from codesight.rag.token_packer import TokenBudgetMetrics
@@ -82,6 +88,9 @@ class PRReviewExecutionResult:
     llm_calls: int
     trace_id: str
     telemetry: TelemetryStatus | None = None
+    pending_telemetry_flush: DeferredTelemetryHandle | None = None
+    files_capped_count: int = 0
+    batches_capped_files_count: int = 0
 
 
 def _normalize_text_sources(
@@ -238,9 +247,19 @@ async def execute_ai_pr_review(
     in_memory_before_sources: Mapping[str, str | bytes] | None = None,
     diff_source: str = "diff",
     span_exporter: SpanExporter | None = None,
+    defer_telemetry_flush: bool = False,
 ) -> PRReviewExecutionResult:
     """Execute SHA-cached AST + Hybrid RAG + LangGraph review, Debt Scorer, and Smart Gate."""
     started = time.perf_counter()
+    test_companion = detect_missing_test_companion(
+        parsed_diff,
+        source_globs=repo_config.source_globs,
+    )
+    capped_diff, files_capped_count = cap_reviewable_files_by_risk(
+        parsed_diff,
+        max_files=settings.max_reviewable_files,
+    )
+    parsed_diff = capped_diff
     cache_context_mode: SHACacheContextMode = (
         "rag" if (qdrant_store is not None and blob_fetcher is not None) else "ast_only"
     )
@@ -272,68 +291,93 @@ async def execute_ai_pr_review(
     llm_calls = 0
     effective_rag_degraded = rag_degraded
     telemetry: TelemetryStatus | None = None
+    pending_telemetry_flush: DeferredTelemetryHandle | None = None
     packed_metrics: TokenBudgetMetrics | None = None
     uncached_source_tokens = 0
     uncached_aux_tokens = 0
+    batches_capped_files_count = 0
+    unreviewable_segments: tuple[UnreviewableDiffSegment, ...] = ()
+    rag_ast_ms = 0
+    llm_graph_ms = 0
 
     try:
         if reviewable_uncached:
-            after_sources, before_sources = await _fetch_file_sources_in_ram(
-                repo_full_name=repo_full_name,
-                files=reviewable_uncached,
-                head_sha=head_sha,
-                base_ref=base_ref,
-                blob_fetcher=blob_fetcher,
-                installation_id=installation_id,
-                in_memory_after_sources=in_memory_after_sources,
-                in_memory_before_sources=in_memory_before_sources,
-                ast_registry=ast_registry,
-            )
-
-            try:
-                file_contexts, fresh_complexities = await asyncio.to_thread(
-                    _resolve_ast_contexts,
-                    ast_registry,
-                    reviewable_uncached,
-                    after_sources,
-                    before_sources,
-                )
-            finally:
-                before_sources.clear()
-
+            rag_ast_started = time.perf_counter()
             reduced_diff = build_reduced_parsed_diff(parsed_diff, reviewable_uncached)
+            effective_rag_repo_id = (
+                rag_repo_id
+                if rag_repo_id is not None
+                else (repo_id if parse_uuid(repo_id) is not None else None)
+            )
+            retriever: HybridContextRetriever | None = None
+            early_docs_task: asyncio.Task[tuple[tuple[QdrantStoredPoint, ...], bool]] | None = None
+            docs_handed_off = False
+            if qdrant_store is not None and blob_fetcher is not None:
+                retriever = HybridContextRetriever(store=qdrant_store, embedder=embedder)
+                early_docs_task = retriever.start_early_architecture_docs_task(
+                    reviewable_uncached,
+                    repo_full_name=repo_full_name,
+                    repo_id=effective_rag_repo_id,
+                )
 
             assembled_context: AssembledPRContext | None = None
-            if qdrant_store is not None and blob_fetcher is not None:
-                effective_rag_repo_id = (
-                    rag_repo_id
-                    if rag_repo_id is not None
-                    else (repo_id if parse_uuid(repo_id) is not None else None)
+            try:
+                after_sources, before_sources = await _fetch_file_sources_in_ram(
+                    repo_full_name=repo_full_name,
+                    files=reviewable_uncached,
+                    head_sha=head_sha,
+                    base_ref=base_ref,
+                    blob_fetcher=blob_fetcher,
+                    installation_id=installation_id,
+                    in_memory_after_sources=in_memory_after_sources,
+                    in_memory_before_sources=in_memory_before_sources,
+                    ast_registry=ast_registry,
                 )
+
                 try:
-                    retriever = HybridContextRetriever(store=qdrant_store, embedder=embedder)
-                    assembled_context = await retriever.retrieve_and_pack(
-                        file_contexts,
-                        repo_full_name=repo_full_name,
-                        blob_fetcher=blob_fetcher,
-                        repo_id=effective_rag_repo_id,
-                        parsed_diff=reduced_diff,
-                        head_ref=head_sha or None,
-                        installation_id=installation_id,
-                        in_memory_sources=after_sources,
+                    file_contexts, fresh_complexities = await asyncio.to_thread(
+                        _resolve_ast_contexts,
+                        ast_registry,
+                        reviewable_uncached,
+                        after_sources,
+                        before_sources,
                     )
-                    if assembled_context.retrieval.doc_search_degraded:
+                finally:
+                    before_sources.clear()
+
+                if retriever is not None and blob_fetcher is not None:
+                    try:
+                        docs_handed_off = True
+                        assembled_context = await retriever.retrieve_and_pack(
+                            file_contexts,
+                            repo_full_name=repo_full_name,
+                            blob_fetcher=blob_fetcher,
+                            repo_id=effective_rag_repo_id,
+                            parsed_diff=reduced_diff,
+                            head_ref=head_sha or None,
+                            installation_id=installation_id,
+                            in_memory_sources=after_sources,
+                            prefetched_docs_task=early_docs_task,
+                        )
+                        if assembled_context.retrieval.doc_search_degraded:
+                            effective_rag_degraded = True
+                    except (GitHubAuthError, RateLimitTaskError):
+                        raise
+                    except (RetryableTaskError, Exception) as exc:
                         effective_rag_degraded = True
-                except (GitHubAuthError, RateLimitTaskError):
-                    raise
-                except (RetryableTaskError, Exception) as exc:
-                    effective_rag_degraded = True
-                    logger.warning(
-                        "ai_pipeline_rag_degraded",
-                        trace_id=trace_id,
-                        repo=repo_full_name,
-                        error_type=type(exc).__name__,
-                    )
+                        logger.warning(
+                            "ai_pipeline_rag_degraded",
+                            trace_id=trace_id,
+                            repo=repo_full_name,
+                            error_type=type(exc).__name__,
+                        )
+            finally:
+                if early_docs_task is not None and not docs_handed_off:
+                    if not early_docs_task.done():
+                        early_docs_task.cancel()
+                    await asyncio.gather(early_docs_task, return_exceptions=True)
+
+            rag_ast_ms = max(0, int((time.perf_counter() - rag_ast_started) * 1000))
 
             active_llm_factory = (
                 llm_factory if llm_factory is not None else LLMFactory(settings=settings)
@@ -344,19 +388,31 @@ async def execute_ai_pr_review(
                 repo_config=repo_config,
                 after_sources_by_file=after_sources,
             )
-            final_state = await run_pr_review_graph(
-                parsed_diff=reduced_diff,
-                llm_factory=active_llm_factory,
-                review_context=review_context,
-                pr_id=f"{repo_full_name}#{pr_number}",
-                head_sha=head_sha,
-                trace_id=trace_id,
-                settings=settings,
-                span_exporter=span_exporter,
-            )
+            deferred_flush_sink: list[DeferredTelemetryHandle] = []
+            llm_started = time.perf_counter()
+            with bind_pr_sla_deadline(settings.pr_review_sla_budget_seconds):
+                final_state = await run_pr_review_graph(
+                    parsed_diff=reduced_diff,
+                    llm_factory=active_llm_factory,
+                    review_context=review_context,
+                    pr_id=f"{repo_full_name}#{pr_number}",
+                    head_sha=head_sha,
+                    trace_id=trace_id,
+                    settings=settings,
+                    span_exporter=span_exporter,
+                    defer_telemetry_flush=defer_telemetry_flush,
+                    deferred_flush_sink=deferred_flush_sink,
+                )
+            llm_graph_ms = max(0, int((time.perf_counter() - llm_started) * 1000))
+            if deferred_flush_sink:
+                pending_telemetry_flush = deferred_flush_sink[0]
             fresh_findings = list(final_state.verified_findings)
             llm_calls = len(final_state.llm_metrics)
             telemetry = final_state.telemetry
+            unreviewable_segments = tuple(final_state.unreviewable_segments)
+            batches_capped_files_count = sum(
+                1 for seg in unreviewable_segments if seg.reason == "max_batches_exceeded"
+            )
             if assembled_context is not None:
                 packed_metrics = assembled_context.packed_bundle.metrics
             uncached_source_tokens = sum(
@@ -370,7 +426,8 @@ async def execute_ai_pr_review(
             )
             uncached_aux_tokens = sum(bc.aux_tokens for bc in final_state.batch_contexts.values())
 
-            if sha_cache is not None and not effective_rag_degraded:
+            cache_truncated = files_capped_count > 0 or batches_capped_files_count > 0
+            if sha_cache is not None and not effective_rag_degraded and not cache_truncated:
                 ineligible_paths: set[str] = {
                     normalize_diff_path(seg.file_path).rstrip("/") or seg.file_path
                     for seg in final_state.unreviewable_segments
@@ -476,6 +533,7 @@ async def execute_ai_pr_review(
         breakdown = TechnicalDebtScorer().score(
             merged_verified,
             file_complexities=file_complexities,
+            test_companion=test_companion,
             parsed_diff=parsed_diff,
             source_globs=repo_config.source_globs,
         )
@@ -504,6 +562,19 @@ async def execute_ai_pr_review(
             tokens_saved_pct=tokens_saved_pct,
             latency_ms=latency_ms,
             diff_source=diff_source,
+            unreviewable_segments=unreviewable_segments,
+        )
+
+        logger.info(
+            "ai_pipeline_phase_timings",
+            trace_id=trace_id,
+            repo=repo_full_name,
+            pr_number=pr_number,
+            rag_ast_ms=rag_ast_ms,
+            llm_graph_ms=llm_graph_ms,
+            files_capped_count=files_capped_count,
+            batches_capped_files_count=batches_capped_files_count,
+            latency_ms=latency_ms,
         )
 
         return PRReviewExecutionResult(
@@ -522,9 +593,22 @@ async def execute_ai_pr_review(
             llm_calls=llm_calls,
             trace_id=trace_id,
             telemetry=telemetry,
+            pending_telemetry_flush=pending_telemetry_flush,
+            files_capped_count=files_capped_count,
+            batches_capped_files_count=batches_capped_files_count,
         )
+    except asyncio.CancelledError:
+        after_sources.clear()
+        if pending_telemetry_flush is not None:
+            pending_telemetry_flush.abort()
+        raise
     except BaseException:
         after_sources.clear()
+        if pending_telemetry_flush is not None:
+            try:
+                await asyncio.wait_for(pending_telemetry_flush.flush(), timeout=2.0)
+            except BaseException:
+                pending_telemetry_flush.abort()
         raise
 
 

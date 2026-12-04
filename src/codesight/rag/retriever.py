@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import time
 from collections import defaultdict
@@ -366,6 +367,58 @@ def build_architecture_query(file_contexts: Sequence[PRFileContext]) -> str | No
     return combined[:MAX_QUERY_CHARS]
 
 
+_DIFF_SYMBOL_HINT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:def|class|function|interface|type)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+_DIFF_IMPORT_HINT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:from\s+([A-Za-z0-9_.-]+)\s+import|import\s+([A-Za-z0-9_.{}*\s,-]+))"
+)
+
+
+def build_diff_architecture_query(files: Sequence[ParsedFileDiff]) -> str | None:
+    """Build a lightweight architecture query from diff metadata before Blobs/AST complete."""
+    mod_files: list[str] = []
+    symbols: list[str] = []
+    imports: list[str] = []
+
+    for pf in files:
+        if pf.change_type == "deleted":
+            continue
+        norm_path = normalize_diff_path(pf.file_path).rstrip("/")
+        if norm_path:
+            mod_files.append(norm_path)
+        for hunk in pf.hunks:
+            if hunk.section_header:
+                symbols.append(hunk.section_header.strip())
+            for dl in hunk.lines:
+                if dl.kind not in {"add", "context"}:
+                    continue
+                sym_match = _DIFF_SYMBOL_HINT_RE.match(dl.content)
+                if sym_match:
+                    symbols.append(sym_match.group(1))
+                imp_match = _DIFF_IMPORT_HINT_RE.match(dl.content)
+                if imp_match:
+                    raw_imp = (imp_match.group(1) or imp_match.group(2) or "").strip()
+                    if raw_imp:
+                        imports.append(raw_imp[:64])
+
+    unique_files = _dedupe_ordered(mod_files)
+    unique_symbols = _dedupe_ordered(symbols)
+    unique_imports = _dedupe_ordered(imports)
+    if not (unique_files or unique_symbols):
+        return None
+
+    parts: list[str] = []
+    if unique_files:
+        parts.append("modified files: " + ", ".join(unique_files[:12]))
+    if unique_symbols:
+        parts.append("modified symbols: " + "; ".join(unique_symbols[:16]))
+    if unique_imports:
+        parts.append("imports: " + ", ".join(unique_imports[:16]))
+    combined = "\n".join(parts).strip()
+    return combined[:MAX_QUERY_CHARS] if combined else None
+
+
 @dataclass(frozen=True, slots=True)
 class RetrievedContextCandidate:
     """Zero-code NFR-3 metadata candidate pointing to a line range in GitHub."""
@@ -544,6 +597,19 @@ class HybridContextRetriever:
         extra_clean = frozenset(sym.strip() for sym in extra_noise_symbols if sym.strip())
         self._noise_symbols = BUILTIN_NOISE_SYMBOLS | extra_clean
         self._ambiguous_symbols = AMBIGUOUS_METHOD_SYMBOLS - extra_clean
+        self._embedder_supports_fast_fail = self._detect_embedder_fast_fail(embedder)
+
+    @staticmethod
+    def _detect_embedder_fast_fail(embedder: GeminiEmbedder | None) -> bool:
+        if embedder is None:
+            return False
+        try:
+            sig = inspect.signature(embedder.embed_query)
+        except (TypeError, ValueError):
+            return False
+        return "fast_fail" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
 
     async def _search_architecture_docs(
         self,
@@ -555,7 +621,10 @@ class HybridContextRetriever:
         if self._embedder is None or query_text is None:
             return (), False
         try:
-            query_vec = await self._embedder.embed_query(query_text)
+            if self._embedder_supports_fast_fail:
+                query_vec = await self._embedder.embed_query(query_text, fast_fail=True)
+            else:
+                query_vec = await self._embedder.embed_query(query_text)
             points = await self._store.search_similar(
                 query_vec,
                 repo_full_name=repo_full_name,
@@ -585,6 +654,28 @@ class HybridContextRetriever:
             )
             return (), True
 
+    def start_early_architecture_docs_task(
+        self,
+        files: Sequence[ParsedFileDiff],
+        *,
+        repo_full_name: str,
+        repo_id: str | None = None,
+    ) -> asyncio.Task[tuple[tuple[QdrantStoredPoint, ...], bool]] | None:
+        """Spawn architecture-doc embedding + Qdrant gRPC search early from diff metadata."""
+        if self._embedder is None:
+            return None
+        query_text = build_diff_architecture_query(files)
+        if query_text is None:
+            return None
+        slug = validate_repo_full_name(repo_full_name)
+        return asyncio.create_task(
+            self._search_architecture_docs(
+                query_text,
+                repo_full_name=slug,
+                repo_id=repo_id,
+            )
+        )
+
     async def retrieve(
         self,
         file_contexts: Sequence[PRFileContext],
@@ -593,8 +684,39 @@ class HybridContextRetriever:
         repo_id: str | None = None,
         parsed_diff: ParsedPullRequestDiff | None = None,
         head_ref: str | None = None,
+        prefetched_docs_task: (
+            asyncio.Task[tuple[tuple[QdrantStoredPoint, ...], bool]] | None
+        ) = None,
     ) -> HybridRetrievalResult:
         """Run 3 parallel Qdrant lookups (Callers, Callees, Architecture Docs) in zero-code mode."""
+        try:
+            return await self._retrieve_impl(
+                file_contexts,
+                repo_full_name=repo_full_name,
+                repo_id=repo_id,
+                parsed_diff=parsed_diff,
+                head_ref=head_ref,
+                prefetched_docs_task=prefetched_docs_task,
+            )
+        except BaseException:
+            if prefetched_docs_task is not None:
+                if not prefetched_docs_task.done():
+                    prefetched_docs_task.cancel()
+                await asyncio.gather(prefetched_docs_task, return_exceptions=True)
+            raise
+
+    async def _retrieve_impl(
+        self,
+        file_contexts: Sequence[PRFileContext],
+        *,
+        repo_full_name: str,
+        repo_id: str | None = None,
+        parsed_diff: ParsedPullRequestDiff | None = None,
+        head_ref: str | None = None,
+        prefetched_docs_task: (
+            asyncio.Task[tuple[tuple[QdrantStoredPoint, ...], bool]] | None
+        ) = None,
+    ) -> HybridRetrievalResult:
         slug = validate_repo_full_name(repo_full_name)
         started = time.perf_counter()
 
@@ -861,13 +983,16 @@ class HybridContextRetriever:
                 k: tuple(v) for k, v in ambiguous_callee_import_sets.items()
             },
         )
-        non_deleted_contexts = [
-            ctx
-            for ctx in file_contexts
-            if ctx.fallback_reason != "deleted_file"
-            and (_safe_norm_path(ctx.file_path) or "") not in deleted_paths
-        ]
-        query_text = build_architecture_query(non_deleted_contexts)
+        if prefetched_docs_task is None:
+            non_deleted_contexts = [
+                ctx
+                for ctx in file_contexts
+                if ctx.fallback_reason != "deleted_file"
+                and (_safe_norm_path(ctx.file_path) or "") not in deleted_paths
+            ]
+            query_text = build_architecture_query(non_deleted_contexts)
+        else:
+            query_text = None
 
         caller_fetch_limit = min(
             max(self._caller_limit * 8, _MIN_SCROLL_WINDOW), _MAX_SCROLL_WINDOW
@@ -914,11 +1039,15 @@ class HybridContextRetriever:
                 ),
             )
         )
-        docs_task = asyncio.create_task(
-            self._search_architecture_docs(
-                query_text,
-                repo_full_name=slug,
-                repo_id=repo_id,
+        docs_task = (
+            prefetched_docs_task
+            if prefetched_docs_task is not None
+            else asyncio.create_task(
+                self._search_architecture_docs(
+                    query_text,
+                    repo_full_name=slug,
+                    repo_id=repo_id,
+                )
             )
         )
 
@@ -1336,6 +1465,9 @@ class HybridContextRetriever:
         head_ref: str | None = None,
         installation_id: int | None = None,
         in_memory_sources: Mapping[str, str | bytes] | None = None,
+        prefetched_docs_task: (
+            asyncio.Task[tuple[tuple[QdrantStoredPoint, ...], bool]] | None
+        ) = None,
     ) -> AssembledPRContext:
         """Run retrieve -> concurrent RAM blob slice -> TokenBudgetPacker with split telemetry."""
         total_started = time.perf_counter()
@@ -1347,6 +1479,7 @@ class HybridContextRetriever:
             repo_id=repo_id,
             parsed_diff=parsed_diff,
             head_ref=head_ref,
+            prefetched_docs_task=prefetched_docs_task,
         )
 
         deleted_paths: set[str] = set()

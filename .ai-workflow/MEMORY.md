@@ -30,6 +30,7 @@
 - **Caller-owned OTel `SpanExporter` & Pre-cache CLI UUID Sync**: Pass `close_inner=False` on caller-injected `SpanExporter` and guard `LangfuseResourceManager._instances` with `_CLIENT_CACHE_LOCK` (`src/codesight/core/observability.py`); upsert `Repository` and read `repo_row.id` before `commit()` in CLI (`src/codesight/cli/commands/review.py`) so Webhook and CLI share canonical PostgreSQL UUID cache keys.
 - **Golden PR Benchmark Dataset & Dual-Layer Taxonomy**: Store synthetic PRs as self-contained JSON bundles under `evals/dataset/{python,typescript}/` hydrated in RAM via `evals/loader.py` (SHA-1 unified diff with `\ No newline` handling, AST/`tree-sitter` naive-import `baseline_tokens`, taxonomy-derived `map_runtime_category()`, and `StrictInt` line-range validation).
 - **Context Payload KPI & Production Critic Floor**: Measure KPI `token_reduction` via `TokenBudgetPacker` context payload vs baseline while logging `llm_input_tokens_total` for diagnostics, and default `Settings.critic_min_confidence=0.90` (`evals/run_benchmark.py`, `src/codesight/core/config.py`, `.agents/skills/codesight-kpi-benchmark/SKILL.md`).
+- **3-Stage Latency Overlap, Dual PR Safety Caps & Dual-Layer Log Redaction**: Overlap Stage-1 pre-review HTTP/2 (`Limits(32, 20)`), Stage-2 `start_early_architecture_docs_task` (`fast_fail=True`) // RAM Blobs+AST, and Stage-3 deferred `DeferredTelemetryHandle` (`abort()` on cancel, `flush()` post-publish); enforce risk-ranked `max_reviewable_files=40` (computing `test_companion` pre-cap) + `max_diff_batches=5` + `bind_pr_sla_deadline(22.0s)` and shared `redact_sensitive_log_processor` / `contains_secret_leak` (`src/codesight/worker/pr_review_runner.py`, `src/codesight/core/logging.py`).
 
 ---
 
@@ -48,6 +49,7 @@
 - **Hermetic Live Docker Integration Suites (`5433` / `6381` / `6333-6334`)**: `tests/integration/test_week1_webhook_to_worker_e2e.py`, `tests/integration/test_week2_dual_lang_rag_e2e.py`, `tests/integration/test_week3_full_pipeline_e2e.py`, `tests/_helpers.py`
 - **Golden PR Dataset & 5-Gate Schema Tests**: `evals/loader.py`, `evals/dataset/ground_truth.json`, `tests/unit/test_eval_dataset_schema.py`
 - **DeepEval Benchmark Harness & Cassette Replay**: `evals/metrics.py`, `evals/judge.py`, `evals/cassette.py`, `evals/run_benchmark.py`, `docs/benchmark_results.md`, `tests/unit/test_eval_benchmark_harness.py`
+- **3-Stage Latency Hardening, PR Safety Caps & Structlog `NFR-3` Redaction**: `src/codesight/vcs/_http.py`, `src/codesight/core/logging.py`, `src/codesight/diff/file_filter.py`, `tests/unit/test_logging_redaction_and_pr_caps.py`, `tests/integration/test_latency_budget_and_fault_tolerance.py`
 
 ---
 
