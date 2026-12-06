@@ -1,5 +1,6 @@
 # CodeSight-AI
 
+[![Version: v1.0.0](https://img.shields.io/badge/release-v1.0.0-16A34A)](docs/demo_runbook.md)
 [![CI](https://github.com/Tieens-04/CodeSight-AI/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB)
 ![Package Manager: uv](https://img.shields.io/badge/uv-managed-DE5FE9)
@@ -102,6 +103,21 @@ Evaluated across `24` synthetic Python & TypeScript Golden PRs (`4` clean PRs, `
 | **P95 Graph Latency (live, in-memory)** | **30.26s** (`30.2625s`) | Diagnostic | - |
 
 > *Methodology note: Graph latency measures in-memory `run_pr_review_graph()` execution with the in-memory AST retriever (excluding webhook/Celery/GitHub/Qdrant network I/O). See the full breakdown in [Benchmark Results](docs/benchmark_results.md).*
+
+---
+
+## Live Demo Walkthrough (`v1.0.0`)
+
+Verified end-to-end on [`Tieens-04/codesight-demo-sandbox#1`](https://github.com/Tieens-04/codesight-demo-sandbox/pull/1) against a clean `docker compose -p codesight up -d --build` stack (`15.75s` worker E2E latency, Debt Score `50/100`, `2` syntax-validated inline suggestions, `0` HTTP 422 errors, and `100.0%` suggestion acceptance rate after merge). Reproduce in 3 minutes using the [Live Demo Runbook](docs/demo_runbook.md).
+
+### 1. Autonomous GitHub PR Review, Debt Score & Inline Suggestions
+![GitHub PR Review & Inline Suggestion](docs/assets/demo-github-pr-review.png)
+
+### 2. Technical Debt Radar (`/radar`) & Suggestion Acceptance Tracking
+![Technical Debt Radar Dashboard](docs/assets/demo-radar-dashboard.png)
+
+### 3. Langfuse Cloud Observability Trace (`9e0ca4dcbe20eb3b4faa94293f31fb08` · seeded from `trace_id: 84d59fde-baf3-4009-b52e-f7b9d0c9981d`)
+![Langfuse Cloud Trace](docs/assets/demo-langfuse-trace.png)
 
 ---
 
