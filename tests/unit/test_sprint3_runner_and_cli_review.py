@@ -7,6 +7,8 @@ import base64
 import json
 import re
 import uuid
+from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -74,6 +76,30 @@ class _FakeAsyncRedis:
 
     async def aclose(self) -> None:
         return None
+
+
+class _StubQdrantStore:
+    def __init__(
+        self,
+        *_args: Any,
+        exists: bool = False,
+        fail: bool = False,
+        on_close: Callable[[], None] | None = None,
+        **_kwargs: Any,
+    ) -> None:
+        self._exists = exists
+        self._fail = fail
+        self._on_close = on_close
+        self.client = SimpleNamespace(collection_exists=self._collection_exists)
+
+    async def _collection_exists(self, _name: str) -> bool:
+        if self._fail:
+            raise ConnectionError("Qdrant offline")
+        return self._exists
+
+    async def aclose(self) -> None:
+        if self._on_close is not None:
+            self._on_close()
 
 
 class _FakePipeline:
@@ -810,17 +836,9 @@ def test_cli_review_command_no_publish_offline_degradation_and_errors(
 
     qdrant_closed = False
 
-    class _OfflineQdrantClient:
-        async def collection_exists(self, _name: str) -> bool:
-            raise ConnectionError("Qdrant offline")
-
-    class _OfflineQdrantStore:
-        def __init__(self, **_kwargs: Any) -> None:
-            self.client = _OfflineQdrantClient()
-
-        async def aclose(self) -> None:
-            nonlocal qdrant_closed
-            qdrant_closed = True
+    def _mark_qdrant_closed() -> None:
+        nonlocal qdrant_closed
+        qdrant_closed = True
 
     class _OfflineEngine:
         async def dispose(self) -> None:
@@ -837,7 +855,11 @@ def test_cli_review_command_no_publish_offline_degradation_and_errors(
         return await orig_exec(*args, **kwargs)
 
     monkeypatch.setattr(review_mod.redis_async, "from_url", lambda *_a, **_kw: _OfflineRedis())
-    monkeypatch.setattr(review_mod, "QdrantZeroCodeStore", _OfflineQdrantStore)
+    monkeypatch.setattr(
+        review_mod,
+        "QdrantZeroCodeStore",
+        lambda *_a, **_kw: _StubQdrantStore(fail=True, on_close=_mark_qdrant_closed),
+    )
     monkeypatch.setattr(review_mod, "create_db_engine", lambda _s: _OfflineEngine())
     monkeypatch.setattr(review_mod, "create_session_factory", _offline_session_factory)
     monkeypatch.setattr(review_mod, "execute_ai_pr_review", _spy_exec)
@@ -1132,6 +1154,7 @@ async def test_telemetry_span_exporter_plumbing_and_cli_precache_uuid_sync(
         return _ExpireAfterCommitRow(row, session)
 
     monkeypatch.setattr(review_mod, "upsert_repository", _fake_upsert_repo)
+    monkeypatch.setattr(review_mod, "QdrantZeroCodeStore", _StubQdrantStore)
     cli_redis = _FakeAsyncRedis()
     cli_exporter = RecordingSpanExporter(fail_after_shutdown=True)
 
@@ -1285,12 +1308,16 @@ def test_cli_review_summary_with_rich_closing_tag_no_markup_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cli_review_public_fallback_with_app_creds_and_40hex_enrichment() -> None:
+async def test_cli_review_public_fallback_with_app_creds_and_40hex_enrichment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """P1-04b: `--no-publish` on third-party public repo falls back cleanly when App returns 404."""
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
 
     from codesight.cli.commands import review as review_mod
+
+    monkeypatch.setattr(review_mod, "QdrantZeroCodeStore", _StubQdrantStore)
 
     priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pem = priv.private_bytes(
@@ -1369,6 +1396,8 @@ async def test_cli_review_public_fallback_with_app_creds_and_40hex_enrichment() 
     pf = bundle.ai_result.parsed_diff.get_file("src/public.py")
     assert pf is not None
     assert pf.blob_sha == full_sha
+    assert not any("Qdrant RAG unavailable" in warning for warning in bundle.warnings)
+    assert bundle.ai_result.cache_misses == 1
 
 
 @pytest.mark.asyncio
@@ -1492,12 +1521,16 @@ async def test_sprint3_runner_publish_receipt_prevents_duplicate_github_post() -
 
 
 @pytest.mark.asyncio
-async def test_cli_review_default_publish_auto_downgrades_and_explicit_publish_fails() -> None:
+async def test_cli_review_default_publish_auto_downgrades_and_explicit_publish_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """S3-04: `publish=None` auto-downgrades on third-party public repo; `publish=True` fails."""
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
 
     from codesight.cli.commands import review as review_mod
+
+    monkeypatch.setattr(review_mod, "QdrantZeroCodeStore", _StubQdrantStore)
 
     priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     pem = priv.private_bytes(
@@ -1575,6 +1608,7 @@ async def test_cli_review_default_publish_auto_downgrades_and_explicit_publish_f
         assert bundle.published_review is None
         assert bundle.publish_skipped_reason == "skipped (no repo write auth)"
         assert any("lack access" in warning for warning in bundle.warnings)
+        assert not any("Qdrant RAG unavailable" in warning for warning in bundle.warnings)
         pf = bundle.ai_result.parsed_diff.get_file("src/public.py")
         assert pf is not None and pf.blob_sha == full_sha
 
@@ -1673,8 +1707,6 @@ async def test_worker_runtime_pr_rag_pools_provider_independent_and_degraded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """S3-01: OpenAI worker attaches Qdrant without GEMINI_API_KEY and flags degraded Qdrant."""
-    from types import SimpleNamespace
-
     from codesight.worker import celery_app as celery_mod
 
     openai_settings = Settings(
@@ -1686,26 +1718,11 @@ async def test_worker_runtime_pr_rag_pools_provider_independent_and_degraded(
         github_token=SecretStr("ghp_test"),
     )
 
-    class _FakeQdrantStore:
-        def __init__(self, *, settings: Settings, exists: bool = True, fail: bool = False) -> None:
-            _ = settings
-            self._exists = exists
-            self._fail = fail
-            self.client = SimpleNamespace(collection_exists=self._collection_exists)
-
-        async def _collection_exists(self, _name: str) -> bool:
-            if self._fail:
-                raise RuntimeError("Qdrant connection refused")
-            return self._exists
-
-        async def aclose(self) -> None:
-            return None
-
     runtime = celery_mod._WorkerAsyncRuntime()
     monkeypatch.setattr(
         celery_mod,
         "QdrantZeroCodeStore",
-        lambda *, settings: _FakeQdrantStore(settings=settings, exists=True),
+        lambda *, settings: _StubQdrantStore(settings=settings, exists=True),
     )
     store, embedder = await runtime._ensure_pr_rag_pools(openai_settings)
     assert store is not None
@@ -1716,7 +1733,7 @@ async def test_worker_runtime_pr_rag_pools_provider_independent_and_degraded(
     monkeypatch.setattr(
         celery_mod,
         "QdrantZeroCodeStore",
-        lambda *, settings: _FakeQdrantStore(settings=settings, exists=False),
+        lambda *, settings: _StubQdrantStore(settings=settings, exists=False),
     )
     store2, embedder2 = await runtime_unindexed._ensure_pr_rag_pools(openai_settings)
     assert store2 is None
