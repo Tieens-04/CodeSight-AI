@@ -6,17 +6,29 @@ import ast
 import json
 import re
 import textwrap
+import tomllib
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+import codesight
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 ADR_DIR = REPO_ROOT / "docs" / "adr"
 ADR_INDEX_PATH = ADR_DIR / "README.md"
 README_PATH = REPO_ROOT / "README.md"
 BENCHMARK_REPORT_PATH = REPO_ROOT / "evals" / "results" / "latest_benchmark.json"
+BENCHMARK_DOC_PATH = REPO_ROOT / "docs" / "benchmark_results.md"
+DEMO_RUNBOOK_PATH = REPO_ROOT / "docs" / "demo_runbook.md"
+DEMO_ASSET_PATHS: tuple[Path, ...] = (
+    REPO_ROOT / "docs" / "assets" / "demo-github-pr-review.png",
+    REPO_ROOT / "docs" / "assets" / "demo-radar-dashboard.png",
+    REPO_ROOT / "docs" / "assets" / "demo-langfuse-trace.png",
+)
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 EXPECTED_ADR_FILES: tuple[str, ...] = (
     "001-zero-code-qdrant-persistence.md",
@@ -278,11 +290,86 @@ def test_markdown_link_extractor_handles_inline_fences_and_nested_badges() -> No
 
 
 def test_markdown_relative_links_resolve() -> None:
-    """Verify every relative Markdown link across README.md and docs/adr/*.md resolves on disk."""
-    markdown_files = [README_PATH, ADR_INDEX_PATH, *(ADR_DIR / name for name in EXPECTED_ADR_FILES)]
+    """Verify every relative Markdown link across README, demo docs, and ADRs resolves on disk."""
+    markdown_files = [
+        README_PATH,
+        DEMO_RUNBOOK_PATH,
+        BENCHMARK_DOC_PATH,
+        ADR_INDEX_PATH,
+        *(ADR_DIR / name for name in EXPECTED_ADR_FILES),
+    ]
     for md_file in markdown_files:
         assert md_file.is_file(), f"Missing markdown file {md_file}"
         text = md_file.read_text(encoding="utf-8")
         for target in _extract_relative_links(text):
             resolved = (md_file.parent / target).resolve()
             assert resolved.exists(), f"Broken link in {md_file.relative_to(REPO_ROOT)}: {target}"
+
+
+def test_package_version_is_v1_release() -> None:
+    """Verify package runtime version matches pyproject.toml at 1.0.0."""
+    pyproject_data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
+    assert pyproject_data["project"]["version"] == "1.0.0"
+    assert codesight.__version__ == "1.0.0"
+
+
+def test_live_demo_assets_and_runbook_contracts() -> None:
+    """Verify v1.0.0 demo runbook, valid PNG assets, and README walkthrough references."""
+    assert DEMO_RUNBOOK_PATH.is_file(), f"Missing demo runbook at {DEMO_RUNBOOK_PATH}"
+    runbook_text = DEMO_RUNBOOK_PATH.read_text(encoding="utf-8")
+    for required_token in (
+        "docker compose -p codesight up -d --build",
+        "codesight index",
+        "http://localhost:8082/radar",
+        "Tieens-04/codesight-demo-sandbox",
+        "768-dim architecture doc vectors with single-line section headings only",
+        "9e0ca4dcbe20eb3b4faa94293f31fb08",
+        "84d59fde-baf3-4009-b52e-f7b9d0c9981d",
+        "0.69s",
+        "DiffHunkMapper",
+        "GitHubReviewPublisher",
+        "Logic & Performance Auditor",
+    ):
+        assert required_token in runbook_text, f"demo_runbook.md missing {required_token!r}"
+
+    for forbidden_token in (
+        "architecture doc summaries",
+        "`HunkMapper`",
+        "Perf & Arch Auditor",
+        "0.64s",
+    ):
+        assert forbidden_token not in runbook_text, (
+            f"demo_runbook.md still contains stale token {forbidden_token!r}"
+        )
+
+    for asset_path in DEMO_ASSET_PATHS:
+        assert asset_path.is_file(), f"Missing demo screenshot at {asset_path}"
+        data = asset_path.read_bytes()
+        assert len(data) > 1024, (
+            f"Demo screenshot {asset_path} is unexpectedly small ({len(data)} bytes)"
+        )
+        assert data.startswith(PNG_SIGNATURE), f"Demo screenshot {asset_path} is not a valid PNG"
+
+    readme_text = README_PATH.read_text(encoding="utf-8")
+    for required_readme_ref in (
+        "v1.0.0",
+        "docs/assets/demo-github-pr-review.png",
+        "docs/assets/demo-radar-dashboard.png",
+        "docs/assets/demo-langfuse-trace.png",
+        "docs/demo_runbook.md",
+        "9e0ca4dcbe20eb3b4faa94293f31fb08",
+        "84d59fde-baf3-4009-b52e-f7b9d0c9981d",
+    ):
+        assert required_readme_ref in readme_text, (
+            f"README.md missing live demo reference {required_readme_ref!r}"
+        )
+
+    benchmark_text = BENCHMARK_DOC_PATH.read_text(encoding="utf-8")
+    for required_benchmark_ref in (
+        "9e0ca4dcbe20eb3b4faa94293f31fb08",
+        "84d59fde-baf3-4009-b52e-f7b9d0c9981d",
+        "0.69s",
+    ):
+        assert required_benchmark_ref in benchmark_text, (
+            f"docs/benchmark_results.md missing {required_benchmark_ref!r}"
+        )

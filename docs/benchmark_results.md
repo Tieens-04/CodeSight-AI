@@ -61,3 +61,16 @@
 - **`py_08`** unmatched ground-truth `py_08_d1` (reason=`no_findings_emitted`)
 - **`ts_07`** unmatched ground-truth `ts_07_d1` (reason=`finding_in_same_file_wrong_line_or_category`)
 - **`ts_09`** unmatched ground-truth `ts_09_d1` (reason=`finding_in_same_file_wrong_line_or_category`)
+
+## 4. Milestone 4 Full-Stack Live Demo E2E Verification (`CA-28`)
+
+Executed on a clean isolated `docker compose -p codesight up -d --build` (`v1.0.0`) stack against the live public repository [`Tieens-04/codesight-demo-sandbox`](https://github.com/Tieens-04/codesight-demo-sandbox) (`main @ fea4134988c4`):
+
+| Stage | Measured Result | Target / Invariant | Evidence |
+| :--- | :--- | :--- | :--- |
+| **Zero-Code Indexing** (`codesight index`) | `10.99s` (`10` blobs, `10` AST chunks, `4` arch vectors, `14` Qdrant points) | `NFR-3` allowlist only | Live Qdrant scroll + `audit_qdrant_zerocode.py` `PASS` |
+| **Signed Webhook ACK** (`POST /api/v1/webhooks/github`) | `202 Accepted` (`56.8ms` warm internal; `134.76ms` cold first-request internal) | `< 100ms` steady-state ACK | `delivery_id=84d59fde-baf3-4009-b52e-f7b9d0c9981d` |
+| **Full-Stack PR Review E2E** (`worker_pr_review_completed`) | **`15.75s`** (`15,750ms` total worker; `13,499ms` AI pipeline: `1,320ms` RAG/AST + `12,166ms` 3-call LangGraph) | `< 25.0s` E2E SLA | [PR #1](https://github.com/Tieens-04/codesight-demo-sandbox/pull/1) (`review_id=6208941943`) |
+| **Review Quality & Safety** | Debt Score **`50/100`** (`FAIL`, min `60/100`), `2 CRITICAL` inline suggestions, `0` downgraded, `used_422_fallback=false` | Zero `HTTP 422`, `100%` valid `tree-sitter` suggestions | [PR Review Screenshot](assets/demo-github-pr-review.png) |
+| **Post-Merge Acceptance Tracking** (`pull_request.closed`) | `0.69s` worker execution (`evaluated=2`, `accepted=2`, **`100.0%` Acceptance Rate**) | RAM-only diff check (`NFR-3`) | [Radar Dashboard Screenshot](assets/demo-radar-dashboard.png) |
+| **Observability Trace** (`Langfuse Cloud`) | `telemetry_status=active`, `llm_call_count=3` (Langfuse trace `9e0ca4dcbe20eb3b4faa94293f31fb08`, seeded from `trace_id=84d59fde-baf3-4009-b52e-f7b9d0c9981d`) | Masked spans (`NFR-3`) | [Langfuse Trace Screenshot](assets/demo-langfuse-trace.png) |
