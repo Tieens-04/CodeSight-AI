@@ -1,0 +1,185 @@
+name: CodeSight-AI CI
+
+"on":
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-invariants:
+    name: Lint, Typecheck & Offline Invariants
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen --all-groups --extra providers
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Strict Mypy type check
+        run: uv run mypy src tests evals alembic
+
+      - name: Verify Zero-Code Qdrant audit self-test
+        run: uv run python .agents/skills/zerocode-ast-rag/scripts/audit_qdrant_zerocode.py --self-test
+
+      - name: Verify GitHub diff & suggestion guard self-test
+        run: uv run python .agents/skills/github-diff-suggestion-guard/scripts/validate_diff_and_payload.py --self-test
+
+      - name: Verify KPI gate checker self-test
+        run: uv run python .agents/skills/codesight-kpi-benchmark/scripts/check_kpi_gates.py --self-test
+
+      - name: Verify committed live benchmark KPIs
+        run: uv run python .agents/skills/codesight-kpi-benchmark/scripts/check_kpi_gates.py --report evals/results/latest_benchmark.json --require-live
+
+  pytest-and-coverage:
+    name: Unit + Integration Tests & Core Coverage (>= 80%)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: codesight
+          POSTGRES_PASSWORD: codesight_dev_password
+          POSTGRES_DB: codesight
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U codesight -d codesight"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6381:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      qdrant:
+        image: qdrant/qdrant:v1.20.1
+        ports:
+          - 6333:6333
+          - 6334:6334
+    env:
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5433"
+      POSTGRES_USER: codesight
+      POSTGRES_PASSWORD: codesight_dev_password
+      POSTGRES_DB: codesight
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: "6381"
+      QDRANT_HOST: 127.0.0.1
+      QDRANT_HTTP_PORT: "6333"
+      QDRANT_GRPC_PORT: "6334"
+      LANGFUSE_TRACING_ENABLED: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen --all-groups --extra providers
+
+      - name: Wait for Qdrant readiness
+        run: |
+          uv run python -c '
+          import time, urllib.request
+          for attempt in range(30):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:6333/readyz", timeout=2) as resp:
+                      if resp.status == 200:
+                          raise SystemExit(0)
+              except Exception:
+                  time.sleep(1)
+          raise SystemExit("Qdrant failed to become ready on 127.0.0.1:6333/readyz")
+          '
+
+      - name: Apply Alembic migrations
+        run: uv run alembic upgrade head
+
+      - name: Run full deterministic test suite with branch coverage
+        env:
+          CODESIGHT_QDRANT_CONTAINER: ${{ job.services.qdrant.id }}
+        run: >-
+          uv run pytest -k "not live_gemini and not opt_in_live and not ca26_live"
+          --cov=src --cov-report=term-missing --cov-report=json:.coverage.json
+          --cov-fail-under=80
+
+      - name: Enforce >= 80% branch coverage on every core package
+        run: |
+          uv run python -c '
+          import json
+          from pathlib import Path
+
+          data = json.loads(Path(".coverage.json").read_text(encoding="utf-8"))
+          files = {k.replace("\\", "/"): v["summary"] for k, v in data["files"].items()}
+          core_packages = (
+              "src/codesight/diff",
+              "src/codesight/ast_engine",
+              "src/codesight/rag",
+              "src/codesight/scoring",
+          )
+          failed = []
+          for pkg in core_packages:
+              matched = [s for path, s in files.items() if path.startswith(pkg + "/")]
+              if not matched:
+                  failed.append(f"{pkg}: no coverage entries found")
+                  continue
+              covered = sum(s["covered_lines"] + s.get("covered_branches", 0) for s in matched)
+              total = sum(s["num_statements"] + s.get("num_branches", 0) for s in matched)
+              pct = (covered / total * 100.0) if total else 100.0
+              print(f"{pkg}: {pct:.2f}% ({covered}/{total})")
+              if pct < 80.0:
+                  failed.append(f"{pkg}: {pct:.2f}% < 80.00%")
+          if failed:
+              raise SystemExit("Core package coverage gate failed: " + "; ".join(failed))
+          '
+
+  docker-compose-build:
+    name: Docker Compose Config & Image Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Compose configuration
+        run: docker compose -f docker-compose.yml config -q
+
+      - name: Build CodeSight Docker images
+        run: docker compose -p codesight build
+
+      - name: Smoke-test CLI entrypoint inside runtime container
+        run: docker run --rm codesight-ai:local codesight version
