@@ -131,7 +131,12 @@ def test_ci_workflow_structure_and_gates() -> None:
     assert "CODESIGHT_QDRANT_CONTAINER" not in job_env, (
         "CODESIGHT_QDRANT_CONTAINER must be set at step level where job.services is valid"
     )
-    assert str(job_env.get("LANGFUSE_TRACING_ENABLED", "")).lower() == "false"
+    assert str(job_env.get("LANGFUSE_TRACING_ENABLED", "")).lower() != "false", (
+        "Do not set LANGFUSE_TRACING_ENABLED=false globally in CI; Langfuse SDK "
+        "overrides tracing_enabled=True and silences in-memory RecordingSpanExporter tests."
+    )
+    assert "LANGFUSE_PUBLIC_KEY" not in job_env
+    assert "LANGFUSE_SECRET_KEY" not in job_env
     assert str(job_env.get("POSTGRES_PORT")) == "5433"
     assert str(job_env.get("REDIS_PORT")) == "6381"
     assert str(job_env.get("QDRANT_HTTP_PORT")) == "6333"

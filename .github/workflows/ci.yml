@@ -98,7 +98,6 @@ jobs:
       QDRANT_HOST: 127.0.0.1
       QDRANT_HTTP_PORT: "6333"
       QDRANT_GRPC_PORT: "6334"
-      LANGFUSE_TRACING_ENABLED: "false"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
