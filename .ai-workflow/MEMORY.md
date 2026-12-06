@@ -50,6 +50,7 @@
 - **Golden PR Dataset & 5-Gate Schema Tests**: `evals/loader.py`, `evals/dataset/ground_truth.json`, `tests/unit/test_eval_dataset_schema.py`
 - **DeepEval Benchmark Harness & Cassette Replay**: `evals/metrics.py`, `evals/judge.py`, `evals/cassette.py`, `evals/run_benchmark.py`, `docs/benchmark_results.md`, `tests/unit/test_eval_benchmark_harness.py`
 - **3-Stage Latency Hardening, PR Safety Caps & Structlog `NFR-3` Redaction**: `src/codesight/vcs/_http.py`, `src/codesight/core/logging.py`, `src/codesight/diff/file_filter.py`, `tests/unit/test_logging_redaction_and_pr_caps.py`, `tests/integration/test_latency_budget_and_fault_tolerance.py`
+- **3-Job GitHub Actions CI, MADR Architecture Docs & Portfolio README Contracts**: `.github/workflows/ci.yml`, `docs/adr/README.md`, `README.md`, `tests/unit/test_ci_and_docs_contracts.py`
 
 ---
 
@@ -71,3 +72,4 @@
 - **Independent ground-truth evaluation**: Keep answer hints out of fixture snippets and assert strict 1-to-1 `(file_path, start_line, end_line)` spans (rejecting over-wide spans, duplicates, and safe-control false positives) (`tests/integration/test_security_auditor.py`).
 - **Non-deadlocking `LLMFactory` wrapper**: When wrapping an inner `LLMFactory` via `structured_invoker=`, assign the outer factory an unshared `asyncio.Semaphore` and `max_retries=0` so multi-batch `Send()` fan-outs never deadlock on the loop-shared `Semaphore(3)` or multiply retries (`evals/run_benchmark.py`).
 - **Status guard parity with DB writers**: Match status guards (`WHERE status IN ...`) strictly to states producers actually `INSERT`/`UPDATE`, and never seed fixture states production code cannot emit (`src/codesight/scoring/acceptance_tracker.py`, `src/codesight/worker/pr_review_runner.py`).
+- **GitHub Actions service-container env & Markdown contract guards**: Bind `${{ job.services.<name>.id }}` at step-level `env:` (invalid at job-level), emit `.coverage.json` (gitignored via `.coverage.*`), never set `LANGFUSE_TRACING_ENABLED=false` in CI `env:` (overrides `tracing_enabled=True` in `RecordingSpanExporter` tests), and test `README.md` KPI/link parity (`tests/unit/test_ci_and_docs_contracts.py`).
