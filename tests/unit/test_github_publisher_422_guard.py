@@ -856,3 +856,96 @@ def test_truncate_markdown_body_closes_four_plus_backtick_fences_cleanly() -> No
     assert truncated_tilde.endswith(f"\n~~~~~{_TRUNCATION_FOOTER}")
 
     assert truncate_markdown_body(fenced_4, limit=0) == ""
+
+
+@pytest.mark.asyncio
+async def test_publisher_401_refreshes_and_retries_once_without_looping_static_pat() -> None:
+    class _RotatingAuth:
+        def __init__(self, tokens: list[str]) -> None:
+            self._tokens = list(tokens)
+            self.invalidated_ids: list[int] = []
+            self.invalidated_repos: list[str] = []
+
+        async def get_auth_headers(
+            self,
+            *,
+            installation_id: int | None = None,
+            repo_full_name: str | None = None,
+        ) -> dict[str, str]:
+            del installation_id, repo_full_name
+            tok = self._tokens.pop(0) if len(self._tokens) > 1 else self._tokens[0]
+            return {"Authorization": f"Bearer {tok}"}
+
+        async def invalidate_installation_token(self, installation_id: int) -> None:
+            self.invalidated_ids.append(installation_id)
+
+        async def invalidate_repo_installation_token(self, repo_full_name: str) -> None:
+            self.invalidated_repos.append(repo_full_name)
+
+    # 1. installation_id set: 401 -> invalidate + refresh -> 201
+    calls_1: list[str] = []
+
+    def _handler_1(request: httpx.Request) -> httpx.Response:
+        calls_1.append(request.headers["Authorization"])
+        if request.headers["Authorization"] == "Bearer stale_pub_1":
+            return httpx.Response(401, json={"message": "Bad credentials"})
+        return httpx.Response(201, json={"id": 301})
+
+    auth_1 = _RotatingAuth(["stale_pub_1", "fresh_pub_1"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_1)) as client:
+        pub_1 = GitHubReviewPublisher(auth_1, http_client=client)  # type: ignore[arg-type]
+        check_run_1 = await pub_1.create_check_run(
+            "acme/app", head_sha="abc123", installation_id=99
+        )
+    assert check_run_1.check_run_id == 301
+    assert auth_1.invalidated_ids == [99]
+    assert calls_1 == ["Bearer stale_pub_1", "Bearer fresh_pub_1"]
+
+    # 2. installation_id is None: 401 -> invalidate_repo_installation_token + refresh -> 201
+    calls_2: list[str] = []
+
+    def _handler_2(request: httpx.Request) -> httpx.Response:
+        calls_2.append(request.headers["Authorization"])
+        if request.headers["Authorization"] == "Bearer stale_pub_2":
+            return httpx.Response(401, json={"message": "Bad credentials"})
+        return httpx.Response(201, json={"id": 302})
+
+    auth_2 = _RotatingAuth(["stale_pub_2", "fresh_pub_2"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_2)) as client:
+        pub_2 = GitHubReviewPublisher(auth_2, http_client=client)  # type: ignore[arg-type]
+        check_run_2 = await pub_2.create_check_run(
+            "acme/app", head_sha="def456", installation_id=None
+        )
+    assert check_run_2.check_run_id == 302
+    assert auth_2.invalidated_repos == ["acme/app"]
+    assert calls_2 == ["Bearer stale_pub_2", "Bearer fresh_pub_2"]
+
+    # 3. 401 -> refresh -> 401 raises GitHubAuthError after 2 attempts
+    calls_3: list[str] = []
+
+    def _handler_3(request: httpx.Request) -> httpx.Response:
+        calls_3.append(request.headers["Authorization"])
+        return httpx.Response(401, json={"message": "Still unauthorized"})
+
+    auth_3 = _RotatingAuth(["stale_pub_3", "fresh_pub_3"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_3)) as client:
+        pub_3 = GitHubReviewPublisher(auth_3, http_client=client)  # type: ignore[arg-type]
+        with pytest.raises(GitHubAuthError) as exc_3:
+            await pub_3.create_check_run("acme/app", head_sha="ghi789", installation_id=99)
+    assert exc_3.value.status_code == 401
+    assert calls_3 == ["Bearer stale_pub_3", "Bearer fresh_pub_3"]
+
+    # 4. Static PAT (unchanged Authorization) does NOT make a redundant 2nd HTTP call
+    pat_calls: list[str] = []
+
+    def _pat_handler(request: httpx.Request) -> httpx.Response:
+        pat_calls.append(request.headers["Authorization"])
+        return httpx.Response(401, json={"message": "Bad credentials"})
+
+    pat_auth = _RotatingAuth(["ghp_static_pat_only"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_pat_handler)) as client:
+        pub_pat = GitHubReviewPublisher(pat_auth, http_client=client)  # type: ignore[arg-type]
+        with pytest.raises(GitHubAuthError) as exc_pat:
+            await pub_pat.create_check_run("acme/app", head_sha="pat000", installation_id=None)
+    assert exc_pat.value.status_code == 401
+    assert pat_calls == ["Bearer ghp_static_pat_only"]

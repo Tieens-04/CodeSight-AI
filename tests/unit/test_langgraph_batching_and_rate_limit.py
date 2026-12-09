@@ -8,7 +8,7 @@ import random
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
@@ -2521,6 +2521,164 @@ class TestLangfuseObservabilityAndNFR3:
             if hasattr(obs_mod, "reset_cached_langfuse_clients"):
                 obs_mod.reset_cached_langfuse_clients()
             LangfuseResourceManager._instances.pop(pk, None)
+
+    def test_otel_allowlist_scans_exact_attribute_sequences_for_secrets(self) -> None:
+        from langfuse.types import MaskOtelSpansParams, OtelSpanData, OtelSpanIdentifier
+
+        hex32 = "b" * 32
+        sid = OtelSpanIdentifier(trace_id=hex32, span_id="2" * 16)
+        span_data = OtelSpanData(
+            trace_id=hex32,
+            span_id="2" * 16,
+            parent_span_id=None,
+            name="trace_root",
+            instrumentation_scope_name="langfuse-sdk",
+            instrumentation_scope_version="5.2.0",
+            attributes={
+                "langfuse.trace.tags": ("codesight", "ghp_1234567890abcdef1234567890"),
+                "langfuse.trace.name": "codesight_pr_review",
+            },
+            resource_attributes={},
+        )
+        masked = mask_otel_spans_allowlist(MaskOtelSpansParams(spans={sid: span_data}))
+        patch_obj = masked.span_patches[sid]
+        assert patch_obj is not None
+        assert "langfuse.trace.tags" in patch_obj.delete_attributes
+        assert "langfuse.trace.name" not in patch_obj.delete_attributes
+
+        # Clean sequence is preserved untouched.
+        clean_sid = OtelSpanIdentifier(trace_id=hex32, span_id="3" * 16)
+        clean_data = OtelSpanData(
+            trace_id=hex32,
+            span_id="3" * 16,
+            parent_span_id=None,
+            name="trace_clean",
+            instrumentation_scope_name="langfuse-sdk",
+            instrumentation_scope_version="5.2.0",
+            attributes={"langfuse.trace.tags": ("codesight", "pr-review")},
+            resource_attributes={},
+        )
+        clean_masked = mask_otel_spans_allowlist(MaskOtelSpansParams(spans={clean_sid: clean_data}))
+        assert clean_sid not in clean_masked.span_patches
+
+    def test_otel_allowlist_validates_metadata_sequences_and_rejects_oversize_or_unsafe(
+        self,
+    ) -> None:
+        from langfuse.types import MaskOtelSpansParams, OtelSpanData, OtelSpanIdentifier
+
+        hex32 = "c" * 32
+        sid = OtelSpanIdentifier(trace_id=hex32, span_id="4" * 16)
+        span_data = OtelSpanData(
+            trace_id=hex32,
+            span_id="4" * 16,
+            parent_span_id=None,
+            name="node_span",
+            instrumentation_scope_name="langfuse-sdk",
+            instrumentation_scope_version="5.2.0",
+            attributes={
+                "langfuse.observation.metadata.langgraph_triggers": (
+                    "branch:to:security_auditor",
+                    "x" * 150,
+                ),
+                "langfuse.observation.metadata.role": "ghp_1234567890abcdef1234567890",
+            },
+            resource_attributes={},
+        )
+        masked = mask_otel_spans_allowlist(MaskOtelSpansParams(spans={sid: span_data}))
+        patch_obj = masked.span_patches[sid]
+        assert patch_obj is not None
+        assert "langfuse.observation.metadata.langgraph_triggers" in patch_obj.delete_attributes
+        assert "langfuse.observation.metadata.role" in patch_obj.delete_attributes
+
+        clean_sid = OtelSpanIdentifier(trace_id=hex32, span_id="5" * 16)
+        clean_data = OtelSpanData(
+            trace_id=hex32,
+            span_id="5" * 16,
+            parent_span_id=None,
+            name="node_clean",
+            instrumentation_scope_name="langfuse-sdk",
+            instrumentation_scope_version="5.2.0",
+            attributes={
+                "langfuse.observation.metadata.langgraph_triggers": ("branch:to:security_auditor",),
+            },
+            resource_attributes={},
+        )
+        clean_masked = mask_otel_spans_allowlist(MaskOtelSpansParams(spans={clean_sid: clean_data}))
+        assert clean_sid not in clean_masked.span_patches
+
+    def test_otel_allowlist_rejects_nested_metadata_key_collisions(self) -> None:
+        from langfuse.types import MaskOtelSpansParams, OtelSpanData, OtelSpanIdentifier
+
+        hex32 = "d" * 32
+        sid = OtelSpanIdentifier(trace_id=hex32, span_id="6" * 16)
+        span_data = OtelSpanData(
+            trace_id=hex32,
+            span_id="6" * 16,
+            parent_span_id=None,
+            name="nested_meta",
+            instrumentation_scope_name="langfuse-sdk",
+            instrumentation_scope_version="5.2.0",
+            attributes={
+                "langfuse.observation.metadata.nested.leaked.role": "should_be_deleted",
+                "langfuse.trace.metadata.foo.pr_id": "should_also_be_deleted",
+                "langfuse.trace.metadata.pr_id": "org/repo#42",
+            },
+            resource_attributes={},
+        )
+        masked = mask_otel_spans_allowlist(MaskOtelSpansParams(spans={sid: span_data}))
+        patch_obj = masked.span_patches[sid]
+        assert patch_obj is not None
+        assert "langfuse.observation.metadata.nested.leaked.role" in patch_obj.delete_attributes
+        assert "langfuse.trace.metadata.foo.pr_id" in patch_obj.delete_attributes
+        assert "langfuse.trace.metadata.pr_id" not in patch_obj.delete_attributes
+
+    def test_scrub_llm_result_fails_closed_when_model_copy_errors_or_leaks_tool_calls(
+        self,
+    ) -> None:
+        class _ExplodingCopyAIMessage(AIMessage):
+            def model_copy(
+                self, *, update: Mapping[str, Any] | None = None, deep: bool = False
+            ) -> Any:
+                raise RuntimeError("model_copy exploded")
+
+        class _LeakyCopyAIMessage(AIMessage):
+            def model_copy(
+                self, *, update: Mapping[str, Any] | None = None, deep: bool = False
+            ) -> Any:
+                safe_update = dict(update or {})
+                safe_update.pop("tool_calls", None)
+                return super().model_copy(update=safe_update, deep=deep)
+
+        leaked_calls = [
+            {
+                "name": "LLMAuditorDraftOutput",
+                "args": {"evidence": "RAW_SECRET_CANARY_123"},
+                "id": "call-1",
+                "type": "tool_call",
+            }
+        ]
+        msg_exploding = _ExplodingCopyAIMessage(
+            content="raw secret",
+            response_metadata={"model_name": "gemini-2.5-flash"},
+            tool_calls=leaked_calls,
+        )
+        msg_leaky = _LeakyCopyAIMessage(
+            content="raw secret",
+            response_metadata={"model_name": "gemini-2.5-flash"},
+            tool_calls=leaked_calls,
+        )
+        res = LLMResult(
+            generations=[[ChatGeneration(message=msg_exploding), ChatGeneration(message=msg_leaky)]]
+        )
+        scrubbed = CodeSightLangfuseCallbackHandler._scrub_llm_result(res)
+        for gen in scrubbed.generations[0]:
+            assert isinstance(gen, ChatGeneration)
+            assert gen.message.content == '{"redacted": true}'
+            assert gen.message.additional_kwargs == {}
+            assert gen.message.response_metadata == {"model_name": "gemini-2.5-flash"}
+            assert getattr(gen.message, "tool_calls", []) == []
+            assert getattr(gen.message, "invalid_tool_calls", []) == []
+            assert "RAW_SECRET_CANARY_123" not in repr(gen.message)
 
 
 def test_openai_reasoning_models_omit_temperature_while_gpt4o_keeps_zero() -> None:

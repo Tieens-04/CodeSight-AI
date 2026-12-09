@@ -52,6 +52,7 @@ from codesight.ast_engine.models import (
 )
 from codesight.config_reader.repo_config import RepoConfig
 from codesight.core.config import Settings
+from codesight.core.logging import contains_secret_leak
 from codesight.diff.file_filter import estimate_tokens
 from codesight.diff.models import PatchFileEntry
 from codesight.diff.smart_diff_parser import SmartDiffParser
@@ -1702,3 +1703,133 @@ class TestSecurityAuditorValidationAndRedaction:
             21,
             21,
         )
+
+    def test_mask_sensitive_values_covers_all_logging_patterns_and_spares_prose(self) -> None:
+        samples = [
+            (
+                "postgresql://admin:MyProdSecret99@db.internal:5432/app",
+                "MyProdSecret99",
+            ),
+            (
+                "redis://:RedisPass999@localhost:6381/0",
+                "RedisPass999",
+            ),
+            (
+                "Authorization: Basic dXNlcjpzZWNyZXRwYXNz",
+                "dXNlcjpzZWNyZXRwYXNz",
+            ),
+            (
+                "https://api.example.com/v1/data?api_key=TopSecretKey12345&ok=1",
+                "TopSecretKey12345",
+            ),
+            (
+                "pk-lf-12345678-abcd-ef00",
+                "pk-lf-12345678-abcd-ef00",
+            ),
+            (
+                "sk-lf-12345678-abcd-ef00",
+                "sk-lf-12345678-abcd-ef00",
+            ),
+            (
+                "-----begin private key-----\n"
+                "MIIEvQIBADANBgkqhkiG9w0BAQEF\n"
+                "-----end private key-----",
+                "MIIEvQIBADANBgkqhkiG9w0BAQEF",
+            ),
+        ]
+        for raw, secret in samples:
+            masked = mask_sensitive_values(raw)
+            assert "***REDACTED***" in masked, raw
+            assert secret not in masked, raw
+            assert contains_secret_leak(masked) is False, masked
+            assert mask_sensitive_values(masked) == masked
+
+        # Partial prefix collision must still be flagged as a leak.
+        assert contains_secret_leak("postgresql://admin:[REDACTED]realpass@db") is True
+        assert contains_secret_leak("https://api.example.com/v1?api_key=[REDACTED]real") is True
+
+        # Prose mentioning Bearer without an 8+ char token must remain intact.
+        prose = "missing Bearer token in request header"
+        assert mask_sensitive_values(prose) == prose
+
+    def test_validate_security_findings_keeps_redacted_secret_only_lines_and_drops_forged(
+        self,
+    ) -> None:
+        py_patch = "\n".join(
+            [
+                "@@ -1,1 +1,4 @@",
+                " def get_keys():",
+                '+    return "AIzaSyD1234567890abcdef1234567890"',
+                '+    yield "ghp_1234567890abcdef1234567890"',
+                "+    return 42",
+            ]
+        )
+        ts_patch = "\n".join(
+            [
+                "@@ -1,1 +1,2 @@",
+                " // key export",
+                '+export default "sk-proj-1234567890abcdef1234567890"',
+            ]
+        )
+        parsed = SmartDiffParser().parse_patch_entries(
+            [
+                PatchFileEntry(filename="src/secrets.py", patch=py_patch, status="modified"),
+                PatchFileEntry(filename="src/secrets.ts", patch=ts_patch, status="modified"),
+            ]
+        )
+        batch = split_parsed_diff_into_batches(parsed)[0][0]
+        secret_drafts = [
+            LLMFindingDraft(
+                file_path="src/secrets.py",
+                start_line=2,
+                end_line=2,
+                severity="CRITICAL",
+                category="hardcoded_secret",
+                title="Hardcoded Google API key",
+                evidence='L2 returns "***REDACTED***"',
+                confidence=0.95,
+            ),
+            LLMFindingDraft(
+                file_path="src/secrets.py",
+                start_line=3,
+                end_line=3,
+                severity="CRITICAL",
+                category="hardcoded_secret",
+                title="Hardcoded GitHub PAT",
+                evidence='L3 yields "***REDACTED***"',
+                confidence=0.95,
+            ),
+            LLMFindingDraft(
+                file_path="src/secrets.ts",
+                start_line=2,
+                end_line=2,
+                severity="CRITICAL",
+                category="hardcoded_secret",
+                title="Hardcoded OpenAI project key",
+                evidence='L2 exports "***REDACTED***"',
+                confidence=0.95,
+            ),
+        ]
+        valid, dropped, ungrounded = validate_security_findings(secret_drafts, batch=batch)
+        assert dropped == 0
+        assert ungrounded == 0
+        assert len(valid) == 3
+
+        forged = [
+            LLMFindingDraft(
+                file_path="src/secrets.py",
+                start_line=4,
+                end_line=4,
+                severity="CRITICAL",
+                category="hardcoded_secret",
+                title="Forged secret on integer return",
+                evidence='L4 returns "***REDACTED***"',
+                confidence=0.95,
+            )
+        ]
+        forged_valid, forged_dropped, forged_ungrounded = validate_security_findings(
+            forged, batch=batch
+        )
+        assert forged_valid == []
+        assert forged_dropped == 1
+        assert forged_ungrounded == 1
