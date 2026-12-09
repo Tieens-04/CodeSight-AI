@@ -7,10 +7,10 @@ import base64
 import binascii
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Final
+from typing import Any, Final, cast
 
 import httpx
 import jwt
@@ -184,6 +184,8 @@ class GitHubAuthProvider:
         ttl_seconds: int,
         redis_client: redis_async.Redis | None = None,
     ) -> None:
+        if ttl_seconds <= 0:
+            return
         if redis_client is not None:
             try:
                 await redis_client.set(cache_key, value, ex=ttl_seconds)
@@ -215,7 +217,24 @@ class GitHubAuthProvider:
 
     async def invalidate_installation_token(self, installation_id: int) -> None:
         """Evict a cached installation access token (e.g., after an unexpected HTTP 401)."""
+        if self._redis_client is None and not self._has_app_credentials():
+            return
         await self._delete_cache(f"gh_inst_token:{installation_id}")
+
+    async def invalidate_repo_installation_token(self, repo_full_name: str) -> None:
+        """Evict cached repo->installation mapping and its installation access token."""
+        validated_repo = validate_repo_full_name(repo_full_name)
+        if self._redis_client is None and not self._has_app_credentials():
+            return
+        repo_cache_key = f"gh_repo_inst:{validated_repo}"
+        async with self._borrow_redis_client() as redis_client:
+            cached_inst = await self._read_cache(repo_cache_key, redis_client=redis_client)
+            if cached_inst and cached_inst.isdigit() and int(cached_inst) >= 1:
+                await self._delete_cache(
+                    f"gh_inst_token:{int(cached_inst)}",
+                    redis_client=redis_client,
+                )
+            await self._delete_cache(repo_cache_key, redis_client=redis_client)
 
     async def _read_cached_token(
         self,
@@ -275,8 +294,8 @@ class GitHubAuthProvider:
             dt = dt.replace(tzinfo=UTC)
         remaining = int(dt.timestamp() - time.time()) - 300
         if remaining <= 0:
-            return 60
-        return min(INSTALLATION_TOKEN_TTL_SECONDS, max(60, remaining))
+            return 0
+        return min(INSTALLATION_TOKEN_TTL_SECONDS, remaining)
 
     async def _exchange_installation_token(
         self,
@@ -371,12 +390,13 @@ class GitHubAuthProvider:
                     client, active_jwt, installation_id
                 )
 
-            await self._write_cached_token(
-                installation_id,
-                token,
-                ttl_seconds=ttl_seconds,
-                redis_client=redis_client,
-            )
+            if ttl_seconds > 0:
+                await self._write_cached_token(
+                    installation_id,
+                    token,
+                    ttl_seconds=ttl_seconds,
+                    redis_client=redis_client,
+                )
             return SecretStr(token)
 
     async def get_token(
@@ -460,3 +480,35 @@ class GitHubAuthProvider:
             "X-GitHub-Api-Version": GITHUB_API_VERSION,
             "Authorization": f"Bearer {token.get_secret_value()}",
         }
+
+
+async def refresh_auth_headers_on_401(
+    auth_provider: Any,
+    *,
+    installation_id: int | None,
+    repo_full_name: str,
+    failed_headers: Mapping[str, str],
+    allow_refresh: bool,
+) -> dict[str, str] | None:
+    """Invalidate stale installation credentials after HTTP 401 and refresh once if changed."""
+    if installation_id is not None:
+        invalidate_inst = getattr(auth_provider, "invalidate_installation_token", None)
+        if callable(invalidate_inst):
+            await invalidate_inst(installation_id)
+    else:
+        invalidate_repo = getattr(auth_provider, "invalidate_repo_installation_token", None)
+        if callable(invalidate_repo):
+            await invalidate_repo(repo_full_name)
+
+    if not allow_refresh:
+        return None
+    refreshed = cast(
+        dict[str, str],
+        await auth_provider.get_auth_headers(
+            installation_id=installation_id,
+            repo_full_name=repo_full_name,
+        ),
+    )
+    if refreshed.get("Authorization") == failed_headers.get("Authorization"):
+        return None
+    return refreshed

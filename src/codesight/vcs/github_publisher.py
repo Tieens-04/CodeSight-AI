@@ -33,6 +33,7 @@ from codesight.vcs._http import (
 from codesight.vcs.github_auth import (
     GitHubAuthError,
     GitHubAuthProvider,
+    refresh_auth_headers_on_401,
     validate_repo_full_name,
 )
 
@@ -551,104 +552,125 @@ class GitHubReviewPublisher:
             installation_id=installation_id,
             repo_full_name=slug,
         )
-        current_url = f"{self._base_url}{path}"
         expected_origin = origin_tuple(self._base_url)
         client = self._ensure_client()
 
-        resp: httpx.Response | None = None
-        for _ in range(max_redirects + 1):
-            try:
-                # NFR-3: never log json_body or auth headers; emit structural metadata only.
-                resp = await client.request(
-                    method,
-                    current_url,
-                    headers=headers,
-                    json=json_body,
-                    follow_redirects=False,
+        for attempt in range(2):
+            current_url = f"{self._base_url}{path}"
+            resp: httpx.Response | None = None
+            for _ in range(max_redirects + 1):
+                try:
+                    # NFR-3: never log json_body or auth headers; emit structural metadata only.
+                    resp = await client.request(
+                        method,
+                        current_url,
+                        headers=headers,
+                        json=json_body,
+                        follow_redirects=False,
+                    )
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    logger.warning(
+                        "github_publisher_transport_error",
+                        repo=slug,
+                        method=method,
+                        error_type=type(exc).__name__,
+                    )
+                    raise RetryableTaskError(
+                        f"Transient network failure calling GitHub {method} {path}."
+                    ) from exc
+
+                if resp.status_code in METHOD_PRESERVING_REDIRECT_STATUSES:
+                    current_url = resolve_same_origin_redirect(
+                        current_url,
+                        resp,
+                        expected_origin,
+                        error_factory=lambda msg, sc: GitHubPublishError(msg, status_code=sc),
+                    )
+                    continue
+                break
+            else:
+                raise GitHubPublishError(
+                    f"Exceeded maximum same-origin redirects calling GitHub {method} {path}.",
+                    status_code=resp.status_code if resp is not None else None,
                 )
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
+
+            code = resp.status_code
+            if code == 429 or (code == 403 and is_rate_limited_403(resp.headers)):
+                delay = parse_retry_after_header(resp.headers)
                 logger.warning(
-                    "github_publisher_transport_error",
+                    "github_publisher_rate_limited",
                     repo=slug,
-                    method=method,
-                    error_type=type(exc).__name__,
+                    status_code=code,
+                    retry_after_seconds=delay,
                 )
-                raise RetryableTaskError(
-                    f"Transient network failure calling GitHub {method} {path}."
+                raise RateLimitTaskError(
+                    f"GitHub rate limit ({code}) on {method} {path}.",
+                    retry_after_seconds=delay,
+                )
+
+            if code == 401:
+                refreshed_headers = await refresh_auth_headers_on_401(
+                    self._auth,
+                    installation_id=installation_id,
+                    repo_full_name=slug,
+                    failed_headers=headers,
+                    allow_refresh=(attempt == 0),
+                )
+                if refreshed_headers is not None:
+                    headers = refreshed_headers
+                    continue
+                logger.error("github_publisher_auth_error", repo=slug, status_code=code)
+                raise GitHubAuthError(
+                    f"GitHub API returned HTTP {code} on {method} {path}.",
+                    status_code=code,
+                )
+
+            if code == 403:
+                logger.error("github_publisher_auth_error", repo=slug, status_code=code)
+                raise GitHubAuthError(
+                    f"GitHub API returned HTTP {code} on {method} {path}.",
+                    status_code=code,
+                )
+
+            if 500 <= code < 600:
+                logger.warning("github_publisher_server_error", repo=slug, status_code=code)
+                raise RetryableTaskError(f"GitHub API returned HTTP {code} on {method} {path}.")
+
+            if code == 422 and allow_422:
+                return code, _extract_github_error_meta(resp)
+
+            if not (200 <= code < 300):
+                err_meta = _extract_github_error_meta(resp)
+                logger.error(
+                    "github_publisher_client_error",
+                    repo=slug,
+                    status_code=code,
+                    **err_meta,
+                )
+                raise GitHubPublishError(
+                    f"GitHub API rejected {method} {path} with HTTP {code}.",
+                    status_code=code,
+                )
+
+            try:
+                parsed = resp.json()
+            except ValueError as exc:
+                raise GitHubPublishError(
+                    f"GitHub API returned invalid JSON on {method} {path}.",
+                    status_code=code,
                 ) from exc
 
-            if resp.status_code in METHOD_PRESERVING_REDIRECT_STATUSES:
-                current_url = resolve_same_origin_redirect(
-                    current_url,
-                    resp,
-                    expected_origin,
-                    error_factory=lambda msg, sc: GitHubPublishError(msg, status_code=sc),
+            if not isinstance(parsed, dict):
+                raise GitHubPublishError(
+                    f"GitHub API returned unexpected payload shape on {method} {path}.",
+                    status_code=code,
                 )
-                continue
-            break
-        else:
-            raise GitHubPublishError(
-                f"Exceeded maximum same-origin redirects calling GitHub {method} {path}.",
-                status_code=resp.status_code if resp is not None else None,
-            )
+            return code, parsed
 
-        code = resp.status_code
-        if code == 429 or (code == 403 and is_rate_limited_403(resp.headers)):
-            delay = parse_retry_after_header(resp.headers)
-            logger.warning(
-                "github_publisher_rate_limited",
-                repo=slug,
-                status_code=code,
-                retry_after_seconds=delay,
-            )
-            raise RateLimitTaskError(
-                f"GitHub rate limit ({code}) on {method} {path}.",
-                retry_after_seconds=delay,
-            )
-
-        if code in {401, 403}:
-            if code == 401 and installation_id is not None:
-                await self._auth.invalidate_installation_token(installation_id)
-            logger.error("github_publisher_auth_error", repo=slug, status_code=code)
-            raise GitHubAuthError(
-                f"GitHub API returned HTTP {code} on {method} {path}.",
-                status_code=code,
-            )
-
-        if 500 <= code < 600:
-            logger.warning("github_publisher_server_error", repo=slug, status_code=code)
-            raise RetryableTaskError(f"GitHub API returned HTTP {code} on {method} {path}.")
-
-        if code == 422 and allow_422:
-            return code, _extract_github_error_meta(resp)
-
-        if not (200 <= code < 300):
-            err_meta = _extract_github_error_meta(resp)
-            logger.error(
-                "github_publisher_client_error",
-                repo=slug,
-                status_code=code,
-                **err_meta,
-            )
-            raise GitHubPublishError(
-                f"GitHub API rejected {method} {path} with HTTP {code}.",
-                status_code=code,
-            )
-
-        try:
-            parsed = resp.json()
-        except ValueError as exc:
-            raise GitHubPublishError(
-                f"GitHub API returned invalid JSON on {method} {path}.",
-                status_code=code,
-            ) from exc
-
-        if not isinstance(parsed, dict):
-            raise GitHubPublishError(
-                f"GitHub API returned unexpected payload shape on {method} {path}.",
-                status_code=code,
-            )
-        return code, parsed
+        raise GitHubAuthError(
+            f"GitHub API returned HTTP 401 on {method} {path}.",
+            status_code=401,
+        )
 
     async def create_check_run(
         self,
