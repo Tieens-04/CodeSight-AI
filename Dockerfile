@@ -1,6 +1,6 @@
 FROM python:3.12-slim AS builder
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.8 /uv /usr/local/bin/uv
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
@@ -24,6 +24,7 @@ WORKDIR /app
 COPY --from=builder --chown=codesight:codesight /app/.venv /app/.venv
 COPY --chown=codesight:codesight alembic.ini ./alembic.ini
 COPY --chown=codesight:codesight alembic ./alembic
+COPY --chown=codesight:codesight evals/results/latest_benchmark.json ./evals/results/latest_benchmark.json
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED="1" \

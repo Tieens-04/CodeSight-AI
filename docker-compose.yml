@@ -37,20 +37,27 @@ services:
     container_name: codesight-redis
     restart: unless-stopped
     mem_limit: 256m
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      - --maxmemory
-      - 192mb
-      - --maxmemory-policy
-      - volatile-lru
+      - sh
+      - -c
+      - |
+        set -- redis-server --appendonly yes --maxmemory 192mb --maxmemory-policy volatile-lru
+        if [ -n "$$REDIS_PASSWORD" ]; then
+          set -- "$$@" --requirepass "$$REDIS_PASSWORD"
+        fi
+        exec docker-entrypoint.sh "$$@"
     ports:
       - "127.0.0.1:${REDIS_PORT:-6381}:6379"
     volumes:
       - codesight-redisdata:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test:
+        [
+          "CMD-SHELL",
+          "if [ -n \"$$REDIS_PASSWORD\" ]; then out=$$(REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping); else out=$$(redis-cli ping); fi; [ \"$$out\" = PONG ]",
+        ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -99,6 +106,11 @@ services:
     environment:
       POSTGRES_HOST: codesight-postgres
       POSTGRES_PORT: 5432
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
     depends_on:
       codesight-postgres:
         condition: service_healthy
