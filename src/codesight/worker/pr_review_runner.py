@@ -679,6 +679,16 @@ class Week1PRReviewRunner(_BasePRReviewRunner):
                         sa.select(Repository.id).where(Repository.id == repo_uuid)
                     )
                     if repo_exists is not None:
+                        if review_status == "completed":
+                            await session.execute(
+                                sa.update(PRReview)
+                                .where(
+                                    PRReview.repo_id == repo_uuid,
+                                    PRReview.pr_number == pr_number,
+                                    PRReview.status == "completed",
+                                )
+                                .values(status="superseded")
+                            )
                         session.add(
                             PRReview(
                                 repo_id=repo_uuid,
@@ -1286,6 +1296,8 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
                     latency_ms=latency_ms,
                     trace_id=ctx.trace_id,
                 )
+                if self._session_factory is not None:
+                    state.audit_recorded = True
 
             receipt_task = asyncio.create_task(_save_receipt_if_needed())
             finalize_task = asyncio.create_task(_finalize_check_run())

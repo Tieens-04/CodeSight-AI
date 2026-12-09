@@ -3946,3 +3946,138 @@ async def test_s2_06_subtree_walk_cancels_siblings_on_429_and_recreate_guards_tr
         assert trunc_rep.persisted_cursor is False
         assert delete_by_repo_calls == 0
         assert "existing-pt" in store.points
+
+
+async def test_github_index_client_401_retry_and_blob_bool_size_type_guards() -> None:
+    """_get_json & fetch_blob_bytes(headers=None) retry once on 401 and enforce bool/type guards."""
+
+    class _RotatingIndexAuth(GitHubAuthProvider):
+        def __init__(self, http_client: httpx.AsyncClient) -> None:
+            super().__init__(_make_settings(), http_client=http_client)
+            self.version = 1
+            self.invalidated: list[int] = []
+
+        async def get_auth_headers(
+            self,
+            *,
+            installation_id: int | None = None,
+            repo_full_name: str | None = None,
+        ) -> dict[str, str]:
+            del installation_id, repo_full_name
+            return {"Authorization": f"Bearer idx-tok-{self.version}"}
+
+        async def invalidate_installation_token(self, installation_id: int) -> None:
+            self.invalidated.append(installation_id)
+            self.version += 1
+
+    meta_headers: list[str | None] = []
+    blob_headers: list[str | None] = []
+    blob_mode = "ok"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth_hdr = request.headers.get("authorization")
+        path = request.url.path
+        if path == "/repos/acme/app":
+            meta_headers.append(auth_hdr)
+            if auth_hdr == "Bearer idx-tok-1":
+                return httpx.Response(401, json={"message": "Expired"})
+            return httpx.Response(
+                200,
+                json={"id": 101, "full_name": "acme/app", "default_branch": "main"},
+            )
+        if path == "/repos/acme/always401":
+            return httpx.Response(401, json={"message": "Still invalid"})
+        if path.startswith("/repos/acme/app/git/blobs/"):
+            blob_headers.append(auth_hdr)
+            if blob_mode == "ok" and auth_hdr == "Bearer idx-tok-2":
+                return httpx.Response(401, json={"message": "Expired again"})
+            if blob_mode == "bool_size":
+                return httpx.Response(
+                    200,
+                    json={
+                        "type": "file",
+                        "sha": "a" * 40,
+                        "size": True,
+                        "encoding": "base64",
+                        "content": "",
+                    },
+                )
+            if blob_mode == "int_oversize":
+                return httpx.Response(
+                    200,
+                    json={
+                        "type": "file",
+                        "sha": "d" * 40,
+                        "size": 1,
+                        "encoding": "base64",
+                        "content": "",
+                    },
+                )
+            if blob_mode == "non_file":
+                return httpx.Response(
+                    200,
+                    json={
+                        "type": "symlink",
+                        "sha": "b" * 40,
+                        "size": 6,
+                        "encoding": "base64",
+                        "content": _b64("x = 1\n"),
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "sha": "c" * 40,
+                    "size": 6,
+                    "encoding": "base64",
+                    "content": _b64("x = 1\n"),
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        auth = _RotatingIndexAuth(http)
+        client = GitHubRepoIndexClient(auth, http_client=http)
+
+        # 1. _get_json retries once on 401
+        meta = await client.fetch_repo_metadata("acme/app", installation_id=77)
+        assert meta.default_branch == "main"
+        assert meta_headers == ["Bearer idx-tok-1", "Bearer idx-tok-2"]
+        assert auth.invalidated == [77]
+
+        # 2. Persistent 401 raises GitHubAuthError after 1 retry
+        with pytest.raises(GitHubAuthError):
+            await client.fetch_repo_metadata("acme/always401", installation_id=77)
+        assert auth.invalidated == [77, 77, 77]
+
+        # 3. fetch_blob_bytes(..., headers=None) retries once on 401
+        auth.version = 2
+        auth.invalidated.clear()
+        decoded = await client.fetch_blob_bytes(
+            "acme/app", "c" * 40, installation_id=77, headers=None
+        )
+        assert decoded == b"x = 1\n"
+        assert blob_headers == ["Bearer idx-tok-2", "Bearer idx-tok-3"]
+        assert auth.invalidated == [77]
+
+        # 4. decode_github_base64_blob ignores bool size and rejects type != "file"
+        blob_mode = "bool_size"
+        assert (
+            await client.fetch_blob_bytes(
+                "acme/app", "a" * 40, installation_id=77, max_bytes=0, headers=None
+            )
+            == b""
+        )
+        blob_mode = "int_oversize"
+        assert (
+            await client.fetch_blob_bytes(
+                "acme/app", "d" * 40, installation_id=77, max_bytes=0, headers=None
+            )
+            is None
+        )
+        blob_mode = "non_file"
+        assert (
+            await client.fetch_blob_bytes("acme/app", "b" * 40, installation_id=77, headers=None)
+            is None
+        )

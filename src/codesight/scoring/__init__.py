@@ -1,5 +1,9 @@
 """Technical debt scoring, Markdown/Mermaid PR reporting, and Smart Quality Gate."""
 
+from codesight.scoring.acceptance_tracker import (
+    AcceptanceTrackingSummary,
+    SuggestionAcceptanceTracker,
+)
 from codesight.scoring.debt_scorer import (
     DebtScoreBreakdown,
     FileComplexityInput,
@@ -12,10 +16,12 @@ from codesight.scoring.report_composer import (
 )
 
 __all__ = [
+    "AcceptanceTrackingSummary",
     "DebtScoreBreakdown",
     "FileComplexityInput",
     "ReportComposer",
     "SmartGateDecision",
+    "SuggestionAcceptanceTracker",
     "TechnicalDebtScorer",
     "evaluate_smart_quality_gate",
 ]

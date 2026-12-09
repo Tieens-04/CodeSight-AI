@@ -107,6 +107,8 @@ class CassetteRecorderInvoker:
         )
         batch_index = _extract_batch_index(config)
         key = compute_cassette_key(role, batch_index, schema.__name__, messages)
+        masked_payload = _mask_json_strings(result.parsed.model_dump(mode="json"))
+        masked_parsed = schema.model_validate(masked_payload)
         self._entries[key] = {
             "role": role,
             "batch_index": batch_index,
@@ -118,13 +120,22 @@ class CassetteRecorderInvoker:
             "estimated_cost_usd": result.estimated_cost_usd,
             "latency_ms": result.latency_ms,
             "attempts": result.attempts,
-            "parsed": _mask_json_strings(result.parsed.model_dump(mode="json")),
+            "parsed": masked_payload,
         }
         _atomic_write_json(
             self._cassette_path,
             {"pr_id": self._pr_id, "entries": self._entries},
         )
-        return result
+        return StructuredInvocationResult(
+            parsed=masked_parsed,
+            model_name=result.model_name,
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            total_tokens=result.total_tokens,
+            estimated_cost_usd=result.estimated_cost_usd,
+            latency_ms=result.latency_ms,
+            attempts=result.attempts,
+        )
 
 
 class CassetteReplayInvoker:

@@ -203,3 +203,62 @@ async def test_default_probes_execute_expected_client_calls(
         f"qdrant:{settings.qdrant_http_url}/readyz",
         "qdrant:status_ok",
     ]
+
+
+@pytest.mark.asyncio
+async def test_radar_empty_query_params_and_validation_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codesight.api.routes.radar import RadarMetricsResponse, RadarSummaryKPIs
+
+    captured_filters: list[tuple[str | None, int | None]] = []
+
+    async def _fake_query_radar_metrics(
+        session_factory: Any,
+        settings: Settings,
+        *,
+        repo: str | None,
+        days: int | None,
+    ) -> RadarMetricsResponse:
+        del session_factory, settings
+        captured_filters.append((repo, days))
+        return RadarMetricsResponse(
+            filters_repo=repo.strip() if isinstance(repo, str) and repo.strip() else None,
+            filters_days=days,
+            available_repos=["Tieens-04/CodeSight-AI"],
+            kpis=RadarSummaryKPIs(total_reviews=0),
+            trend=[],
+            hotspots=[],
+            recent_prs=[],
+            benchmark=None,
+        )
+
+    monkeypatch.setattr(
+        "codesight.api.routes.radar._query_radar_metrics", _fake_query_radar_metrics
+    )
+
+    app_with_db = create_app(
+        settings=Settings(_env_file=None),
+        probes={"postgres": _ok_probe, "redis": _ok_probe, "qdrant": _ok_probe},
+        session_factory=object(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_with_db),
+        base_url="http://test",
+    ) as client:
+        r_api_empty = await client.get("/api/v1/metrics/radar", params={"repo": "", "days": ""})
+        assert r_api_empty.status_code == 200
+        assert r_api_empty.json()["filters_repo"] is None
+        assert r_api_empty.json()["filters_days"] is None
+
+        r_html_empty = await client.get("/radar", params={"repo": "", "days": ""})
+        assert r_html_empty.status_code == 200
+        assert "Technical Debt Radar" in r_html_empty.text
+
+        for bad_days in ("0", "abc", "3651"):
+            r_api_bad = await client.get("/api/v1/metrics/radar", params={"days": bad_days})
+            r_html_bad = await client.get("/radar", params={"days": bad_days})
+            assert r_api_bad.status_code == 422
+            assert r_html_bad.status_code == 422
+
+    assert captured_filters == [("", None), ("", None)]

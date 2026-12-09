@@ -38,9 +38,9 @@ flowchart LR
   - `decode_github_base64_blob` enforces `MAX_BLOB_FETCH_BYTES = 512 * 1024`, rejects binary payloads, and `validate_safe_repo_path` / `validate_safe_blob_sha` prevent path traversal.
 - **3-Layer Telemetry & Log Redaction (`src/codesight/core/observability.py`, `src/codesight/core/logging.py`)**:
   - `Langfuse` OTel span masking and `structlog` processors (`redact_sensitive_log_processor`, `contains_secret_leak`) scrub diffs, code snippets, and credentials before any log or trace leaves RAM.
-- **Ephemeral Cleanup (`src/codesight/core/ephemeral.py`)**: Any temporary directory required during indexing is strictly cleaned inside `finally` blocks.
+- **Ephemeral Cleanup (`src/codesight/core/ephemeral.py`, `src/codesight/worker/lifecycle.py`)**: Any temporary directory required for PR review lifecycle workspaces or indexing is strictly cleaned inside `finally` blocks.
 
 ## Consequences & Quantitative Evidence
 
-- **Zero customer source at rest**: `0` raw code bytes persisted in Qdrant, PostgreSQL, Redis, or Langfuse spans; `audit_qdrant_zerocode.py --self-test` validates the reference audit script in CI, while `pytest-and-coverage` enforces runtime `ZeroCodeViolationError` checks and live Qdrant disk-storage canary audits.
+- **Zero customer source at rest**: `0` raw code bytes persisted in Qdrant, PostgreSQL (`review_findings.suggestion_code` stores AI-synthesized suggestion lines only), Redis, or Langfuse spans; `audit_qdrant_zerocode.py --self-test` validates the reference audit script in CI, while `pytest-and-coverage` enforces runtime `ZeroCodeViolationError` checks and live Qdrant disk-storage canary audits.
 - **Trade-off**: On-demand GitHub Blob HTTP/2 reads (`DEFAULT_BLOB_FETCH_CONCURRENCY = 16`) add network I/O outside the graph, mitigated via parallel Stage-2 prefetching overlapped with architecture-doc retrieval (`ADR-002`). Independently, the in-memory LangGraph review path averages `19.69s` (excluding GitHub/Qdrant network I/O) with `56.47%` context token reduction.

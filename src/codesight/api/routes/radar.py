@@ -7,14 +7,14 @@ import json
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel
+from pydantic import BaseModel, BeforeValidator, Field
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -172,6 +172,12 @@ def _get_settings(request: Request) -> Settings:
 
 def _build_pr_url(repo_full_name: str, pr_number: int) -> str:
     return f"https://github.com/{repo_full_name}/pull/{pr_number}"
+
+
+def _empty_str_to_none(value: Any) -> Any:
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
 
 
 async def _query_radar_metrics(
@@ -481,7 +487,11 @@ async def _query_radar_metrics(
 async def get_radar_metrics(
     request: Request,
     repo: str | None = Query(default=None, max_length=255),
-    days: int | None = Query(default=None, ge=1, le=3650),
+    days: Annotated[
+        Annotated[int, Field(ge=1, le=3650)] | None,
+        BeforeValidator(_empty_str_to_none),
+        Query(),
+    ] = None,
 ) -> RadarMetricsResponse:
     """Return aggregated Technical Debt Radar metrics for the dashboard and API clients."""
     return await _query_radar_metrics(
@@ -496,7 +506,11 @@ async def get_radar_metrics(
 async def get_radar_dashboard(
     request: Request,
     repo: str | None = Query(default=None, max_length=255),
-    days: int | None = Query(default=None, ge=1, le=3650),
+    days: Annotated[
+        Annotated[int, Field(ge=1, le=3650)] | None,
+        BeforeValidator(_empty_str_to_none),
+        Query(),
+    ] = None,
 ) -> HTMLResponse:
     """Render the lightweight SSR Dark Observability Technical Debt Radar dashboard."""
     metrics = await _query_radar_metrics(

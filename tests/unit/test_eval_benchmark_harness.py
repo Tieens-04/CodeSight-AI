@@ -256,7 +256,9 @@ async def test_cassette_record_replay_roundtrip_masks_secrets_and_errors(tmp_pat
     replayed = await replay(
         "security_auditor", "gemini-2.5-flash", LLMAuditorDraftOutput, msgs, cfg
     )
+    assert recorded.parsed.findings[0].evidence == 'api_secret = "***REDACTED***"'
     assert replayed.parsed.findings[0].evidence == 'api_secret = "***REDACTED***"'
+    assert recorded.parsed == replayed.parsed
     assert replayed.input_tokens == recorded.input_tokens
 
     with pytest.raises(CassetteMissError, match="--mode live"):

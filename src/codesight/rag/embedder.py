@@ -229,11 +229,14 @@ class GeminiEmbedder:
             name="batch_size",
             maximum=MAX_EMBED_BATCH_SIZE,
         )
+        resolved_settings: Settings | None = (
+            (settings if settings is not None else get_settings()) if client is None else None
+        )
         if max_concurrency is not None:
             resolved_concurrency = validate_positive_int(max_concurrency, name="max_concurrency")
-        elif client is None and settings is not None:
+        elif resolved_settings is not None:
             resolved_concurrency = validate_positive_int(
-                settings.gemini_embed_concurrency,
+                resolved_settings.gemini_embed_concurrency,
                 name="max_concurrency",
             )
         else:
@@ -242,9 +245,9 @@ class GeminiEmbedder:
 
         if tpm_budget is not None:
             resolved_tpm_budget: int | None = validate_positive_int(tpm_budget, name="tpm_budget")
-        elif client is None and settings is not None:
+        elif resolved_settings is not None:
             resolved_tpm_budget = validate_positive_int(
-                settings.gemini_embed_tpm_budget,
+                resolved_settings.gemini_embed_tpm_budget,
                 name="tpm_budget",
             )
         else:

@@ -224,7 +224,7 @@ def _make_hermetic_llm_factory(settings: Settings) -> LLMFactory:
         config: Any,
     ) -> StructuredInvocationResult[Any]:
         _ = (model_name, schema, messages, config)
-        if role == "critic_agent":
+        if role == "critic":
             return StructuredInvocationResult(
                 parsed=LLMCriticDraftOutput(verdicts=[]),
                 model_name="gemini-2.5-flash",

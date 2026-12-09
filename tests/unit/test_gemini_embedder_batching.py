@@ -1892,3 +1892,44 @@ async def test_async_tpm_limiter_paces_cumulative_tokens_and_settings_defaults()
         client=client,
     )
     assert with_test_client._tpm_limiter is None
+
+
+async def test_gemini_embedder_defaults_resolve_get_settings_when_client_and_settings_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    custom_settings = Settings(
+        _env_file=None,
+        gemini_api_key=SecretStr("fake-resolved-key"),
+        gemini_embed_concurrency=4,
+        gemini_embed_tpm_budget=12_345,
+    )
+    created_clients: list[str] = []
+
+    def _fake_get_settings() -> Settings:
+        return custom_settings
+
+    class _DummyGenAIClient:
+        def __init__(self, *, api_key: str, **_kwargs: Any) -> None:
+            created_clients.append(api_key)
+            self.aio = SimpleNamespace(aclose=self._aclose)
+
+        async def _aclose(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("codesight.rag.embedder.get_settings", _fake_get_settings)
+    monkeypatch.setattr("codesight.rag.embedder.genai.Client", _DummyGenAIClient)
+
+    async with GeminiEmbedder() as default_embedder:
+        assert default_embedder._max_concurrency == 4
+        assert default_embedder._tpm_limiter is not None
+        assert default_embedder._tpm_limiter._tpm_budget == 12_345
+        await default_embedder._ensure_client()
+        assert created_clients == ["fake-resolved-key"]
+
+    # Injected test client with settings=None keeps test defaults (no TPM limiter)
+    fake_client, _ = _make_fake_genai_client()
+    injected_embedder = GeminiEmbedder(client=fake_client)
+    assert injected_embedder._tpm_limiter is None

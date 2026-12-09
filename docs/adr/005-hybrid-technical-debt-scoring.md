@@ -38,7 +38,7 @@ flowchart LR
 - **Smart Quality Gate (`src/codesight/scoring/report_composer.py`)**:
   - `evaluate_smart_quality_gate` compares `breakdown.critical_count` and `breakdown.score < repo_config.min_debt_score` (`default=60`), emitting `REQUEST_CHANGES` (`failure`) or `COMMENT` (`neutral`/`failure`) with automatic `422` self-review fallback.
 - **7-Day `NFR-3` Blob SHA Cache (`src/codesight/worker/sha_cache.py`)**:
-  - Keys `file_review:{repo_id}:{blob_sha}:{config_hash}` (`DEFAULT_SHA_CACHE_TTL_SECONDS = 604_800`) on full 40/64-hex Git `blob_sha` plus zero-code `compute_patch_fingerprint`, storing `VerifiedFinding` metadata only and skipping writes on degraded RAG or truncated batches.
+  - Keys `file_review:{repo_id}:{blob_sha}:{config_hash}:{scope_digest}` (`DEFAULT_SHA_CACHE_TTL_SECONDS = 604_800`; falling back to the 4-segment `file_review:{repo_id}:{blob_sha}:{config_hash}` form only when `file_path`, `patch_fingerprint`, and non-default `context_mode` are omitted) on full 40/64-hex Git `blob_sha` plus zero-code `compute_patch_fingerprint`, storing `VerifiedFinding` metadata only and skipping writes on degraded RAG or truncated batches.
 
 ## Consequences & Quantitative Evidence
 

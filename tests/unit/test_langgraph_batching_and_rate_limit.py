@@ -1208,6 +1208,48 @@ class TestDiffBatchingBoundaries:
         assert batches_mixed[0].file_paths == ("src/active.py",)
         assert "legacy_dead.py" not in batches_mixed[0].annotated_diff
 
+    def test_split_falls_through_when_try_add_chunk_rejects_after_flush(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from codesight.agents.graph import _BatchAccumulator
+
+        diff = _make_patch_diff(
+            [
+                (
+                    "src/fallthrough.py",
+                    [f"    v_{i} = '{'x' * 40}'" for i in range(6)],
+                )
+            ]
+        )
+        orig_try_add = _BatchAccumulator.try_add_chunk
+        rejected_chunks: list[int] = []
+
+        def _reject_multiline_chunk(
+            self: _BatchAccumulator,
+            file_path: str,
+            file_header: str,
+            chunk_text: str,
+            **kwargs: Any,
+        ) -> bool:
+            # Force whole-file and whole-hunk chunk additions (after flush) to return False,
+            # while allowing line-split chunks (fewer lines) to succeed.
+            if "v_0 =" in chunk_text and "v_5 =" in chunk_text:
+                rejected_chunks.append(chunk_text.count("\n"))
+                return False
+            return orig_try_add(self, file_path, file_header, chunk_text, **kwargs)
+
+        monkeypatch.setattr(_BatchAccumulator, "try_add_chunk", _reject_multiline_chunk)
+
+        # Force splitter past the fast whole-diff shortcut using a tight token budget
+        # that still fits individual line-split chunks.
+        batches, unrev = split_parsed_diff_into_batches(diff, max_batch_tokens=80)
+        assert rejected_chunks  # Confirmed try_add_chunk returned False after flush
+        assert unrev == ()
+        assert len(batches) >= 2
+        combined = "\n".join(b.annotated_diff for b in batches)
+        for i in range(6):
+            assert f"v_{i} =" in combined
+
 
 # ---------------------------------------------------------------------------
 # 5. LangGraph End-to-End Orchestration Tests
