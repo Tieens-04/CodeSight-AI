@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Deterministic verification, scope/hygiene, and board CLI for CodeSight-AI (.ai-workflow v4.0).
+"""Deterministic verification, scope/hygiene, audit-scan, and board CLI for CodeSight-AI.
 
 Subcommands:
-  - diff   : Fast (<0.2s) branch, gitignore, Docker port coexistence, tracked + untracked `??`
-             scope classification, whitespace (`git diff --check`), and static hygiene/secret scan.
-  - check  : Runs `diff` + Ruff format/lint + Mypy strict + Pytest (>=80% branch cov) + optional
-             live integration tests, domain mechanical validators, `preclose_audit.py`, and
-             Playwright `--headed` — summarized in one compact Markdown table.
-  - board  : Syncs `.ai-workflow/BOARD.md` from `.ai-workflow/tasks/CA-*` + `main` git history
-             with 0 LLM tokens.
+  - diff        : Fast (<0.2s) branch, gitignore, Docker port coexistence, tracked + untracked `??`
+                  scope classification, whitespace (`git diff --check`), and hygiene/secret scan.
+  - check       : Runs `diff` + Ruff format/lint + Mypy strict + Pytest (>=80% branch cov) +
+                  optional live integration tests, domain mechanical guards, `preclose_audit.py`,
+                  and Playwright `--headed` — summarized in one compact Markdown table.
+  - board       : Syncs `.ai-workflow/BOARD.md` from `.ai-workflow/tasks/CA-*` + `main` git history
+                  with 0 LLM tokens.
+  - audit-scan  : Full-repo or scoped codebase inventory, security baselines, hygiene scan,
+                  and non-blocking advisory smells for `/ai-audit`.
+  - audit-board : Syncs `.ai-workflow/AUDIT_BOARD.md` from `.ai-workflow/audit/runs/AUDIT-*`.
 """
 
 from __future__ import annotations
@@ -50,6 +53,31 @@ RESERVED_HOST_PORTS: dict[str, str] = {
     "9001": "documind-minio-console",
 }
 
+CANONICAL_HOST_PORT_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "API_PORT",
+        "POSTGRES_PORT",
+        "REDIS_PORT",
+        "QDRANT_HTTP_PORT",
+        "QDRANT_GRPC_PORT",
+    }
+)
+
+AUDIT_SCOPES: frozenset[str] = frozenset(
+    {
+        "all",
+        "full",
+        "core",
+        "api",
+        "worker",
+        "rag",
+        "evals",
+        "infra",
+        "tests",
+        "docs",
+    }
+)
+
 TEXT_SCAN_EXT: frozenset[str] = frozenset(
     {
         ".py",
@@ -70,6 +98,23 @@ TEXT_SCAN_EXT: frozenset[str] = frozenset(
     }
 )
 
+ADVISORY_EXT: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".html",
+        ".jinja",
+        ".jinja2",
+        ".sql",
+        ".yml",
+        ".yaml",
+        ".sh",
+        ".ps1",
+    }
+)
+
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "Private key header",
@@ -82,10 +127,16 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 BRANCH_RE = re.compile(r"^feat/ca-\d+-[a-z0-9][a-z0-9-]*$")
+AUDIT_BRANCH_RE = re.compile(r"^(?:bugfix|chore|docs|audit)/audit-\d+(?:-[a-z0-9]+)*$")
 HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 DEBUGGER_RE = re.compile(r"\b(?:breakpoint|pdb\.set_trace|ipdb\.set_trace)\s*\(")
 BARE_PRINT_RE = re.compile(r"(?<![.\w])print\s*\(")
 UNCONDITIONAL_SKIP_RE = re.compile(r"@pytest\.mark\.skip\b(?!if)")
+TODO_FIXME_RE = re.compile(r"\b(?:TODO|FIXME|HACK|XXX)\b")
+SILENT_EXCEPT_RE = re.compile(r"^\s*except(?:\s+Exception)?(?:\s+as\s+\w+)?\s*:\s*(?:#.*)?$")
+SILENT_EXCEPT_BODY_RE = re.compile(r"^(?:pass|\.\.\.|return\s+None)\s*(?:#.*)?$")
+LEGACY_GENAI_RE = re.compile(r"^\s*(?:import|from)\s+google\.generativeai\b")
+UNSAFE_YAML_LOAD_RE = re.compile(r"\byaml\.load\s*\(")
 
 
 @dataclass(frozen=True)
@@ -152,6 +203,7 @@ class WorkingTreeContext:
     docker_issues: list[str]
     cleanliness: CleanlinessResult
     workflow_ignored: bool
+    audit_runs_ignored: bool = True
 
 
 @dataclass(frozen=True)
@@ -160,6 +212,95 @@ class GateRecord:
     command: str
     status: str
     detail: str
+
+
+@dataclass(frozen=True)
+class SecurityBaselineCheck:
+    name: str
+    ok: bool
+    detail: str
+
+
+@dataclass(frozen=True)
+class SecurityBaselineResult:
+    ok: bool
+    checks: list[SecurityBaselineCheck]
+    issues: list[str]
+
+
+@dataclass(frozen=True)
+class AdvisoryBucket:
+    count: int
+    samples: list[str]
+
+
+@dataclass(frozen=True)
+class AuditAdvisorySummary:
+    todo_fixme: AdvisoryBucket
+    silent_except: AdvisoryBucket
+    type_ignore: AdvisoryBucket
+    noqa: AdvisoryBucket
+
+
+@dataclass(frozen=True)
+class AuditInventory:
+    total_files: int
+    src_total: int
+    src_core_api_db_cli: int
+    src_ast_diff_rag: int
+    src_agents_scoring_vcs_worker: int
+    alembic_migrations: int
+    unit_tests: int
+    integration_tests: int
+    evals: int
+    infra_ci: int
+    docs: int
+    has_graph_report: bool
+
+
+@dataclass(frozen=True)
+class AuditScanResult:
+    scope: str
+    inventory: AuditInventory
+    security_baselines: SecurityBaselineResult
+    hygiene: CleanlinessResult
+    advisories: AuditAdvisorySummary
+    ok: bool
+
+
+@dataclass(frozen=True)
+class ParsedAuditState:
+    status: str | None
+    step: str | None
+    branch: str | None
+    scope: str | None
+    jira: str | None
+    waves: str | None
+    active_wave: str | None
+    findings: str | None
+    strikes: int
+    open_findings: str | None
+    next_gate: str | None
+
+
+@dataclass(frozen=True)
+class AuditBoardRow:
+    audit_id: str
+    status: str
+    step: str
+    scope: str
+    waves: str
+    branch: str
+    strikes: int
+    findings: str
+    next_gate: str
+
+
+@dataclass(frozen=True)
+class AuditBoardSnapshot:
+    active: list[AuditBoardRow]
+    done: list[AuditBoardRow]
+    current_branch: str
 
 
 def normalize_slashes(file_path: str) -> str:
@@ -176,17 +317,48 @@ def unquote_git_path(raw: str) -> str:
 def validate_branch_name(branch: str, ticket: str | None = None) -> tuple[bool, str | None]:
     name = (branch or "").strip()
     if not name or name == "HEAD":
-        return False, "Detached or empty HEAD; expected feat/ca-<number>-<short-slug>"
+        return (
+            False,
+            "Detached or empty HEAD; expected feat/ca-<number>-<short-slug> "
+            "or <type>/audit-<id>-<slug>",
+        )
     if name in {"main", "master"}:
-        return False, f'On default branch "{name}"; create feat/ca-<number>-<slug> from main first'
-    for bad_prefix in ("codex/", "feature/", "bugfix/", "chore/", "docs/"):
+        return (
+            False,
+            f'On default branch "{name}"; create feat/ca-<number>-<slug> '
+            "or an audit branch from main first",
+        )
+    for bad_prefix in ("codex/", "feature/"):
         if name.startswith(bad_prefix):
             return (
                 False,
-                f'Forbidden prefix on "{name}"; CodeSight-AI requires feat/ca-<number>-<slug>',
+                f'Forbidden prefix on "{name}"; CodeSight-AI allows only '
+                "feat/ca-<number>-<slug> or (bugfix|chore|docs|audit)/audit-<id>-<slug>",
+            )
+
+    if AUDIT_BRANCH_RE.match(name):
+        if ticket:
+            expected_prefix = f"feat/{ticket.strip().lower()}-"
+            return (
+                False,
+                f'Branch "{name}" is an audit branch and does not match ticket '
+                f'"{ticket.upper()}" (expected "{expected_prefix}*")',
+            )
+        return True, None
+
+    for bad_ticket_prefix in ("bugfix/", "chore/", "docs/"):
+        if name.startswith(bad_ticket_prefix):
+            return (
+                False,
+                f'Forbidden prefix on "{name}"; CodeSight-AI requires feat/ca-<number>-<slug> '
+                "for CA-* tickets or <type>/audit-<id>-<slug> for /ai-audit",
             )
     if not BRANCH_RE.match(name):
-        return False, f'Branch "{name}" must match ^feat/ca-<number>-<lowercase-slug>$'
+        return (
+            False,
+            f'Branch "{name}" must match ^feat/ca-<number>-<lowercase-slug>$ '
+            "or ^(?:bugfix|chore|docs|audit)/audit-<id>-<slug>$",
+        )
     if ticket:
         expected_prefix = f"feat/{ticket.strip().lower()}-"
         if not name.startswith(expected_prefix):
@@ -199,7 +371,11 @@ def validate_branch_name(branch: str, ticket: str | None = None) -> tuple[bool, 
 
 
 def _is_ignored_workflow_path(file_path: str) -> bool:
-    return file_path == ".ai-workflow/BOARD.md" or file_path.startswith(".ai-workflow/")
+    return (
+        file_path in {".ai-workflow/BOARD.md", ".ai-workflow/AUDIT_BOARD.md"}
+        or file_path.startswith(".ai-workflow/")
+        or file_path.startswith(".agents/")
+    )
 
 
 def parse_git_status_porcelain(porcelain_output: str) -> ParsedGitStatus:
@@ -301,6 +477,464 @@ def _is_runtime_python_source(file_path: str) -> bool:
 def _is_example_env_file(base_name: str) -> bool:
     lower = base_name.lower()
     return lower.endswith((".example", ".sample", ".template"))
+
+
+def _is_synthetic_eval_fixture(file_path: str) -> bool:
+    norm = normalize_slashes(file_path)
+    return norm.startswith(("evals/dataset/", "evals/cassettes/", "evals/results/"))
+
+
+def extract_host_ports_from_compose(compose_content: str) -> list[tuple[int, int, str]]:
+    host_ports: list[tuple[int, int, str]] = []
+    lines = (compose_content or "").splitlines()
+    in_ports = False
+    ports_indent = -1
+
+    for idx, line in enumerate(lines, start=1):
+        if line.lstrip().startswith("#") or not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+
+        if re.match(r"^\s*ports\s*:\s*(?:#.*)?$", line):
+            in_ports = True
+            ports_indent = indent
+            continue
+
+        if not in_ports:
+            continue
+        if indent <= ports_indent:
+            in_ports = False
+            continue
+
+        item_match = re.match(r"^\s*-\s*(.+)$", line)
+        if not item_match:
+            continue
+        raw = re.sub(r"\s+#.*$", "", item_match.group(1)).strip()
+        if len(raw) >= 2 and (
+            (raw.startswith('"') and raw.endswith('"'))
+            or (raw.startswith("'") and raw.endswith("'"))
+        ):
+            raw = raw[1:-1]
+
+        resolved = re.sub(r"\$\{[^:}]+:-([^}]+)\}", r"\1", raw)
+        resolved = re.sub(r"\$\{[^:}]+:([^}]+)\}", r"\1", resolved)
+        resolved = re.sub(r"\$\{[^}]+\}", "", resolved)
+        resolved = re.sub(r"^\[[^\]]+\]:", "", resolved)
+
+        segments = resolved.split(":")
+        host_part: str | None = None
+        if len(segments) >= 3:
+            host_part = segments[-2]
+        elif len(segments) == 2:
+            host_part = segments[0]
+        if host_part and host_part.strip().isdigit():
+            host_ports.append((idx, int(host_part.strip()), raw))
+
+    return host_ports
+
+
+def check_security_baselines(
+    repo_root: Path,
+    tracked_files: list[str] | None = None,
+) -> SecurityBaselineResult:
+    issues: list[str] = []
+    checks: list[SecurityBaselineCheck] = []
+    normalized_tracked = [normalize_slashes(f) for f in (tracked_files or [])]
+
+    tracked_secrets: list[str] = []
+    for f in normalized_tracked:
+        base = f.rsplit("/", 1)[-1].lower()
+        is_real_env = (base == ".env" or base.startswith(".env.")) and not _is_example_env_file(
+            base
+        )
+        if is_real_env or base.endswith((".pem", ".key")):
+            tracked_secrets.append(f)
+    checks.append(
+        SecurityBaselineCheck(
+            name="No tracked .env* or private keys",
+            ok=len(tracked_secrets) == 0,
+            detail=(
+                "0 tracked .env*/.pem/.key files"
+                if not tracked_secrets
+                else ", ".join(tracked_secrets)
+            ),
+        )
+    )
+    for secret_file in tracked_secrets:
+        issues.append(f"{secret_file}: real .env* or private key file is tracked in Git")
+
+    port_collisions: list[str] = []
+    compose_ports_count = 0
+    compose_path = repo_root / "docker-compose.yml"
+    compose_content = _read_optional_utf8(compose_path)
+    if compose_content:
+        compose_ports = extract_host_ports_from_compose(compose_content)
+        compose_ports_count = len(compose_ports)
+        for line_no, port, raw in compose_ports:
+            owner = RESERVED_HOST_PORTS.get(str(port))
+            if owner:
+                msg = f"docker-compose.yml:{line_no}: port {port} ({raw}) collides with {owner}"
+                port_collisions.append(f"compose:{port}({owner})")
+                issues.append(msg)
+
+    env_example_content = _read_optional_utf8(repo_root / ".env.example")
+    if env_example_content:
+        for line_no, raw_line in enumerate(env_example_content.splitlines(), start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, val = (part.strip() for part in stripped.split("=", 1))
+            if key in CANONICAL_HOST_PORT_ENV_KEYS and val.isdigit():
+                owner = RESERVED_HOST_PORTS.get(str(int(val)))
+                if owner:
+                    port_collisions.append(f".env.example:{key}={val}({owner})")
+                    issues.append(
+                        f".env.example:{line_no}: {key}={val} collides with {owner} host port"
+                    )
+
+    if compose_content or env_example_content:
+        checks.append(
+            SecurityBaselineCheck(
+                name="Docker & .env.example port coexistence",
+                ok=len(port_collisions) == 0,
+                detail=(
+                    f"{compose_ports_count} compose port binding(s) + .env.example clear"
+                    if not port_collisions
+                    else ", ".join(port_collisions)
+                ),
+            )
+        )
+
+    dockerfile_content = _read_optional_utf8(repo_root / "Dockerfile")
+    if compose_content or dockerfile_content:
+        hardening_gaps: list[str] = []
+        if compose_content:
+            if not re.search(r"^\s*read_only\s*:\s*true\b", compose_content, re.MULTILINE):
+                hardening_gaps.append("missing read_only: true")
+            if not re.search(r"no-new-privileges\s*:\s*true", compose_content):
+                hardening_gaps.append("missing no-new-privileges:true")
+            if "127.0.0.1:" not in compose_content:
+                hardening_gaps.append("missing 127.0.0.1: host bind")
+            if "/tmp:" not in compose_content:
+                hardening_gaps.append("missing /tmp tmpfs mount")
+        if dockerfile_content:
+            user_match = re.search(r"^\s*USER\s+(\S+)", dockerfile_content, re.MULTILINE)
+            if not user_match or user_match.group(1).lower() == "root":
+                hardening_gaps.append("Dockerfile missing non-root USER")
+        checks.append(
+            SecurityBaselineCheck(
+                name="Docker hardening (read_only, non-root, loopback)",
+                ok=len(hardening_gaps) == 0,
+                detail=(
+                    "read_only, no-new-privileges, 127.0.0.1 bind, /tmp tmpfs, non-root USER"
+                    if not hardening_gaps
+                    else "; ".join(hardening_gaps)
+                ),
+            )
+        )
+        for gap in hardening_gaps:
+            issues.append(f"Docker hardening: {gap}")
+
+    unsafe_yaml_hits: list[str] = []
+    legacy_genai_hits: list[str] = []
+    for file_path in normalized_tracked:
+        if not _is_runtime_python_source(file_path):
+            continue
+        content = _read_optional_utf8(repo_root / file_path)
+        if not content:
+            continue
+        for line_no, text in enumerate(content.splitlines(), start=1):
+            stripped = text.lstrip()
+            if stripped.startswith("#"):
+                continue
+            if UNSAFE_YAML_LOAD_RE.search(text) and not re.search(
+                r"\bLoader\s*=\s*(?:yaml\.)?\w*SafeLoader\b",
+                text,
+            ):
+                loc = f"{file_path}:{line_no}"
+                unsafe_yaml_hits.append(loc)
+                issues.append(f"{loc}: unsafe yaml.load( without SafeLoader (use yaml.safe_load)")
+            if LEGACY_GENAI_RE.search(text):
+                loc = f"{file_path}:{line_no}"
+                legacy_genai_hits.append(loc)
+                issues.append(
+                    f"{loc}: legacy google.generativeai import (use `from google import genai`)"
+                )
+
+    checks.append(
+        SecurityBaselineCheck(
+            name="Safe YAML & modern google-genai SDK",
+            ok=not unsafe_yaml_hits and not legacy_genai_hits,
+            detail=(
+                "0 unsafe yaml.load() / legacy google.generativeai imports"
+                if not unsafe_yaml_hits and not legacy_genai_hits
+                else ", ".join([*unsafe_yaml_hits, *legacy_genai_hits])
+            ),
+        )
+    )
+
+    gitignore_content = _read_optional_utf8(repo_root / ".gitignore")
+    if gitignore_content:
+        required_ignores = (
+            ".ai-workflow/tasks/*",
+            ".ai-workflow/BOARD.md",
+            ".ai-workflow/audit/runs/*",
+            ".ai-workflow/AUDIT_BOARD.md",
+        )
+        missing_ignores = [entry for entry in required_ignores if entry not in gitignore_content]
+        checks.append(
+            SecurityBaselineCheck(
+                name="Workflow & audit artifacts gitignored",
+                ok=len(missing_ignores) == 0,
+                detail=(
+                    "tasks/*, BOARD.md, audit/runs/*, AUDIT_BOARD.md covered"
+                    if not missing_ignores
+                    else "missing: " + ", ".join(missing_ignores)
+                ),
+            )
+        )
+        for missing in missing_ignores:
+            issues.append(f".gitignore: missing ignore rule for {missing}")
+
+    return SecurityBaselineResult(ok=len(issues) == 0, checks=checks, issues=issues)
+
+
+def _matches_audit_scope(file_path: str, scope: str) -> bool:
+    norm = normalize_slashes(file_path)
+    if not scope or scope in {"all", "full"}:
+        return True
+    if scope == "core":
+        return norm.startswith(
+            (
+                "src/codesight/core/",
+                "src/codesight/ast_engine/",
+                "src/codesight/diff/",
+                "src/codesight/config_reader/",
+                "src/codesight/scoring/",
+            )
+        )
+    if scope == "api":
+        return norm.startswith(("src/codesight/api/", "src/codesight/cli/"))
+    if scope == "worker":
+        return norm.startswith(
+            (
+                "src/codesight/worker/",
+                "src/codesight/db/",
+                "src/codesight/vcs/",
+                "alembic/",
+            )
+        )
+    if scope == "rag":
+        return norm.startswith(
+            (
+                "src/codesight/rag/",
+                "src/codesight/ast_engine/",
+                "src/codesight/agents/",
+            )
+        )
+    if scope == "evals":
+        return norm.startswith("evals/")
+    if scope == "infra":
+        return norm in {
+            "docker-compose.yml",
+            "Dockerfile",
+            ".dockerignore",
+            ".env.example",
+            ".codesight.example.yaml",
+            "pyproject.toml",
+            "alembic.ini",
+        } or norm.startswith(".github/")
+    if scope == "tests":
+        return norm.startswith("tests/")
+    if scope == "docs":
+        return norm.startswith("docs/") or norm in {"README.md", "AGENTS.md"}
+    return True
+
+
+def scan_repository_audit(
+    *,
+    repo_root: Path,
+    tracked_files: list[str],
+    scope: str = "all",
+) -> AuditScanResult:
+    raw_scope = (scope or "all").strip().lower()
+    normalized_scope = raw_scope if raw_scope in AUDIT_SCOPES else "all"
+    all_tracked = [normalize_slashes(f) for f in tracked_files]
+    scoped_files = [f for f in all_tracked if _matches_audit_scope(f, normalized_scope)]
+
+    src_total = 0
+    src_core_api_db_cli = 0
+    src_ast_diff_rag = 0
+    src_agents_scoring_vcs_worker = 0
+    alembic_migrations = 0
+    unit_tests = 0
+    integration_tests = 0
+    evals_count = 0
+    infra_ci = 0
+    docs_count = 0
+
+    for file_path in scoped_files:
+        if file_path.startswith("src/codesight/") and file_path.endswith(".py"):
+            src_total += 1
+            if file_path.startswith(
+                (
+                    "src/codesight/api/",
+                    "src/codesight/cli/",
+                    "src/codesight/config_reader/",
+                    "src/codesight/core/",
+                    "src/codesight/db/",
+                )
+            ):
+                src_core_api_db_cli += 1
+            elif file_path.startswith(
+                (
+                    "src/codesight/ast_engine/",
+                    "src/codesight/diff/",
+                    "src/codesight/rag/",
+                )
+            ):
+                src_ast_diff_rag += 1
+            elif file_path.startswith(
+                (
+                    "src/codesight/agents/",
+                    "src/codesight/scoring/",
+                    "src/codesight/vcs/",
+                    "src/codesight/worker/",
+                )
+            ):
+                src_agents_scoring_vcs_worker += 1
+        elif (
+            file_path.startswith("alembic/versions/")
+            and file_path.endswith(".py")
+            and not file_path.endswith("__init__.py")
+        ):
+            alembic_migrations += 1
+        elif file_path.startswith("tests/unit/") and file_path.endswith(".py"):
+            unit_tests += 1
+        elif file_path.startswith("tests/integration/") and file_path.endswith(".py"):
+            integration_tests += 1
+        elif file_path.startswith("evals/"):
+            evals_count += 1
+        elif file_path in {
+            "docker-compose.yml",
+            "Dockerfile",
+            ".dockerignore",
+            ".env.example",
+            ".codesight.example.yaml",
+            "pyproject.toml",
+            "alembic.ini",
+        } or file_path.startswith(".github/"):
+            infra_ci += 1
+        elif file_path.startswith("docs/") or file_path in {"README.md", "AGENTS.md"}:
+            docs_count += 1
+
+    inventory = AuditInventory(
+        total_files=len(scoped_files),
+        src_total=src_total,
+        src_core_api_db_cli=src_core_api_db_cli,
+        src_ast_diff_rag=src_ast_diff_rag,
+        src_agents_scoring_vcs_worker=src_agents_scoring_vcs_worker,
+        alembic_migrations=alembic_migrations,
+        unit_tests=unit_tests,
+        integration_tests=integration_tests,
+        evals=evals_count,
+        infra_ci=infra_ci,
+        docs=docs_count,
+        has_graph_report=(repo_root / "graphify-out" / "GRAPH_REPORT.md").is_file(),
+    )
+
+    security_baselines = check_security_baselines(repo_root, all_tracked)
+
+    scannable_live_files: list[str] = []
+    added_lines_by_file: dict[str, list[tuple[int, str]]] = {}
+
+    todo_samples: list[str] = []
+    todo_count = 0
+    silent_except_samples: list[str] = []
+    silent_except_count = 0
+    type_ignore_samples: list[str] = []
+    type_ignore_count = 0
+    noqa_samples: list[str] = []
+    noqa_count = 0
+
+    for file_path in scoped_files:
+        if file_path.startswith((".ai-workflow/", ".agents/", "graphify-out/")):
+            continue
+        scannable_live_files.append(file_path)
+
+        suffix = Path(file_path).suffix.lower()
+        base = Path(file_path).name.lower()
+        if (
+            suffix not in TEXT_SCAN_EXT
+            and suffix not in ADVISORY_EXT
+            and not base.startswith(".env")
+        ):
+            continue
+        abs_path = repo_root / file_path
+        if not abs_path.is_file():
+            continue
+        try:
+            lines = abs_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+
+        if (suffix in TEXT_SCAN_EXT or base.startswith(".env")) and not _is_synthetic_eval_fixture(
+            file_path
+        ):
+            added_lines_by_file[file_path] = [(idx + 1, ln) for idx, ln in enumerate(lines)]
+
+        if suffix not in ADVISORY_EXT:
+            continue
+
+        is_runtime_py = _is_runtime_python_source(file_path)
+        for idx, text in enumerate(lines):
+            line_no = idx + 1
+            loc = f"{file_path}:{line_no}"
+            if TODO_FIXME_RE.search(text):
+                todo_count += 1
+                if len(todo_samples) < 5:
+                    todo_samples.append(loc)
+
+            if is_runtime_py:
+                if "# type: ignore" in text:
+                    type_ignore_count += 1
+                    if len(type_ignore_samples) < 5:
+                        type_ignore_samples.append(loc)
+                if "# noqa" in text:
+                    noqa_count += 1
+                    if len(noqa_samples) < 5:
+                        noqa_samples.append(loc)
+                if SILENT_EXCEPT_RE.match(text):
+                    next_non_empty = ""
+                    for lookahead in lines[idx + 1 : idx + 5]:
+                        stripped_la = lookahead.strip()
+                        if stripped_la and not stripped_la.startswith("#"):
+                            next_non_empty = stripped_la
+                            break
+                    if SILENT_EXCEPT_BODY_RE.match(next_non_empty):
+                        silent_except_count += 1
+                        if len(silent_except_samples) < 5:
+                            silent_except_samples.append(loc)
+
+    hygiene = scan_cleanliness(
+        live_files=scannable_live_files,
+        added_lines_by_file=added_lines_by_file,
+    )
+    advisories = AuditAdvisorySummary(
+        todo_fixme=AdvisoryBucket(count=todo_count, samples=todo_samples),
+        silent_except=AdvisoryBucket(count=silent_except_count, samples=silent_except_samples),
+        type_ignore=AdvisoryBucket(count=type_ignore_count, samples=type_ignore_samples),
+        noqa=AdvisoryBucket(count=noqa_count, samples=noqa_samples),
+    )
+
+    return AuditScanResult(
+        scope=normalized_scope,
+        inventory=inventory,
+        security_baselines=security_baselines,
+        hygiene=hygiene,
+        advisories=advisories,
+        ok=security_baselines.ok and hygiene.ok,
+    )
 
 
 def scan_cleanliness(
@@ -716,6 +1350,341 @@ def build_board_from_disk(
     return snapshot
 
 
+def parse_audit_state_markdown(markdown: str | None) -> ParsedAuditState:
+    if not markdown:
+        return ParsedAuditState(
+            status=None,
+            step=None,
+            branch=None,
+            scope=None,
+            jira=None,
+            waves=None,
+            active_wave=None,
+            findings=None,
+            strikes=0,
+            open_findings=None,
+            next_gate=None,
+        )
+
+    def _extract(label: str) -> str | None:
+        pattern = re.compile(
+            rf"^\s*[-*]\s*\*\*{re.escape(label)}\*\*:\s*(.+)$",
+            re.IGNORECASE | re.MULTILINE,
+        )
+        match = pattern.search(markdown)
+        if not match:
+            return None
+        return match.group(1).strip().strip("`")
+
+    raw_status = _extract("Status")
+    canonical_status: str | None = None
+    if raw_status:
+        for candidate in CANONICAL_STATUSES:
+            if candidate.lower() == raw_status.lower():
+                canonical_status = candidate
+                break
+
+    raw_strikes = _extract("Strikes")
+    strikes = int(raw_strikes) if raw_strikes and raw_strikes.isdigit() else 0
+
+    return ParsedAuditState(
+        status=canonical_status,
+        step=_extract("Step"),
+        branch=_extract("Branch"),
+        scope=_extract("Scope"),
+        jira=_extract("Jira"),
+        waves=_extract("Waves"),
+        active_wave=_extract("Active Wave"),
+        findings=_extract("Findings"),
+        strikes=strikes,
+        open_findings=_extract("Open Findings"),
+        next_gate=_extract("Next Gate"),
+    )
+
+
+def infer_audit_state(
+    *,
+    audit_id: str,
+    files: list[str],
+    state_content: str | None,
+    final_audit_content: str = "",
+    audit_report_content: str = "",
+    fix_plan_content: str = "",
+    deliver_content: str = "",
+    current_branch: str = "",
+) -> AuditBoardRow:
+    file_set = set(files)
+    parsed = parse_audit_state_markdown(state_content)
+    upper_id = audit_id.upper()
+
+    scope = parsed.scope or ""
+    if not scope and audit_report_content:
+        scope_match = re.search(
+            r"^\s*[-*]\s*\*\*Scope\*\*:\s*`?([^`\r\n·]+)`?",
+            audit_report_content,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        if scope_match:
+            scope = scope_match.group(1).strip()
+
+    findings = parsed.findings or ""
+    if not findings and audit_report_content:
+        findings_match = re.search(
+            r"Total:\s*\d+[^)\r\n]*\)?",
+            audit_report_content,
+            re.IGNORECASE,
+        )
+        if findings_match:
+            findings = findings_match.group(0).replace("`", "").strip()
+
+    branch_from_plan = parsed.branch or ""
+    if not branch_from_plan and fix_plan_content:
+        branch_match = re.search(
+            r"^\s*[-*]\s*\*\*Branch\*\*:\s*`([^`]+)`",
+            fix_plan_content,
+            re.MULTILINE,
+        )
+        if branch_match:
+            branch_from_plan = branch_match.group(1).strip()
+
+    if parsed.status:
+        inferred_branch = branch_from_plan or (
+            current_branch if upper_id.lower() in current_branch.lower() else "-"
+        )
+        return AuditBoardRow(
+            audit_id=upper_id,
+            status=parsed.status,
+            step=parsed.step or "unknown",
+            scope=scope or "full",
+            waves=parsed.waves or "-",
+            branch=inferred_branch,
+            strikes=parsed.strikes,
+            findings=findings or "-",
+            next_gate=parsed.next_gate or "-",
+        )
+
+    if "deliver.md" in file_set:
+        has_pending_waves = bool(
+            re.search(r"\|\s*Wave\s+\d+\s*\|\s*`?PENDING`?", fix_plan_content, re.IGNORECASE)
+        )
+        delivered = bool(re.search(r"DELIVERED|SAFE TO COMMIT", deliver_content, re.IGNORECASE))
+        return AuditBoardRow(
+            audit_id=upper_id,
+            status="Done" if (delivered and not has_pending_waves) else "Working",
+            step="06-deliver (wave complete)" if has_pending_waves else "06-deliver",
+            scope=scope or "full",
+            waves=parsed.waves or "-",
+            branch=branch_from_plan or "-",
+            strikes=0,
+            findings=findings or "-",
+            next_gate=(
+                "Merge PR -> Run 03-triage-plan.md for next Wave"
+                if has_pending_waves
+                else "None (delivered)"
+            ),
+        )
+
+    if "final-audit.md" in file_set:
+        blocked = bool(re.search(r"BLOCKED", final_audit_content, re.IGNORECASE))
+        changes_requested = bool(
+            re.search(r"CHANGES REQUESTED", final_audit_content, re.IGNORECASE)
+        )
+        status_val = (
+            "Blocked" if blocked else ("Working" if changes_requested else "Ready for Review")
+        )
+        return AuditBoardRow(
+            audit_id=upper_id,
+            status=status_val,
+            step=(
+                "05-verify (blocked)"
+                if blocked
+                else ("04-fix (re-opened)" if changes_requested else "05-verify -> 06-deliver")
+            ),
+            scope=scope or "full",
+            waves=parsed.waves or "-",
+            branch=branch_from_plan or "-",
+            strikes=2 if blocked else (1 if changes_requested else 0),
+            findings=findings or "-",
+            next_gate=(
+                "Human decision required"
+                if blocked
+                else ("Run 04-fix.md" if changes_requested else "Run 06-deliver.md")
+            ),
+        )
+
+    if "fix-report.md" in file_set:
+        return AuditBoardRow(
+            audit_id=upper_id,
+            status="Ready for Review",
+            step="04-fix -> 05-verify",
+            scope=scope or "full",
+            waves=parsed.waves or "-",
+            branch=branch_from_plan or "-",
+            strikes=0,
+            findings=findings or "-",
+            next_gate="Run 05-verify.md (New Chat + Cross-Model)",
+        )
+
+    if "fix-plan.md" in file_set:
+        return AuditBoardRow(
+            audit_id=upper_id,
+            status="Working",
+            step="03-triage-plan -> 04-fix",
+            scope=scope or "full",
+            waves=parsed.waves or "-",
+            branch=branch_from_plan or "-",
+            strikes=0,
+            findings=findings or "-",
+            next_gate="Approve Wave & run 04-fix.md",
+        )
+
+    if "audit-report.md" in file_set:
+        return AuditBoardRow(
+            audit_id=upper_id,
+            status="Ready for Review",
+            step="02-audit -> 03-triage-plan",
+            scope=scope or "full",
+            waves="0/0",
+            branch=branch_from_plan or "main (read-only)",
+            strikes=0,
+            findings=findings or "-",
+            next_gate="Human triage & run 03-triage-plan.md",
+        )
+
+    if "scope.md" in file_set:
+        return AuditBoardRow(
+            audit_id=upper_id,
+            status="Working",
+            step="01-baseline -> 02-audit",
+            scope=scope or "full",
+            waves="0/0",
+            branch="main (read-only)",
+            strikes=0,
+            findings="pending-audit",
+            next_gate="Run 02-audit.md",
+        )
+
+    return AuditBoardRow(
+        audit_id=upper_id,
+        status="Todo",
+        step="01-baseline",
+        scope=scope or "full",
+        waves="0/0",
+        branch="main (read-only)",
+        strikes=0,
+        findings="pending-audit",
+        next_gate="Run 01-baseline.md",
+    )
+
+
+def _audit_sort_key(row: AuditBoardRow) -> tuple[int, int]:
+    priority = STATUS_PRIORITY.get(row.status, 99)
+    num_match = re.search(r"(\d+)$", row.audit_id)
+    number = int(num_match.group(1)) if num_match else 0
+    return (priority, -number)
+
+
+def render_audit_board_markdown(board: AuditBoardSnapshot) -> str:
+    lines: list[str] = [
+        "# CodeSight-AI — Full-Codebase Audit Board",
+        "",
+        "> Auto-synced by `python .ai-workflow/scripts/verify.py audit-board`. "
+        "Statuses: `Todo` | `Working` | `Blocked` | `Ready for Review` | `Done`.",
+        f"> Current Git branch: `{board.current_branch or 'unknown'}` · "
+        f"Active runs: **{len(board.active)}** · Completed archive: **{len(board.done)}**",
+        "",
+        "## 1. Active Audit Runs (`Blocked` / `Ready for Review` / `Working` / `Todo`)",
+        "",
+    ]
+
+    if not board.active:
+        lines.extend(["_No active audit runs. Start one with `/ai-audit`._", ""])
+    else:
+        lines.extend(
+            [
+                "| Audit ID | Status | Step | Scope | Waves | Branch | Strikes | Findings | "
+                "Next Gate |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- | :--- |",
+            ]
+        )
+        for row in board.active:
+            lines.append(
+                f"| **{_escape_cell(row.audit_id)}** | `{_escape_cell(row.status)}` | "
+                f"{_escape_cell(row.step)} | {_escape_cell(row.scope)} | "
+                f"{_escape_cell(row.waves)} | `{_escape_cell(row.branch)}` | {row.strikes} | "
+                f"{_escape_cell(row.findings)} | {_escape_cell(row.next_gate)} |"
+            )
+        lines.append("")
+
+    lines.extend([f"## 2. Completed Audit Runs (`Done` — {len(board.done)} total)", ""])
+    if not board.done:
+        lines.extend(["_None yet._", ""])
+    else:
+        recent_done = board.done[:15]
+        lines.extend(
+            [
+                "| Audit ID | Step | Scope | Findings |",
+                "| :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for row in recent_done:
+            lines.append(
+                f"| {_escape_cell(row.audit_id)} | {_escape_cell(row.step)} | "
+                f"{_escape_cell(row.scope)} | {_escape_cell(row.findings)} |"
+            )
+        if len(board.done) > len(recent_done):
+            older = len(board.done) - len(recent_done)
+            lines.extend(
+                ["", f"_Plus {older} older completed audit runs in `.ai-workflow/audit/runs/`._"]
+            )
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def build_audit_board_from_disk(
+    *,
+    repo_root: Path,
+    current_branch: str = "",
+    write_to_disk: bool = True,
+) -> AuditBoardSnapshot:
+    runs_root = repo_root / ".ai-workflow" / "audit" / "runs"
+    rows: list[AuditBoardRow] = []
+
+    if runs_root.is_dir():
+        for entry in runs_root.iterdir():
+            if not entry.is_dir() or not re.match(r"^AUDIT-\d+$", entry.name, re.IGNORECASE):
+                continue
+            files = [child.name for child in entry.iterdir() if child.is_file()]
+            state_raw = _read_optional_utf8(entry / "state.md")
+            rows.append(
+                infer_audit_state(
+                    audit_id=entry.name.upper(),
+                    files=files,
+                    state_content=state_raw or None,
+                    final_audit_content=_read_optional_utf8(entry / "final-audit.md"),
+                    audit_report_content=_read_optional_utf8(entry / "audit-report.md"),
+                    fix_plan_content=_read_optional_utf8(entry / "fix-plan.md"),
+                    deliver_content=_read_optional_utf8(entry / "deliver.md"),
+                    current_branch=current_branch,
+                )
+            )
+
+    rows.sort(key=_audit_sort_key)
+    snapshot = AuditBoardSnapshot(
+        active=[r for r in rows if r.status != "Done"],
+        done=[r for r in rows if r.status == "Done"],
+        current_branch=current_branch,
+    )
+
+    if write_to_disk:
+        board_path = repo_root / ".ai-workflow" / "AUDIT_BOARD.md"
+        board_path.parent.mkdir(parents=True, exist_ok=True)
+        board_path.write_text(render_audit_board_markdown(snapshot), encoding="utf-8")
+
+    return snapshot
+
+
 def _run_proc(cmd: list[str], cwd: Path) -> tuple[int, str, float]:
     started = time.perf_counter()
     proc = subprocess.run(
@@ -819,22 +1788,61 @@ def collect_working_tree_context(repo_root: Path, ticket: str | None = None) -> 
     branch = branch_out.strip()
     branch_ok, branch_reason = validate_branch_name(branch, ticket=ticket)
 
+    rc_mb, mb_out, _ = _run_proc(["git", "merge-base", "main", "HEAD"], repo_root)
+    base_sha = mb_out.strip() if rc_mb == 0 and mb_out.strip() else "HEAD"
+
     _, status_out, _ = _run_proc(["git", "status", "--porcelain=v1", "-uall"], repo_root)
     parsed_status = parse_git_status_porcelain(status_out)
-    scopes = classify_scopes(parsed_status.live_files, parsed_status.deleted)
 
-    rc_check, diff_check_out, _ = _run_proc(["git", "diff", "HEAD", "--check"], repo_root)
+    modified_files: list[str] = list(parsed_status.modified)
+    deleted_files: list[str] = list(parsed_status.deleted)
+    if base_sha != "HEAD":
+        rc_branch_diff, branch_diff_out, _ = _run_proc(
+            ["git", "diff", "--name-status", base_sha],
+            repo_root,
+        )
+        if rc_branch_diff == 0:
+            modified_seen = set(modified_files)
+            deleted_seen = set(deleted_files)
+            for raw_line in branch_diff_out.splitlines():
+                if not raw_line.strip():
+                    continue
+                parts = raw_line.split("\t")
+                code = parts[0]
+                file_path = normalize_slashes(unquote_git_path(parts[-1]))
+                if not file_path or _is_ignored_workflow_path(file_path):
+                    continue
+                if code.startswith("D"):
+                    if file_path in modified_seen:
+                        modified_seen.remove(file_path)
+                        modified_files = [f for f in modified_files if f != file_path]
+                    if file_path not in deleted_seen:
+                        deleted_seen.add(file_path)
+                        deleted_files.append(file_path)
+                elif file_path not in modified_seen:
+                    modified_seen.add(file_path)
+                    modified_files.append(file_path)
+
+    combined_status = ParsedGitStatus(
+        modified=modified_files,
+        deleted=deleted_files,
+        untracked=parsed_status.untracked,
+        live_files=[*modified_files, *parsed_status.untracked],
+    )
+    scopes = classify_scopes(combined_status.live_files, combined_status.deleted)
+
+    rc_check, diff_check_out, _ = _run_proc(["git", "diff", base_sha, "--check"], repo_root)
     whitespace_issues = (
         [] if rc_check == 0 else [ln for ln in diff_check_out.splitlines() if ln.strip()][:10]
     )
 
     _, unified_out, _ = _run_proc(
-        ["git", "diff", "HEAD", "--unified=0", "--no-color"],
+        ["git", "diff", base_sha, "--unified=0", "--no-color"],
         repo_root,
     )
     added_lines = parse_unified_zero_added_lines(unified_out)
 
-    for untracked_file in parsed_status.untracked:
+    for untracked_file in combined_status.untracked:
         suffix = Path(untracked_file).suffix.lower()
         base = Path(untracked_file).name.lower()
         if suffix not in TEXT_SCAN_EXT and not base.startswith(".env"):
@@ -846,7 +1854,7 @@ def collect_working_tree_context(repo_root: Path, ticket: str | None = None) -> 
         added_lines[untracked_file] = [(idx + 1, ln) for idx, ln in enumerate(content.splitlines())]
 
     cleanliness = scan_cleanliness(
-        live_files=parsed_status.live_files,
+        live_files=combined_status.live_files,
         added_lines_by_file=added_lines,
     )
     docker_issues = check_docker_coexistence(repo_root)
@@ -861,16 +1869,27 @@ def collect_working_tree_context(repo_root: Path, ticket: str | None = None) -> 
     )
     workflow_ignored = rc_ig_tasks == 0 and rc_ig_board == 0
 
+    rc_ig_runs, _, _ = _run_proc(
+        ["git", "check-ignore", "-q", "--no-index", ".ai-workflow/audit/runs/AUDIT-999/state.md"],
+        repo_root,
+    )
+    rc_ig_audit_board, _, _ = _run_proc(
+        ["git", "check-ignore", "-q", "--no-index", ".ai-workflow/AUDIT_BOARD.md"],
+        repo_root,
+    )
+    audit_runs_ignored = rc_ig_runs == 0 and rc_ig_audit_board == 0
+
     return WorkingTreeContext(
         branch=branch,
         branch_ok=branch_ok,
         branch_reason=branch_reason,
-        parsed_status=parsed_status,
+        parsed_status=combined_status,
         scopes=scopes,
         whitespace_issues=whitespace_issues,
         docker_issues=docker_issues,
         cleanliness=cleanliness,
         workflow_ignored=workflow_ignored,
+        audit_runs_ignored=audit_runs_ignored,
     )
 
 
@@ -893,11 +1912,15 @@ def print_diff_report(ctx: WorkingTreeContext) -> None:
 
     branch_label = "VALID" if ctx.branch_ok else f"INVALID ({ctx.branch_reason})"
     ig_label = "YES" if ctx.workflow_ignored else "NO (WARNING!)"
+    audit_ig_label = "YES" if ctx.audit_runs_ignored else "NO (WARNING!)"
     docker_label = "PASS" if not ctx.docker_issues else f"FAIL ({len(ctx.docker_issues)} collision)"
 
     print("## AI-Workflow Working-Tree Scope & Hygiene")
     print(f"- **Branch**: `{ctx.branch or 'DETACHED'}` — {branch_label}")
-    print(f"- **tasks/* & BOARD.md gitignored**: {ig_label}")
+    print(
+        f"- **tasks/* & BOARD.md gitignored**: {ig_label} · "
+        f"**audit/runs/* & AUDIT_BOARD.md gitignored**: {audit_ig_label}"
+    )
     print(f"- **Docker Port Coexistence**: `{docker_label}`")
     print(f"- **Touched Scopes**: `{active_scopes}`")
     print(
@@ -927,6 +1950,65 @@ def print_diff_report(ctx: WorkingTreeContext) -> None:
         print(f"- **Static Hygiene & Secret Scan**: `FAIL` ({len(all_issues)} issue(s))")
         for issue in all_issues:
             print(f"  - {issue}")
+
+
+def print_audit_scan_report(res: AuditScanResult) -> None:
+    inv = res.inventory
+    print(f"## AI-Audit Repository Scan (Scope: `{res.scope}`)\n")
+    print("### 1. Codebase Inventory")
+    print("| Area | Count | Area | Count |")
+    print("| :--- | ---: | :--- | ---: |")
+    print(f"| Tracked files (in scope) | {inv.total_files} | Evals (`evals/`) | {inv.evals} |")
+    print(
+        f"| Runtime Python (`src/codesight/`) | {inv.src_total} | "
+        f"Infra & CI (`docker/env/gh`) | {inv.infra_ci} |"
+    )
+    print(
+        f"| ↳ `api/cli/config/core/db` | {inv.src_core_api_db_cli} | "
+        f"Docs (`docs/`, README, AGENTS) | {inv.docs} |"
+    )
+    print(
+        f"| ↳ `ast_engine/diff/rag` | {inv.src_ast_diff_rag} | "
+        f"Alembic (`alembic/versions/`) | {inv.alembic_migrations} |"
+    )
+    print(
+        f"| ↳ `agents/scoring/vcs/worker` | {inv.src_agents_scoring_vcs_worker} | "
+        f"Graph report (`graphify-out/`) | {'YES' if inv.has_graph_report else 'NO'} |"
+    )
+    print(
+        f"| Unit tests (`tests/unit/`) | {inv.unit_tests} | "
+        f"Integration tests (`tests/integration/`) | {inv.integration_tests} |"
+    )
+
+    sec = res.security_baselines
+    print(f"\n### 2. Security Baselines: `{'PASS' if sec.ok else 'FAIL'}`")
+    print("| Baseline Check | Status | Detail |")
+    print("| :--- | :--- | :--- |")
+    for check in sec.checks:
+        print(
+            f"| {_escape_cell(check.name)} | **{'PASS' if check.ok else 'FAIL'}** | "
+            f"{_escape_cell(check.detail)} |"
+        )
+
+    hyg = res.hygiene
+    hyg_label = "PASS" if hyg.ok else "FAIL"
+    print(f"\n### 3. Static Hygiene Scan: `{hyg_label}` ({len(hyg.issues)} issue(s))")
+    for issue in hyg.issues[:25]:
+        print(f"- {issue}")
+    if len(hyg.issues) > 25:
+        print(f"- ... ({len(hyg.issues) - 25} more hygiene issue(s) omitted)")
+
+    print("\n### 4. Advisory Smell Signals (Non-blocking — triage in Step 2)")
+    print("| Signal | Count | Sample Locations (<= 5) |")
+    print("| :--- | ---: | :--- |")
+    for label, bucket in (
+        ("`TODO`/`FIXME`/`HACK`/`XXX`", res.advisories.todo_fixme),
+        ("Silent `except` (`pass`/`...`/`return None`)", res.advisories.silent_except),
+        ("`# type: ignore` (runtime)", res.advisories.type_ignore),
+        ("`# noqa` (runtime)", res.advisories.noqa),
+    ):
+        sample_text = ", ".join(f"`{s}`" for s in bucket.samples) if bucket.samples else "-"
+        print(f"| {label} | {bucket.count} | {sample_text} |")
 
 
 def _tail_lines(text: str, count: int = 35) -> str:
@@ -959,20 +2041,30 @@ def summarize_pytest_output(output: str) -> str:
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="CodeSight-AI .ai-workflow v4.0 verification & board CLI."
+        description="CodeSight-AI .ai-workflow v4.0 verification, audit & board CLI."
     )
     parser.add_argument(
         "subcommand",
         nargs="?",
         default="check",
-        choices=("check", "diff", "scope", "board"),
+        choices=("check", "diff", "scope", "board", "audit-scan", "audit-board"),
         help="Subcommand to execute (default: check)",
     )
     parser.add_argument("--ticket", default=None, help="Jira key, e.g. CA-18")
     parser.add_argument(
+        "--scope",
+        default="all",
+        help="Audit scope for audit-scan (all|full|core|api|worker|rag|evals|infra|tests|docs)",
+    )
+    parser.add_argument(
         "--full-format",
         action="store_true",
         help="Run `uv run ruff format --check .` across entire repository",
+    )
+    parser.add_argument(
+        "--all-guards",
+        action="store_true",
+        help="Run all domain & KPI mechanical self-tests regardless of diff scope",
     )
     parser.add_argument(
         "--allow-main",
@@ -1030,12 +2122,45 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0
 
+    if args.subcommand == "audit-board":
+        _, branch_out, _ = _run_proc(["git", "branch", "--show-current"], repo_root)
+        current_branch = branch_out.strip()
+        audit_board = build_audit_board_from_disk(
+            repo_root=repo_root,
+            current_branch=current_branch,
+            write_to_disk=True,
+        )
+        print(
+            f"[ai-audit board] Synced .ai-workflow/AUDIT_BOARD.md — "
+            f"Active: {len(audit_board.active)}, Done: {len(audit_board.done)}."
+        )
+        for audit_row in audit_board.active:
+            print(
+                f"  - {audit_row.audit_id} [{audit_row.status}] ({audit_row.step}) "
+                f"scope={audit_row.scope} waves={audit_row.waves} -> {audit_row.next_gate}"
+            )
+        return 0
+
+    if args.subcommand == "audit-scan":
+        _, tracked_out, _ = _run_proc(["git", "ls-files"], repo_root)
+        tracked_files = [
+            normalize_slashes(unquote_git_path(ln)) for ln in tracked_out.splitlines() if ln.strip()
+        ]
+        scan_res = scan_repository_audit(
+            repo_root=repo_root,
+            tracked_files=tracked_files,
+            scope=args.scope,
+        )
+        print_audit_scan_report(scan_res)
+        return 0 if scan_res.ok else 1
+
     ctx = collect_working_tree_context(repo_root, ticket=args.ticket)
     print_diff_report(ctx)
 
     branch_ok = args.allow_main or ctx.branch_ok
     hygiene_ok = (
         ctx.workflow_ignored
+        and ctx.audit_runs_ignored
         and not ctx.whitespace_issues
         and not ctx.docker_issues
         and ctx.cleanliness.ok
@@ -1194,8 +2319,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
 
-    # 6. Domain Mechanical Validators
-    if ctx.scopes.touches_ast_rag:
+    # 6. Domain & KPI Mechanical Validators
+    if ctx.scopes.touches_ast_rag or args.all_guards:
         auditor = repo_root / ".agents/skills/zerocode-ast-rag/scripts/audit_qdrant_zerocode.py"
         if auditor.exists():
             rc_zc, out_zc, sec_zc = _run_proc(
@@ -1213,7 +2338,7 @@ def main(argv: list[str] | None = None) -> int:
             if rc_zc != 0:
                 failures.append(("Zero-Code Qdrant Guard", out_zc))
 
-    if ctx.scopes.touches_diff_agents:
+    if ctx.scopes.touches_diff_agents or args.all_guards:
         diff_guard = (
             repo_root
             / ".agents/skills/github-diff-suggestion-guard/scripts/validate_diff_and_payload.py"
@@ -1233,6 +2358,24 @@ def main(argv: list[str] | None = None) -> int:
             )
             if rc_dg != 0:
                 failures.append(("Diff & HTTP-422 Guard", out_dg))
+
+    if ctx.scopes.touches_scoring_radar_evals or args.all_guards:
+        kpi_guard = repo_root / ".agents/skills/codesight-kpi-benchmark/scripts/check_kpi_gates.py"
+        if kpi_guard.exists():
+            rc_kpi, out_kpi, sec_kpi = _run_proc(
+                [sys.executable, str(kpi_guard), "--self-test"],
+                repo_root,
+            )
+            gates.append(
+                GateRecord(
+                    name="KPI Gate Guard",
+                    command="check_kpi_gates.py --self-test",
+                    status="PASS" if rc_kpi == 0 else "FAIL",
+                    detail=f"{sec_kpi:.1f}s",
+                )
+            )
+            if rc_kpi != 0:
+                failures.append(("KPI Gate Guard", out_kpi))
 
     # 7. Pre-Close Audit (when --preclose passed)
     if args.preclose:

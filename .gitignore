@@ -30,6 +30,9 @@ coverage.xml
 .ai-workflow/BOARD.md
 .ai-workflow/tasks/*
 !.ai-workflow/tasks/.gitkeep
+.ai-workflow/AUDIT_BOARD.md
+.ai-workflow/audit/runs/*
+!.ai-workflow/audit/runs/.gitkeep
 .DS_Store
 Thumbs.db
 graphify-out/
