@@ -6,9 +6,9 @@ import sys
 
 import structlog
 import typer
-from rich.console import Console
 
 from codesight import __version__
+from codesight.cli._console import build_cli_console
 from codesight.cli.commands.index import index_command
 from codesight.cli.commands.review import review_command
 from codesight.core.config import get_settings
@@ -42,7 +42,7 @@ def main(
 def version() -> None:
     """Display CodeSight-AI version and configured host port endpoints."""
     settings = get_settings()
-    console = Console(file=sys.stdout, soft_wrap=True)
+    console = build_cli_console(soft_wrap=True)
     console.print(
         f"[bold cyan]CodeSight-AI[/bold cyan] v{__version__} "
         f"(API :{settings.api_port} | Postgres :{settings.postgres_port} "
