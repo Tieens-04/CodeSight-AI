@@ -33,7 +33,7 @@ from celery.signals import (
 from pydantic import BaseModel, Field, StrictInt, ValidationError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from codesight.agents.llm_factory import LLMFactory
+from codesight.agents.llm_factory import LLMFactory, bind_pr_sla_deadline
 from codesight.config_reader.repo_config import RepoConfigLoader
 from codesight.core.config import Settings, get_settings
 from codesight.core.logging import (
@@ -60,7 +60,7 @@ from codesight.worker.lifecycle import (
     execute_pr_review_lifecycle as _execute_pr_review_lifecycle_impl,
 )
 from codesight.worker.pr_review_runner import Sprint3PRReviewRunner, Week1PRReviewRunner
-from codesight.worker.supersede_lock import AsyncSupersedeLock
+from codesight.worker.supersede_lock import AsyncSupersedeLock, PRSupersededError
 from codesight.worker.supersede_lock import (
     is_pr_event_superseded as _is_pr_superseded_impl,
 )
@@ -77,6 +77,7 @@ RETRY_BASE_SECONDS: Final[float] = 2.0
 RETRY_CAP_SECONDS: Final[float] = 30.0
 TASK_SOFT_TIME_LIMIT_SECONDS: Final[int] = 60
 TASK_HARD_TIME_LIMIT_SECONDS: Final[int] = 90
+_QDRANT_EXISTS_TIMEOUT_SECONDS: Final[float] = 1.5
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -368,6 +369,8 @@ class _WorkerAsyncRuntime:
         self._embedder_key_hash: str | None = None
         self._auth_provider: GitHubAuthProvider | None = None
         self._auth_key: tuple[str, str, str, str] | None = None
+        self._llm_factory: LLMFactory | None = None
+        self._llm_key: tuple[str, str, str, int, str] | None = None
 
     def _reset_fields(self) -> None:
         self._pid = None
@@ -386,6 +389,8 @@ class _WorkerAsyncRuntime:
         self._embedder_key_hash = None
         self._auth_provider = None
         self._auth_key = None
+        self._llm_factory = None
+        self._llm_key = None
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._state_lock:
@@ -569,6 +574,36 @@ class _WorkerAsyncRuntime:
                 self._embedder_key_hash = key_hash
             return self._embedder
 
+    async def _ensure_llm_factory(self, settings: Settings) -> LLMFactory:
+        if self._pool_lock is None:
+            self._pool_lock = asyncio.Lock()
+
+        async with self._pool_lock:
+            if settings.llm_provider == "gemini":
+                secret = settings.gemini_api_key
+            elif settings.llm_provider == "openai":
+                secret = settings.openai_api_key
+            else:
+                secret = settings.anthropic_api_key
+            raw_key = secret.get_secret_value().strip() if secret is not None else ""
+            key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+            llm_key = (
+                settings.llm_provider,
+                settings.auditor_model,
+                settings.critic_model,
+                settings.llm_max_concurrency,
+                key_hash,
+            )
+            if self._llm_factory is None or self._llm_key != llm_key:
+                if self._llm_factory is not None:
+                    try:
+                        await self._llm_factory.aclose()
+                    except Exception:
+                        pass
+                self._llm_factory = LLMFactory(settings=settings)
+                self._llm_key = llm_key
+            return self._llm_factory
+
     async def _ensure_rag_pools(
         self, settings: Settings
     ) -> tuple[QdrantZeroCodeStore, GeminiEmbedder]:
@@ -581,7 +616,11 @@ class _WorkerAsyncRuntime:
     ) -> tuple[QdrantZeroCodeStore | None, GeminiEmbedder | None]:
         """Resolve Qdrant store independently of GEMINI_API_KEY and return None when unindexed."""
         store = await self._ensure_qdrant_store(settings)
-        if not await store.client.collection_exists(settings.qdrant_collection_name):
+        exists = await asyncio.wait_for(
+            store.client.collection_exists(settings.qdrant_collection_name),
+            timeout=_QDRANT_EXISTS_TIMEOUT_SECONDS,
+        )
+        if not exists:
             return None, None
         embedder = (
             await self._ensure_gemini_embedder(settings) if settings.has_gemini_api_key else None
@@ -589,6 +628,13 @@ class _WorkerAsyncRuntime:
         return store, embedder
 
     async def _aclose_pools(self) -> None:
+        if self._llm_factory is not None:
+            try:
+                await self._llm_factory.aclose()
+            except Exception:
+                pass
+            self._llm_factory = None
+            self._llm_key = None
         if self._embedder is not None:
             try:
                 await self._embedder.aclose()
@@ -742,38 +788,89 @@ class _WorkerAsyncRuntime:
             repo_full_name = payload.get("repo_full_name")
             has_repo_slug = isinstance(repo_full_name, str) and bool(repo_full_name.strip())
             if coords is not None and has_repo_slug and has_github_credentials(active_settings):
+                repo_id, pr_number, head_sha = coords
+                raw_delivery = payload.get("delivery_id")
+                delivery_id = (
+                    raw_delivery.strip()
+                    if isinstance(raw_delivery, str) and raw_delivery.strip()
+                    else None
+                )
+                active_trace_id = get_trace_id() or delivery_id or "-"
+
                 http_client, redis_client, session_factory = await self._ensure_pools(
                     active_settings
                 )
+                if session_factory is not None and delivery_id:
+                    try:
+                        async with session_factory() as idemp_session:
+                            evt_status = await idemp_session.scalar(
+                                sa.select(WebhookEvent.status).where(
+                                    WebhookEvent.delivery_id == delivery_id
+                                )
+                            )
+                        if evt_status == "processed":
+                            logger.info(
+                                "worker_pr_delivery_already_processed",
+                                trace_id=active_trace_id,
+                                repo=repo_full_name,
+                                pr_number=pr_number,
+                                head_sha=head_sha,
+                            )
+                            return {"status": "completed", "trace_id": active_trace_id}
+                    except Exception as exc:
+                        logger.warning(
+                            "worker_delivery_idempotency_check_failed",
+                            trace_id=active_trace_id,
+                            error_type=type(exc).__name__,
+                        )
+
+                entry_superseded = False
+                if redis_client is not None:
+                    try:
+                        await AsyncSupersedeLock(redis_client).ensure_active(
+                            repo_id,
+                            pr_number,
+                            head_sha,
+                            stage="entry",
+                        )
+                    except PRSupersededError:
+                        entry_superseded = True
+
                 auth_provider = await self._ensure_auth_provider(
                     active_settings,
                     http_client=http_client,
                     redis_client=redis_client,
                 )
-                store: QdrantZeroCodeStore | None = None
-                embedder: GeminiEmbedder | None = None
-                rag_degraded = False
-                try:
-                    store, embedder = await self._ensure_pr_rag_pools(active_settings)
-                except Exception as rag_exc:
-                    rag_degraded = True
-                    logger.warning(
-                        "worker_pr_rag_pools_degraded",
-                        trace_id=get_trace_id() or "-",
-                        error_type=type(rag_exc).__name__,
+                with bind_pr_sla_deadline(active_settings.pr_review_sla_budget_seconds):
+                    store: QdrantZeroCodeStore | None = None
+                    embedder: GeminiEmbedder | None = None
+                    rag_degraded = False
+                    llm_factory: LLMFactory | None = None
+                    if not entry_superseded:
+                        try:
+                            store, embedder = await self._ensure_pr_rag_pools(active_settings)
+                        except Exception as rag_exc:
+                            rag_degraded = True
+                            logger.warning(
+                                "worker_pr_rag_pools_degraded",
+                                trace_id=get_trace_id() or "-",
+                                error_type=type(rag_exc).__name__,
+                            )
+                        if active_settings.has_active_llm_api_key:
+                            llm_factory = await self._ensure_llm_factory(active_settings)
+                    return await run_pr_webhook_task(
+                        payload,
+                        settings=active_settings,
+                        http_client=http_client,
+                        session_factory=session_factory,
+                        redis_client=redis_client,
+                        qdrant_store=store,
+                        embedder=embedder,
+                        rag_degraded=rag_degraded,
+                        llm_factory=llm_factory,
+                        auth_provider=auth_provider,
+                        is_final_attempt=is_final_attempt,
                     )
-                return await run_pr_webhook_task(
-                    payload,
-                    settings=active_settings,
-                    http_client=http_client,
-                    session_factory=session_factory,
-                    redis_client=redis_client,
-                    qdrant_store=store,
-                    embedder=embedder,
-                    rag_degraded=rag_degraded,
-                    auth_provider=auth_provider,
-                    is_final_attempt=is_final_attempt,
-                )
             return await run_pr_webhook_task(
                 payload,
                 settings=active_settings,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,27 +14,59 @@ import redis.exceptions
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from codesight.agents.prompts import (
+    CRITIC_PROMPT_VERSION,
+    PERF_ARCH_PROMPT_VERSION,
+    SECURITY_PROMPT_VERSION,
+)
 from codesight.agents.schemas import VerifiedFinding
+from codesight.core.config import Settings
 from codesight.diff.file_filter import estimate_tokens, normalize_diff_path
 from codesight.diff.models import FilterMetrics, ParsedFileDiff, ParsedPullRequestDiff
+from codesight.vcs._http import is_full_blob_sha as is_full_blob_sha
 
 if TYPE_CHECKING:
     from codesight.rag.token_packer import TokenBudgetMetrics
 
 DEFAULT_SHA_CACHE_TTL_SECONDS: Final[int] = 604_800  # 7 days
 SHA_CACHE_KEY_PREFIX: Final[str] = "file_review"
-_FULL_BLOB_SHA_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 
 type SHACacheContextMode = Literal["rag", "ast_only"]
 
 logger = structlog.get_logger("codesight.worker.sha_cache")
 
 
-def is_full_blob_sha(raw: str | None) -> bool:
-    """Return True if `raw` is a full 40-hex SHA-1 or 64-hex SHA-256 Git blob SHA."""
-    if not isinstance(raw, str):
-        return False
-    return _FULL_BLOB_SHA_RE.fullmatch(raw.strip()) is not None
+def compute_review_profile_hash(
+    settings: Settings,
+    *,
+    security_prompt_version: str | None = None,
+    perf_arch_prompt_version: str | None = None,
+    critic_prompt_version: str | None = None,
+) -> str:
+    """Hash LLM settings and prompt versions affecting review output (16-char hex)."""
+    sec_ver = (
+        security_prompt_version if security_prompt_version is not None else SECURITY_PROMPT_VERSION
+    )
+    perf_ver = (
+        perf_arch_prompt_version
+        if perf_arch_prompt_version is not None
+        else PERF_ARCH_PROMPT_VERSION
+    )
+    critic_ver = (
+        critic_prompt_version if critic_prompt_version is not None else CRITIC_PROMPT_VERSION
+    )
+    seed = "\0".join(
+        (
+            settings.llm_provider.strip().lower(),
+            settings.auditor_model.strip(),
+            settings.critic_model.strip(),
+            f"{round(float(settings.critic_min_confidence), 6):.6f}",
+            sec_ver.strip(),
+            perf_ver.strip(),
+            critic_ver.strip(),
+        )
+    )
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
 
 def compute_patch_fingerprint(parsed_file: ParsedFileDiff) -> str:
@@ -62,6 +93,13 @@ def _validate_key_segment(raw: str, *, name: str) -> str:
     return cleaned
 
 
+def _normalize_profile_hash(review_profile_hash: str | None) -> str | None:
+    if not isinstance(review_profile_hash, str):
+        return None
+    cleaned = review_profile_hash.strip().lower()
+    return cleaned or None
+
+
 def build_sha_cache_key(
     repo_id: str,
     blob_sha: str,
@@ -70,21 +108,29 @@ def build_sha_cache_key(
     file_path: str | None = None,
     patch_fingerprint: str | None = None,
     context_mode: SHACacheContextMode = "ast_only",
+    review_profile_hash: str | None = None,
 ) -> str:
     """Build deterministic Redis SHA cache key scoped by repo, blob, config, and context mode."""
     clean_repo = _validate_key_segment(repo_id, name="repo_id")
     clean_sha = _validate_key_segment(blob_sha, name="blob_sha").lower()
     clean_cfg = _validate_key_segment(config_hash, name="config_hash").lower()
+    clean_profile = _normalize_profile_hash(review_profile_hash)
     base = f"{SHA_CACHE_KEY_PREFIX}:{clean_repo}:{clean_sha}:{clean_cfg}"
-    if file_path is None and patch_fingerprint is None and context_mode == "ast_only":
+    if (
+        file_path is None
+        and patch_fingerprint is None
+        and context_mode == "ast_only"
+        and clean_profile is None
+    ):
         return base
     norm_path = normalize_diff_path(file_path or "").rstrip("/")
     clean_fp = (patch_fingerprint or "").strip().lower()
-    scope_seed = (
-        f"{norm_path}\0{clean_fp}"
-        if context_mode == "ast_only"
-        else f"{norm_path}\0{clean_fp}\0{context_mode}"
-    )
+    if clean_profile is not None:
+        scope_seed = f"{norm_path}\0{clean_fp}\0{context_mode}\0{clean_profile}"
+    elif context_mode == "ast_only":
+        scope_seed = f"{norm_path}\0{clean_fp}"
+    else:
+        scope_seed = f"{norm_path}\0{clean_fp}\0{context_mode}"
     scope_digest = hashlib.sha256(scope_seed.encode()).hexdigest()[:16]
     return f"{base}:{scope_digest}"
 
@@ -99,6 +145,7 @@ class CachedFileReview(BaseModel):
     config_hash: str = Field(min_length=1)
     patch_fingerprint: str | None = None
     context_mode: SHACacheContextMode = "ast_only"
+    review_profile_hash: str | None = None
     findings: tuple[VerifiedFinding, ...] = ()
     net_delta_cc: int = 0
     high_cc_count: int = Field(default=0, ge=0)
@@ -176,12 +223,14 @@ class RedisBlobSHACache:
         config_hash: str,
         files: Sequence[ParsedFileDiff],
         context_mode: SHACacheContextMode = "ast_only",
+        review_profile_hash: str | None = None,
     ) -> SHACacheLookupResult:
         """Fetch cached file reviews in a single Redis MGET round-trip (< 10ms typical)."""
         started = time.perf_counter()
         if not files:
             return SHACacheLookupResult(hits={}, misses=(), elapsed_ms=0.0)
 
+        clean_profile = _normalize_profile_hash(review_profile_hash)
         lookup_targets: list[tuple[int, ParsedFileDiff, str]] = []
         for idx, pf in enumerate(files):
             if (
@@ -200,6 +249,7 @@ class RedisBlobSHACache:
                     file_path=pf.file_path,
                     patch_fingerprint=compute_patch_fingerprint(pf),
                     context_mode=context_mode,
+                    review_profile_hash=clean_profile,
                 )
             except ValueError:
                 continue
@@ -247,10 +297,12 @@ class RedisBlobSHACache:
                 continue
 
             expected_sha = (pf.blob_sha or "").strip().lower()
+            entry_profile = _normalize_profile_hash(entry.review_profile_hash)
             if (
                 entry.blob_sha.strip().lower() != expected_sha
                 or entry.config_hash.lower() != config_hash.strip().lower()
                 or entry.context_mode != context_mode
+                or entry_profile != clean_profile
             ):
                 continue
             if entry.patch_fingerprint is not None and (
@@ -297,21 +349,29 @@ class RedisBlobSHACache:
         config_hash: str,
         entries: Sequence[CachedFileReview],
         context_mode: SHACacheContextMode | None = None,
+        review_profile_hash: str | None = None,
     ) -> int:
         """Persist file-level review caches via a single Redis pipeline SETEX batch."""
         if not entries:
             return 0
 
+        clean_profile = _normalize_profile_hash(review_profile_hash)
         pairs: list[tuple[str, str]] = []
         for entry in entries:
             if not is_full_blob_sha(entry.blob_sha):
                 continue
             effective_mode = context_mode if context_mode is not None else entry.context_mode
-            stored_entry = (
-                entry
-                if entry.context_mode == effective_mode
-                else entry.model_copy(update={"context_mode": effective_mode})
+            effective_profile = (
+                clean_profile
+                if clean_profile is not None
+                else _normalize_profile_hash(entry.review_profile_hash)
             )
+            updates: dict[str, Any] = {}
+            if entry.context_mode != effective_mode:
+                updates["context_mode"] = effective_mode
+            if entry.review_profile_hash != effective_profile:
+                updates["review_profile_hash"] = effective_profile
+            stored_entry = entry.model_copy(update=updates) if updates else entry
             try:
                 key = build_sha_cache_key(
                     repo_id,
@@ -320,6 +380,7 @@ class RedisBlobSHACache:
                     file_path=stored_entry.file_path,
                     patch_fingerprint=stored_entry.patch_fingerprint,
                     context_mode=effective_mode,
+                    review_profile_hash=effective_profile,
                 )
             except ValueError:
                 continue
