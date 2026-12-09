@@ -1677,6 +1677,7 @@ async def _fetch_langfuse_trace_with_retry(
         "(set CODESIGHT_RUN_LIVE_M3_EVAL=1 with GEMINI_API_KEY and LANGFUSE_* keys)."
     ),
 )
+@pytest.mark.live
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_week3_m3_opt_in_live_gemini_10_prs_rpm_paced_and_langfuse_cloud(
