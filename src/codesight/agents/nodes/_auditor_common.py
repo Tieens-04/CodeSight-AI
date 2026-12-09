@@ -76,17 +76,39 @@ _SECRET_ASSIGN_CAPTURE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _SECRET_VALUE_REGEXES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     (
-        re.compile(r"-----BEGIN [A-Z0-9 ]*KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*KEY-----|$)"),
+        re.compile(
+            r"-----BEGIN [A-Z0-9 _-]*KEY-----[\s\S]*?(?:-----END [A-Z0-9 _-]*KEY-----|$)",
+            re.IGNORECASE,
+        ),
         _REDACTED,
     ),
+    (re.compile(r"BEGIN\s+[^\n]*PRIVATE\s+KEY", re.IGNORECASE), _REDACTED),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"), _REDACTED),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), _REDACTED),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b"), _REDACTED),
-    (re.compile(r"\b(?:sk|rk)-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b"), _REDACTED),
+    (re.compile(r"[ps]k-lf-[^\s\"'&]+", re.IGNORECASE), _REDACTED),
+    (re.compile(r"\b(?:sk|rk)-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}\b"), _REDACTED),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), _REDACTED),
     (re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"), _REDACTED),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), _REDACTED),
     (re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/-]{8,}=*"), rf"\1{_REDACTED}"),
+    (re.compile(r"(\bBasic\s+)[A-Za-z0-9+/]{8,}={0,2}", re.IGNORECASE), rf"\1{_REDACTED}"),
+    (
+        re.compile(
+            r"(postgres(?:ql)?(?:\+\w+)?|rediss?|https?)://([^:\s/@]*):"
+            r"(?!(?:\[REDACTED\]|\*\*\*REDACTED\*\*\*)@)([^@\s/]+)@",
+            re.IGNORECASE,
+        ),
+        rf"\1://\2:{_REDACTED}@",
+    ),
+    (
+        re.compile(
+            r"([?&](?:api_key|token|access_token|secret|password|key)=)"
+            r"(?!(?:\[REDACTED\]|\*\*\*REDACTED\*\*\*)(?:[&\s\"']|$))([^&\s\"']+)",
+            re.IGNORECASE,
+        ),
+        rf"\1{_REDACTED}",
+    ),
 )
 _NON_GROUNDING_TOKENS: Final[frozenset[str]] = frozenset(
     {
@@ -424,6 +446,43 @@ def is_evidence_grounded(
     return False
 
 
+def is_evidence_grounded_with_redaction(
+    evidence: str,
+    *,
+    anchored_lines: Sequence[str],
+    start_line: int = 1,
+    end_line: int = 1,
+    reference_context_text: str = "",
+    secret_literals: Sequence[str] = (),
+) -> bool:
+    """Verify grounding against raw lines, or masked lines when evidence contains ***REDACTED***."""
+    if is_evidence_grounded(
+        evidence,
+        anchored_lines=anchored_lines,
+        start_line=start_line,
+        end_line=end_line,
+        reference_context_text=reference_context_text,
+    ):
+        return True
+    if _REDACTED not in evidence:
+        return False
+    masked_anchored = [
+        mask_sensitive_values(ln, extra_literals=secret_literals) for ln in anchored_lines
+    ]
+    masked_ref = (
+        mask_sensitive_values(reference_context_text, extra_literals=secret_literals)
+        if reference_context_text
+        else ""
+    )
+    return is_evidence_grounded(
+        evidence,
+        anchored_lines=masked_anchored,
+        start_line=start_line,
+        end_line=end_line,
+        reference_context_text=masked_ref,
+    )
+
+
 def _strip_outer_code_fence(code: str) -> str:
     normalized = code.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
@@ -721,12 +780,13 @@ def validate_auditor_findings(
             file_contents=file_contents,
             deleted_lines=deleted_lines if include_deleted_in_caller_link else (),
         )
-        if not is_evidence_grounded(
+        if not is_evidence_grounded_with_redaction(
             item.evidence,
             anchored_lines=anchored_lines,
             start_line=start_line,
             end_line=end_line,
             reference_context_text=file_ref_context,
+            secret_literals=batch_secret_literals,
         ):
             ungrounded_count += 1
             dropped_count += 1
