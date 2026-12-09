@@ -38,6 +38,7 @@ from codesight.worker.sha_cache import (
     build_sha_cache_key,
     compute_combined_tokens_saved_pct,
     compute_patch_fingerprint,
+    compute_review_profile_hash,
 )
 
 
@@ -255,6 +256,7 @@ async def test_15_file_pr_second_commit_hits_sha_cache_and_saves_tokens() -> Non
         repo_id="repo-101",
         config_hash=repo_config.config_hash,
         files=diff_v2.files,
+        review_profile_hash=compute_review_profile_hash(settings),
     )
     assert fake_redis.mget_calls == 1
     assert lookup_v2.hit_count == 14
@@ -655,9 +657,11 @@ async def test_sha_cache_short_sha_guard_token_units_fingerprint_and_exclusions(
 
     pub_redis = _FakeAsyncRedis()
     pub_cache = RedisBlobSHACache(pub_redis)  # type: ignore[arg-type]
+    profile_hash = compute_review_profile_hash(settings)
     await pub_cache.set_many(
         repo_id="repo-1",
         config_hash=RepoConfig().config_hash,
+        review_profile_hash=profile_hash,
         entries=[
             CachedFileReview(
                 file_path="src/fp.py",
@@ -926,6 +930,7 @@ async def test_sha_cache_isolates_rag_vs_ast_only_and_blocks_degraded_writes() -
         config_hash=RepoConfig().config_hash,
         files=parsed_diff.files,
         context_mode="rag",
+        review_profile_hash=compute_review_profile_hash(settings),
     )
     assert rag_lookup.hit_count == 0
 
@@ -1006,3 +1011,153 @@ async def test_sha_cache_isolates_rag_vs_ast_only_and_blocks_degraded_writes() -
         )
         == expected_pct
     )
+
+
+@pytest.mark.asyncio
+async def test_sha_cache_invalidates_on_review_profile_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[A01-19] Provider, models, critic_min_confidence & prompts scope SHA cache keys."""
+    from codesight.worker import sha_cache as sha_cache_mod
+
+    base_settings = Settings(
+        _env_file=None,
+        llm_provider="gemini",
+        auditor_model="gemini-2.5-flash",
+        critic_model="gemini-2.5-flash",
+        critic_min_confidence=0.90,
+        gemini_api_key=SecretStr("fake-gemini-key"),
+    )
+    base_profile = sha_cache_mod.compute_review_profile_hash(base_settings)
+    assert len(base_profile) == 16
+
+    changed_provider = Settings(
+        _env_file=None,
+        llm_provider="openai",
+        auditor_model="gpt-4o-mini",
+        critic_model="gpt-4o-mini",
+        critic_min_confidence=0.90,
+        openai_api_key=SecretStr("fake-openai-key"),
+    )
+    changed_auditor = base_settings.model_copy(update={"auditor_model": "gemini-2.5-pro"})
+    changed_critic = base_settings.model_copy(update={"critic_model": "gemini-2.5-pro"})
+    changed_conf = base_settings.model_copy(update={"critic_min_confidence": 0.80})
+
+    profiles = {
+        base_profile,
+        sha_cache_mod.compute_review_profile_hash(changed_provider),
+        sha_cache_mod.compute_review_profile_hash(changed_auditor),
+        sha_cache_mod.compute_review_profile_hash(changed_critic),
+        sha_cache_mod.compute_review_profile_hash(changed_conf),
+        sha_cache_mod.compute_review_profile_hash(base_settings, security_prompt_version="v99"),
+        sha_cache_mod.compute_review_profile_hash(base_settings, perf_arch_prompt_version="v99"),
+        sha_cache_mod.compute_review_profile_hash(base_settings, critic_prompt_version="v99"),
+    }
+    assert len(profiles) == 8
+
+    # Prefix file_review:{repo_id}:{blob_sha}:{config_hash}: stays intact and legacy None works
+    sha = "a" * 40
+    cfg_hash = RepoConfig().config_hash
+    legacy_key = build_sha_cache_key(
+        "repo-p", sha, cfg_hash, file_path="src/app.py", patch_fingerprint="fp1"
+    )
+    scoped_keys = {
+        build_sha_cache_key(
+            "repo-p",
+            sha,
+            cfg_hash,
+            file_path="src/app.py",
+            patch_fingerprint="fp1",
+            review_profile_hash=prof,
+        )
+        for prof in profiles
+    }
+    assert len(scoped_keys) == 8
+    assert legacy_key not in scoped_keys
+    assert all(k.startswith(f"file_review:repo-p:{sha}:{cfg_hash}:") for k in scoped_keys)
+
+    # Monkeypatching module prompt version changes computed profile hash
+    monkeypatch.setattr(sha_cache_mod, "CRITIC_PROMPT_VERSION", "v999-test")
+    assert sha_cache_mod.compute_review_profile_hash(base_settings) != base_profile
+    monkeypatch.undo()
+
+    # execute_ai_pr_review caches at 0.90/flash, hits at 0.90/flash, misses at 0.80 and pro
+    source = "def check(x: str) -> str:\n    return x\n"
+    parsed_diff = SmartDiffParser().parse_patch_entries(
+        [
+            PatchFileEntry(
+                filename="src/file_00.py",
+                status="modified",
+                blob_sha="b" * 40,
+                patch=(
+                    "@@ -1,2 +1,2 @@\n def check(x: str) -> str:\n-    return ''\n+    return x\n"
+                ),
+            )
+        ]
+    )
+    redis_client = _FakeAsyncRedis()
+    sha_cache = RedisBlobSHACache(redis_client)  # type: ignore[arg-type]
+
+    res1 = await execute_ai_pr_review(
+        repo_full_name="acme/profile",
+        repo_id="repo-prof",
+        pr_number=1,
+        head_sha="1" * 40,
+        parsed_diff=parsed_diff,
+        repo_config=RepoConfig(),
+        settings=base_settings,
+        trace_id="t-prof-1",
+        llm_factory=_CountingFakeLLMFactory(base_settings),
+        sha_cache=sha_cache,
+        in_memory_after_sources={"src/file_00.py": source},
+    )
+    assert res1.cache_hits == 0
+    assert res1.cache_misses == 1
+    assert len(redis_client.store) == 1
+
+    res_same = await execute_ai_pr_review(
+        repo_full_name="acme/profile",
+        repo_id="repo-prof",
+        pr_number=1,
+        head_sha="1" * 40,
+        parsed_diff=parsed_diff,
+        repo_config=RepoConfig(),
+        settings=base_settings,
+        trace_id="t-prof-same",
+        llm_factory=_CountingFakeLLMFactory(base_settings),
+        sha_cache=sha_cache,
+        in_memory_after_sources={"src/file_00.py": source},
+    )
+    assert res_same.cache_hits == 1
+
+    res_conf = await execute_ai_pr_review(
+        repo_full_name="acme/profile",
+        repo_id="repo-prof",
+        pr_number=1,
+        head_sha="1" * 40,
+        parsed_diff=parsed_diff,
+        repo_config=RepoConfig(),
+        settings=changed_conf,
+        trace_id="t-prof-conf",
+        llm_factory=_CountingFakeLLMFactory(changed_conf),
+        sha_cache=sha_cache,
+        in_memory_after_sources={"src/file_00.py": source},
+    )
+    assert res_conf.cache_hits == 0
+    assert res_conf.cache_misses == 1
+
+    res_pro = await execute_ai_pr_review(
+        repo_full_name="acme/profile",
+        repo_id="repo-prof",
+        pr_number=1,
+        head_sha="1" * 40,
+        parsed_diff=parsed_diff,
+        repo_config=RepoConfig(),
+        settings=changed_auditor,
+        trace_id="t-prof-pro",
+        llm_factory=_CountingFakeLLMFactory(changed_auditor),
+        sha_cache=sha_cache,
+        in_memory_after_sources={"src/file_00.py": source},
+    )
+    assert res_pro.cache_hits == 0
+    assert res_pro.cache_misses == 1

@@ -1118,3 +1118,162 @@ async def test_webhook_stale_received_reclaim_null_repo_id_and_concurrent_upsert
             assert fast_evt.status == "processed"
     finally:
         await engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_concurrent_pr_review_completion_and_monotonic_webhook_processed_guard(
+    isolated_postgres_dsn: str,
+) -> None:
+    """[A01-20/A01-21] Live Postgres serializes PRReview completion & keeps processed monotonic."""
+    import asyncio
+
+    from codesight.db.models import PRReview
+    from codesight.worker.ai_review_pipeline import persist_pr_review_result
+    from codesight.worker.pr_review_runner import Week1PRReviewRunner
+    from codesight.worker.tasks.indexing_tasks import _persist_webhook_event_status
+
+    engine = create_async_engine(isolated_postgres_dsn)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = create_session_factory(engine)
+
+    try:
+        async with session_factory() as seed_session:
+            repo = Repository(
+                github_repo_id=424242,
+                full_name="acme/concurrent-db",
+                default_branch="main",
+            )
+            seed_session.add(repo)
+            seed_session.add_all(
+                [
+                    WebhookEvent(
+                        delivery_id="deliv-guard-ai",
+                        event_type="pull_request",
+                        action="opened",
+                        status="processed",
+                    ),
+                    WebhookEvent(
+                        delivery_id="deliv-guard-w1",
+                        event_type="pull_request",
+                        action="opened",
+                        status="processed",
+                    ),
+                    WebhookEvent(
+                        delivery_id="deliv-guard-push",
+                        event_type="push",
+                        action=None,
+                        status="processed",
+                    ),
+                ]
+            )
+            await seed_session.commit()
+            repo_uuid = repo.id
+
+        # 1. Concurrent persist_pr_review_result completions keep 1 completed + 1 superseded
+        barrier = asyncio.Barrier(2)
+
+        class _SynchronizedSessionFactory:
+            def __call__(self) -> Any:
+                ctx = session_factory()
+
+                class _WrappedCtx:
+                    async def __aenter__(self) -> Any:
+                        sess = await ctx.__aenter__()
+                        orig_scalar = sess.scalar
+
+                        async def _barrier_scalar(*args: Any, **kwargs: Any) -> Any:
+                            res = await orig_scalar(*args, **kwargs)
+                            await asyncio.wait_for(barrier.wait(), timeout=5.0)
+                            return res
+
+                        sess.scalar = _barrier_scalar  # type: ignore[method-assign]
+                        return sess
+
+                    async def __aexit__(self, *args: object) -> Any:
+                        return await ctx.__aexit__(*args)
+
+                return _WrappedCtx()
+
+        sync_factory: Any = _SynchronizedSessionFactory()
+        await asyncio.gather(
+            persist_pr_review_result(
+                sync_factory,
+                repo_full_name="acme/concurrent-db",
+                pr_number=42,
+                head_sha="1" * 40,
+                repo_id=str(repo_uuid),
+                review_status="completed",
+                trace_id="race-1",
+            ),
+            persist_pr_review_result(
+                sync_factory,
+                repo_full_name="acme/concurrent-db",
+                pr_number=42,
+                head_sha="2" * 40,
+                repo_id=str(repo_uuid),
+                review_status="completed",
+                trace_id="race-2",
+            ),
+        )
+
+        async with session_factory() as check_session:
+            reviews = list(
+                (
+                    await check_session.execute(
+                        sa.select(PRReview).where(
+                            PRReview.repo_id == repo_uuid,
+                            PRReview.pr_number == 42,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert len(reviews) == 2
+        assert sum(r.status == "completed" for r in reviews) == 1
+        assert sum(r.status == "superseded" for r in reviews) == 1
+
+        # 2. All 3 worker DB writers never overwrite WebhookEvent 'processed' back to 'failed'
+        await persist_pr_review_result(
+            session_factory,
+            repo_full_name="acme/concurrent-db",
+            pr_number=43,
+            head_sha="3" * 40,
+            repo_id=str(repo_uuid),
+            delivery_id="deliv-guard-ai",
+            review_status="failed",
+            webhook_status="failed",
+            trace_id="guard-ai",
+        )
+        w1_runner = Week1PRReviewRunner(
+            settings=Settings(_env_file=None, github_token=SecretStr("ghp_test")),
+            session_factory=session_factory,
+        )
+        await w1_runner._record_audit(
+            delivery_id="deliv-guard-w1",
+            repo_id=str(repo_uuid),
+            pr_number=44,
+            head_sha="4" * 40,
+            review_status="failed",
+            webhook_status="failed",
+            info_count=0,
+            tokens_saved_pct=0.0,
+            latency_ms=5,
+            trace_id="guard-w1",
+        )
+        await _persist_webhook_event_status(
+            session_factory,
+            "deliv-guard-push",
+            webhook_status="failed",
+            trace_id="guard-push",
+        )
+
+        async with session_factory() as verify_session:
+            for did in ("deliv-guard-ai", "deliv-guard-w1", "deliv-guard-push"):
+                evt = await verify_session.get(WebhookEvent, did)
+                assert evt is not None
+                assert evt.status == "processed"
+    finally:
+        await engine.dispose()

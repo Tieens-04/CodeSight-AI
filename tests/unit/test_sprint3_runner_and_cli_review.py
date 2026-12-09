@@ -632,9 +632,17 @@ async def test_commit2_cached_suggestion_preserved_on_publish_and_truncated_batc
             explanation="Use subprocess.run safely.",
         ),
     )
+    from codesight.worker.sha_cache import compute_review_profile_hash
+
+    settings = Settings(
+        _env_file=None,
+        github_token=SecretStr("ghp_test"),
+        gemini_api_key=SecretStr("fake-gemini"),
+    )
     await sha_cache.set_many(
         repo_id="repo-1",
         config_hash=repo_cfg.config_hash,
+        review_profile_hash=compute_review_profile_hash(settings),
         entries=[
             CachedFileReview(
                 file_path="src/auth.py",
@@ -669,11 +677,6 @@ async def test_commit2_cached_suggestion_preserved_on_publish_and_truncated_batc
             return httpx.Response(200, json={"id": 601, "state": "COMMENTED"})
         return httpx.Response(404)
 
-    settings = Settings(
-        _env_file=None,
-        github_token=SecretStr("ghp_test"),
-        gemini_api_key=SecretStr("fake-gemini"),
-    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         auth = GitHubAuthProvider(settings, http_client=http_client)
         fetcher = GitHubBlobFetcher(auth, http_client=http_client)
@@ -1777,3 +1780,317 @@ async def test_worker_runtime_pr_rag_pools_provider_independent_and_degraded(
         assert captured_kwargs[0]["rag_degraded"] is True
     finally:
         runtime_degraded.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_execute_ai_pr_review_closes_owned_llm_factory_only_and_degrades_on_qdrant_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[A01-08/A01-09] Local LLMFactory closes in finally; hanging Qdrant degrades cleanly."""
+    import time
+
+    from codesight.worker import celery_app as celery_mod
+
+    settings = Settings(
+        _env_file=None,
+        github_token=SecretStr("ghp_test"),
+        gemini_api_key=SecretStr("fake-gemini"),
+    )
+    raw_diff = (
+        "diff --git a/src/app.py b/src/app.py\n"
+        f"index {'1' * 40}..{'a' * 40} 100644\n"
+        "--- a/src/app.py\n"
+        "+++ b/src/app.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def f():\n"
+        "-    return 1\n"
+        "+    return 2\n"
+    )
+    parsed_diff = SmartDiffParser().parse_diff(raw_diff)
+    sources = {"src/app.py": "def f():\n    return 2\n"}
+
+    owned_closed = 0
+    should_fail_graph = False
+
+    class _OwnedSpyFactory(LLMFactory):
+        def __init__(self, *, settings: Settings) -> None:
+            super().__init__(settings=settings, structured_invoker=self._invoke)
+
+        async def _invoke(self, *_args: Any, **_kwargs: Any) -> StructuredInvocationResult[Any]:
+            return StructuredInvocationResult(
+                parsed=LLMAuditorDraftOutput(findings=[]),
+                model_name="gemini-2.5-flash",
+                input_tokens=10,
+                output_tokens=5,
+                total_tokens=15,
+                estimated_cost_usd=0.0,
+                latency_ms=1.0,
+                attempts=1,
+            )
+
+        async def aclose(self) -> None:
+            nonlocal owned_closed
+            owned_closed += 1
+
+    async def _fake_graph(**kwargs: Any) -> PRReviewState:
+        _ = kwargs
+        if should_fail_graph:
+            raise RuntimeError("graph boom")
+        return PRReviewState(
+            pr_id="acme/app#1",
+            head_sha="a" * 40,
+            trace_id="t-close",
+            status="completed",
+        )
+
+    monkeypatch.setattr(pipeline_mod, "LLMFactory", _OwnedSpyFactory)
+    monkeypatch.setattr(pipeline_mod, "run_pr_review_graph", _fake_graph)
+
+    # 1a. Local LLMFactory (llm_factory=None) closes in finally on success
+    await pipeline_mod.execute_ai_pr_review(
+        repo_full_name="acme/app",
+        repo_id="repo-1",
+        pr_number=1,
+        head_sha="a" * 40,
+        parsed_diff=parsed_diff,
+        repo_config=RepoConfig(),
+        settings=settings,
+        trace_id="t-owned-ok",
+        in_memory_after_sources=sources,
+    )
+    assert owned_closed == 1
+
+    # 1b. Local LLMFactory closes in finally even when graph raises
+    should_fail_graph = True
+    with pytest.raises(RuntimeError, match="graph boom"):
+        await pipeline_mod.execute_ai_pr_review(
+            repo_full_name="acme/app",
+            repo_id="repo-1",
+            pr_number=1,
+            head_sha="a" * 40,
+            parsed_diff=parsed_diff,
+            repo_config=RepoConfig(),
+            settings=settings,
+            trace_id="t-owned-err",
+            in_memory_after_sources=sources,
+        )
+    assert owned_closed == 2
+
+    # 1c. Caller-supplied llm_factory is NOT closed by execute_ai_pr_review
+    should_fail_graph = False
+    injected_factory = _OwnedSpyFactory(settings=settings)
+    await pipeline_mod.execute_ai_pr_review(
+        repo_full_name="acme/app",
+        repo_id="repo-1",
+        pr_number=1,
+        head_sha="a" * 40,
+        parsed_diff=parsed_diff,
+        repo_config=RepoConfig(),
+        settings=settings,
+        trace_id="t-injected",
+        llm_factory=injected_factory,
+        in_memory_after_sources=sources,
+    )
+    assert owned_closed == 2
+
+    # 2. _ensure_pr_rag_pools times out hanging collection_exists in < 2.0s and degrades
+    class _HangingCollectionStore:
+        def __init__(self, *, settings: Settings) -> None:
+            _ = settings
+            self.client = SimpleNamespace(collection_exists=self._hang)
+
+        async def _hang(self, _name: str) -> bool:
+            await asyncio.sleep(5.0)
+            return True
+
+        async def aclose(self) -> None:
+            return None
+
+    runtime_hang = celery_mod._WorkerAsyncRuntime()
+    monkeypatch.setattr(celery_mod, "QdrantZeroCodeStore", _HangingCollectionStore)
+
+    async def _fake_pools(_s: Settings) -> tuple[Any, Any, Any]:
+        return None, None, None
+
+    async def _fake_auth(_s: Settings, **_kw: Any) -> Any:
+        return None
+
+    rag_flags: list[bool] = []
+
+    async def _cap_task(_payload: Any, **kwargs: Any) -> dict[str, str]:
+        rag_flags.append(bool(kwargs.get("rag_degraded")))
+        return {"status": "completed"}
+
+    monkeypatch.setattr(runtime_hang, "_ensure_pools", _fake_pools)
+    monkeypatch.setattr(runtime_hang, "_ensure_auth_provider", _fake_auth)
+    monkeypatch.setattr(celery_mod, "run_pr_webhook_task", _cap_task)
+    try:
+        started = time.perf_counter()
+        out = await asyncio.to_thread(
+            runtime_hang.run_pr_webhook_task_sync,
+            {
+                "repo_id": "repo-hang",
+                "repo_full_name": "acme/app",
+                "pr_number": 5,
+                "head_sha": "a" * 40,
+            },
+            settings=settings,
+        )
+        elapsed = time.perf_counter() - started
+        assert out["status"] == "completed"
+        assert rag_flags == [True]
+        assert elapsed < 2.0
+    finally:
+        runtime_hang.shutdown()
+
+    # 3. execute_ai_pr_review degrades cleanly & skips SHA cache when Qdrant hangs past SLA
+    class _HangingQueryStore:
+        async def find_by_called_symbols(self, *_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+            await asyncio.sleep(5.0)
+            return ()
+
+        async def find_by_symbol_names(self, *_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+            await asyncio.sleep(5.0)
+            return ()
+
+        async def search_similar(self, *_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+            await asyncio.sleep(5.0)
+            return ()
+
+    from codesight.agents.llm_factory import bind_pr_sla_deadline
+
+    hang_redis = _FakeAsyncRedis()
+    hang_cache = RedisBlobSHACache(hang_redis)  # type: ignore[arg-type]
+    hang_diff = SmartDiffParser().parse_diff(
+        "diff --git a/src/app.py b/src/app.py\n"
+        f"index {'1' * 40}..{'a' * 40} 100644\n"
+        "--- a/src/app.py\n"
+        "+++ b/src/app.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def f():\n"
+        "-    return 1\n"
+        "+    return helper_fn()\n"
+    )
+    hang_sources = {"src/app.py": "def f():\n    return helper_fn()\n"}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(404))
+    ) as http_client:
+        fetcher = GitHubBlobFetcher(
+            GitHubAuthProvider(settings, http_client=http_client),
+            http_client=http_client,
+        )
+        t_start = time.perf_counter()
+        with bind_pr_sla_deadline(0.15):
+            res_deg = await pipeline_mod.execute_ai_pr_review(
+                repo_full_name="acme/app",
+                repo_id="repo-1",
+                pr_number=2,
+                head_sha="a" * 40,
+                parsed_diff=hang_diff,
+                repo_config=RepoConfig(),
+                settings=settings,
+                trace_id="t-qdrant-timeout",
+                blob_fetcher=fetcher,
+                llm_factory=injected_factory,
+                sha_cache=hang_cache,
+                qdrant_store=_HangingQueryStore(),  # type: ignore[arg-type]
+                in_memory_after_sources=hang_sources,
+            )
+        t_elapsed = time.perf_counter() - t_start
+    assert t_elapsed < 1.5
+    assert res_deg.cache_misses == 1
+    assert len(hang_redis.store) == 0
+
+
+@pytest.mark.asyncio
+async def test_persist_pr_review_and_week1_audit_acquire_pg_advisory_lock_and_guard_status() -> (
+    None
+):
+    """[A01-20/A01-21] Postgres sessions take advisory xact lock and guard 'processed'."""
+    from typing import cast
+
+    from sqlalchemy.dialects import postgresql
+
+    repo_uuid = uuid.uuid4()
+
+    class _PgDialectsSession(_RecordingAsyncSession):
+        def get_bind(self) -> Any:
+            return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+    pg_dialect = cast(Any, postgresql.dialect)()
+
+    def _compile_pg(stmt: Any) -> tuple[str, dict[str, Any]]:
+        compiled = stmt.compile(dialect=pg_dialect)
+        return str(compiled), dict(compiled.params)
+
+    # 1. persist_pr_review_result acquires pg_advisory_xact_lock before UPDATE/INSERT
+    pg_factory = _FakeSessionFactory(repo_uuid)
+    pg_factory.session = _PgDialectsSession(repo_uuid)
+    await pipeline_mod.persist_pr_review_result(
+        pg_factory,  # type: ignore[arg-type]
+        repo_full_name="acme/pg",
+        pr_number=88,
+        head_sha="a" * 40,
+        repo_id=str(repo_uuid),
+        delivery_id="deliv-pg-1",
+        review_status="completed",
+        webhook_status="failed",
+    )
+    compiled_stmts = [_compile_pg(stmt) for stmt in pg_factory.session.executed]
+    sql_texts = [sql for sql, _ in compiled_stmts]
+    assert len(compiled_stmts) == 3
+    # Statement 0: monotonic WebhookEvent update
+    wh_sql, wh_params = compiled_stmts[0]
+    assert "UPDATE webhook_events" in wh_sql
+    assert "webhook_events.status !=" in wh_sql
+    assert "processed" in wh_params.values()
+    assert "failed" in wh_params.values()
+    # Statement 1: pg_advisory_xact_lock before Statement 2: UPDATE pr_reviews
+    assert "pg_advisory_xact_lock" in sql_texts[1]
+    assert compiled_stmts[1][1].get("lock_key") == f"pr_review:{repo_uuid}:88"
+    assert "UPDATE pr_reviews" in sql_texts[2]
+
+    # 2. Week1PRReviewRunner._record_audit uses identical lock order & monotonic WebhookEvent guard
+    w1_factory = _FakeSessionFactory(repo_uuid)
+    w1_factory.session = _PgDialectsSession(repo_uuid)
+    runner = Week1PRReviewRunner(
+        settings=Settings(_env_file=None, github_token=SecretStr("ghp_test")),
+        session_factory=w1_factory,  # type: ignore[arg-type]
+    )
+    await runner._record_audit(
+        delivery_id="deliv-pg-2",
+        repo_id=str(repo_uuid),
+        pr_number=89,
+        head_sha="b" * 40,
+        review_status="completed",
+        webhook_status="failed",
+        info_count=0,
+        tokens_saved_pct=0.0,
+        latency_ms=10,
+        trace_id="t-w1-pg",
+    )
+    w1_stmts = [_compile_pg(stmt) for stmt in w1_factory.session.executed]
+    assert len(w1_stmts) == 3
+    assert "webhook_events.status !=" in w1_stmts[0][0]
+    assert "processed" in w1_stmts[0][1].values()
+    assert "pg_advisory_xact_lock" in w1_stmts[1][0]
+    assert w1_stmts[1][1].get("lock_key") == f"pr_review:{repo_uuid}:89"
+    assert "UPDATE pr_reviews" in w1_stmts[2][0]
+
+    # 3. webhook_status="processed" updates unconditionally without status != 'processed'
+    ok_factory = _FakeSessionFactory(repo_uuid)
+    ok_factory.session = _PgDialectsSession(repo_uuid)
+    await pipeline_mod.persist_pr_review_result(
+        ok_factory,  # type: ignore[arg-type]
+        repo_full_name="acme/pg",
+        pr_number=90,
+        head_sha="c" * 40,
+        repo_id=str(repo_uuid),
+        delivery_id="deliv-pg-ok",
+        review_status="failed",
+        webhook_status="processed",
+    )
+    ok_sql, ok_params = _compile_pg(ok_factory.session.executed[0])
+    assert "UPDATE webhook_events" in ok_sql
+    assert "webhook_events.status !=" not in ok_sql
+    assert "processed" in ok_params.values()
