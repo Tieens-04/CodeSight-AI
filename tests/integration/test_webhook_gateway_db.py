@@ -14,10 +14,11 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
+import redis as redis_sync
 import redis.asyncio as redis_async
 import sqlalchemy as sa
 from pydantic import SecretStr
@@ -32,14 +33,18 @@ from codesight.api.routes.webhooks import (
     _upsert_repository,
 )
 from codesight.core.config import Settings
-from codesight.core.logging import bind_trace_id, clear_trace_context, configure_logging
+from codesight.core.logging import configure_logging
 from codesight.db.models import Base, Repository, WebhookEvent
 from codesight.db.session import create_session_factory
 from codesight.worker.celery_app import (
     create_celery_app,
-    handle_pr_event,
-    handle_push_event,
     is_pr_event_superseded,
+)
+from codesight.worker.supersede_lock import (
+    pr_active_ancestors_key,
+    pr_active_sha_key,
+    pr_active_task_key,
+    pr_active_ts_key,
 )
 
 TEST_WEBHOOK_SECRET = "super-secret-webhook-key-ca6"
@@ -313,22 +318,35 @@ async def test_webhook_idempotency_filtering_cli_upsert_and_broker_rollback(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_celery_dispatcher_and_stub_tasks_and_lifespan(
+async def test_live_lifespan_binds_isolated_db_and_redis_supersede_lua_cas(
     isolated_postgres_dsn: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clear_trace_context()
-    bind_trace_id("webhook-trace-999")
+    temp_db = urlsplit(isolated_postgres_dsn).path.lstrip("/")
+    live_settings = Settings(postgres_db=temp_db)
+    assert live_settings.postgres_db == temp_db
+
+    # Verify FastAPI lifespan opens & closes isolated DB engine and real Redis client
+    app = create_app(settings=live_settings)
+    async with app.router.lifespan_context(app):
+        assert app.state.db_engine is not None
+        assert app.state.session_factory is not None
+        assert app.state.redis_client is not None
+        assert isinstance(app.state.webhook_dispatcher, CeleryWebhookDispatcher)
+        async with app.state.session_factory() as session:
+            current_db = (await session.execute(sa.text("SELECT current_database()"))).scalar_one()
+        assert current_db == temp_db
+        assert await app.state.redis_client.ping()
+
     sent: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
     revoked: list[tuple[str, bool]] = []
 
-    class _FakeControl:
+    class _RecordingControl:
         def revoke(self, task_id: str, *, terminate: bool = False) -> None:
             revoked.append((task_id, terminate))
 
-    class _FakeCelery:
+    class _RecordingCelery:
         def __init__(self) -> None:
-            self.control = _FakeControl()
+            self.control = _RecordingControl()
 
         def send_task(
             self,
@@ -344,189 +362,131 @@ async def test_celery_dispatcher_and_stub_tasks_and_lifespan(
             )
             return SimpleNamespace(id=f"celery-id-{len(sent)}")
 
-    class _FakeRedisAsync:
-        def __init__(self) -> None:
-            self.store: dict[str, str] = {}
-
-        async def get(self, key: str) -> str | None:
-            return self.store.get(key)
-
-        async def set(self, key: str, value: str, *, ex: int | None = None) -> bool:
-            self.store[key] = value
-            return True
-
-        async def delete(self, key: str) -> int:
-            return 1 if self.store.pop(key, None) is not None else 0
-
-    fake_async_redis = _FakeRedisAsync()
+    repo_id = f"itest-supersede-{uuid.uuid4().hex[:10]}"
+    pr_number = 77
+    async_redis = redis_async.from_url(live_settings.redis_url, decode_responses=True)
+    sync_redis = redis_sync.Redis.from_url(live_settings.redis_url, decode_responses=True)
     dispatcher = CeleryWebhookDispatcher(
-        app=_FakeCelery(),
-        redis_client=fake_async_redis,  # type: ignore[arg-type]
+        app=_RecordingCelery(),
+        redis_client=async_redis,
     )
-    pr_task_id = await dispatcher.dispatch_pull_request(
-        PRWebhookDispatchPayload(
-            delivery_id="webhook-trace-999",
-            repo_id="repo-uuid-1",
-            github_repo_id=1,
-            repo_full_name="org/repo",
-            default_branch="main",
-            installation_id=2,
-            pr_number=5,
-            head_sha="sha-1",
-            action="opened",
+    try:
+        pr_task_id = await dispatcher.dispatch_pull_request(
+            PRWebhookDispatchPayload(
+                delivery_id=f"{repo_id}-1",
+                repo_id=repo_id,
+                github_repo_id=1,
+                repo_full_name="org/repo",
+                default_branch="main",
+                installation_id=2,
+                pr_number=pr_number,
+                head_sha="sha-1",
+                action="opened",
+                updated_at_ms=1000,
+            )
         )
-    )
-    pr_sync_1 = await dispatcher.dispatch_pull_request(
-        PRWebhookDispatchPayload(
-            delivery_id="webhook-trace-1000",
-            repo_id="repo-uuid-1",
-            github_repo_id=1,
-            repo_full_name="org/repo",
-            default_branch="main",
-            installation_id=2,
-            pr_number=5,
-            head_sha="sha-2",
-            action="synchronize",
+        pr_sync_1 = await dispatcher.dispatch_pull_request(
+            PRWebhookDispatchPayload(
+                delivery_id=f"{repo_id}-2",
+                repo_id=repo_id,
+                github_repo_id=1,
+                repo_full_name="org/repo",
+                default_branch="main",
+                installation_id=2,
+                pr_number=pr_number,
+                head_sha="sha-2",
+                before_sha="sha-1",
+                action="synchronize",
+                updated_at_ms=2000,
+            )
         )
-    )
-    pr_sync_2 = await dispatcher.dispatch_pull_request(
-        PRWebhookDispatchPayload(
-            delivery_id="webhook-trace-1001",
-            repo_id="repo-uuid-1",
-            github_repo_id=1,
-            repo_full_name="org/repo",
-            default_branch="main",
-            installation_id=2,
-            pr_number=5,
-            head_sha="sha-3",
-            action="synchronize",
+        pr_sync_2 = await dispatcher.dispatch_pull_request(
+            PRWebhookDispatchPayload(
+                delivery_id=f"{repo_id}-3",
+                repo_id=repo_id,
+                github_repo_id=1,
+                repo_full_name="org/repo",
+                default_branch="main",
+                installation_id=2,
+                pr_number=pr_number,
+                head_sha="sha-3",
+                before_sha="sha-2",
+                action="synchronize",
+                updated_at_ms=3000,
+            )
         )
-    )
-    push_task_id = await dispatcher.dispatch_push(
-        PushWebhookDispatchPayload(
-            delivery_id="webhook-trace-999",
-            repo_id="repo-uuid-1",
-            github_repo_id=1,
-            repo_full_name="org/repo",
-            default_branch="main",
-            installation_id=2,
-            ref="refs/heads/main",
-            after_sha="def",
+        stale_sync = await dispatcher.dispatch_pull_request(
+            PRWebhookDispatchPayload(
+                delivery_id=f"{repo_id}-stale",
+                repo_id=repo_id,
+                github_repo_id=1,
+                repo_full_name="org/repo",
+                default_branch="main",
+                installation_id=2,
+                pr_number=pr_number,
+                head_sha="sha-1",
+                action="synchronize",
+                updated_at_ms=1500,
+            )
         )
-    )
-    assert pr_task_id == "celery-id-1"
-    assert pr_sync_1 == "celery-id-2"
-    assert pr_sync_2 == "celery-id-3"
-    assert push_task_id == "celery-id-4"
-    assert sent[0][0] == "codesight.webhook.handle_pr_event"
-    assert sent[0][2]["countdown"] == 0
-    assert sent[1][2]["countdown"] == 5
-    assert sent[2][2]["countdown"] == 5
-    assert sent[3][0] == "codesight.webhook.handle_push_event"
-    assert fake_async_redis.store["pr_active:repo-uuid-1:5"] == "sha-3"
-    assert fake_async_redis.store["pr_active_task:repo-uuid-1:5"] == "celery-id-3"
-    assert revoked == [("celery-id-1", False), ("celery-id-2", False)]
-
-    class _FakeSyncRedis:
-        def __init__(self, data: dict[str, str]) -> None:
-            self._data = data
-            self.closed = False
-
-        def get(self, key: str) -> str | None:
-            return self._data.get(key)
-
-        def close(self) -> None:
-            self.closed = True
-
-    sync_redis = _FakeSyncRedis(fake_async_redis.store)
-    assert (
-        is_pr_event_superseded(
-            {"repo_id": "repo-uuid-1", "pr_number": 5, "head_sha": "sha-2"},
-            redis_client=sync_redis,  # type: ignore[arg-type]
+        push_task_id = await dispatcher.dispatch_push(
+            PushWebhookDispatchPayload(
+                delivery_id=f"{repo_id}-push",
+                repo_id=repo_id,
+                github_repo_id=1,
+                repo_full_name="org/repo",
+                default_branch="main",
+                installation_id=2,
+                ref="refs/heads/main",
+                after_sha="def",
+            )
         )
-        is True
-    )
-    assert (
-        is_pr_event_superseded(
-            {"repo_id": "repo-uuid-1", "pr_number": 5, "head_sha": "sha-3"},
-            redis_client=sync_redis,  # type: ignore[arg-type]
+
+        assert pr_task_id == "celery-id-1"
+        assert pr_sync_1 == "celery-id-2"
+        assert pr_sync_2 == "celery-id-3"
+        assert stale_sync is None
+        assert push_task_id == "celery-id-4"
+        assert len(sent) == 4
+        assert [item[2]["countdown"] for item in sent[:3]] == [0, 5, 5]
+        assert sent[3][0] == "codesight.webhook.handle_push_event"
+        assert revoked == [("celery-id-1", False), ("celery-id-2", False)]
+
+        assert await async_redis.get(pr_active_sha_key(repo_id, pr_number)) == "sha-3"
+        assert await async_redis.get(pr_active_task_key(repo_id, pr_number)) == "celery-id-3"
+        assert (
+            is_pr_event_superseded(
+                {"repo_id": repo_id, "pr_number": pr_number, "head_sha": "sha-2"},
+                redis_client=sync_redis,
+            )
+            is True
         )
-        is False
-    )
-    monkeypatch.setattr(
-        "codesight.worker.celery_app.redis_sync.Redis.from_url",
-        lambda *_, **__: sync_redis,
-    )
-    assert handle_pr_event(
-        {
-            "repo_id": "repo-uuid-1",
-            "repo_full_name": "org/repo",
-            "pr_number": 5,
-            "head_sha": "sha-2",
-        }
-    ) == {"status": "superseded", "trace_id": "webhook-trace-999"}
-    assert sync_redis.closed is True
-
-    assert handle_pr_event({"repo_full_name": "org/repo", "pr_number": 5}) == {
-        "status": "accepted",
-        "trace_id": "webhook-trace-999",
-    }
-    assert handle_push_event({"repo_full_name": "org/repo", "ref": "refs/heads/main"}) == {
-        "status": "accepted",
-        "trace_id": "webhook-trace-999",
-    }
-    clear_trace_context()
-
-    # Verify FastAPI lifespan initializes and disposes AsyncEngine + Redis dispatcher when omitted
-    app = create_app(
-        settings=Settings(_env_file=None),
-        webhook_dispatcher=_SpyDispatcher(),
-    )
-    async with app.router.lifespan_context(app):
-        assert app.state.db_engine is not None
-        assert app.state.session_factory is not None
-
-    class _FakeLifespanRedis:
-        def __init__(self) -> None:
-            self.closed = False
-
-        async def aclose(self) -> None:
-            self.closed = True
-
-    lifespan_redis = _FakeLifespanRedis()
-    monkeypatch.setattr("codesight.api.main.redis_async.from_url", lambda *_, **__: lifespan_redis)
-    app_default_disp = create_app(
-        settings=Settings(_env_file=None),
-        session_factory=MagicMock(),
-    )
-    async with app_default_disp.router.lifespan_context(app_default_disp):
-        assert isinstance(app_default_disp.state.webhook_dispatcher, CeleryWebhookDispatcher)
-    assert lifespan_redis.closed is True
-
-    # Also verify route returns 503 when session_factory is uninitialized
-    uninit_app = create_app(
-        settings=Settings(
-            _env_file=None,
-            github_webhook_secret=SecretStr(TEST_WEBHOOK_SECRET),
-        ),
-        session_factory=None,
-        webhook_dispatcher=_SpyDispatcher(),
-    )
-    valid_raw = json.dumps(_pr_payload()).encode("utf-8")
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=uninit_app),
-        base_url="http://test",
-    ) as client:
-        r_uninit = await client.post(
-            "/api/v1/webhooks/github",
-            content=valid_raw,
-            headers={
-                "X-GitHub-Event": "pull_request",
-                "X-GitHub-Delivery": "deliv-no-db",
-                "X-Hub-Signature-256": _sign_body(valid_raw),
-            },
+        assert (
+            is_pr_event_superseded(
+                {"repo_id": repo_id, "pr_number": pr_number, "head_sha": "sha-3"},
+                redis_client=sync_redis,
+            )
+            is False
         )
-    assert r_uninit.status_code == 503
+    finally:
+        try:
+            canonical_keys = [
+                pr_active_sha_key(repo_id, pr_number),
+                pr_active_task_key(repo_id, pr_number),
+                pr_active_ancestors_key(repo_id, pr_number),
+                pr_active_ts_key(repo_id, pr_number),
+            ]
+            scanned_keys = [key async for key in async_redis.scan_iter(match=f"pr_*:{repo_id}:*")]
+            keys_to_delete = list(dict.fromkeys([*canonical_keys, *scanned_keys]))
+            if keys_to_delete:
+                await async_redis.delete(*keys_to_delete)
+            remaining = [key async for key in async_redis.scan_iter(match=f"pr_*:{repo_id}:*")]
+            assert remaining == []
+        finally:
+            try:
+                sync_redis.close()
+            finally:
+                await async_redis.aclose()
 
 
 @pytest.mark.integration

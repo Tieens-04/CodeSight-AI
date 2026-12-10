@@ -17,12 +17,7 @@ from typing import Any
 
 import httpx
 import pytest
-from pydantic import SecretStr
-
-from codesight.core.config import Settings
-from codesight.rag.embedder import GeminiEmbedder
-from codesight.rag.indexer import InitialIndexReport
-from codesight.rag.live_eval import (
+from evals.m2_live_eval import (
     DEFAULT_LIVE_PY_REPO,
     M2LiveEvaluationReport,
     M2RepoEvalSummary,
@@ -31,6 +26,11 @@ from codesight.rag.live_eval import (
     run_milestone2_live_evaluation,
     validate_m2_kpi_thresholds,
 )
+from pydantic import SecretStr
+
+from codesight.core.config import Settings
+from codesight.rag.embedder import GeminiEmbedder
+from codesight.rag.indexer import InitialIndexReport
 from codesight.rag.models import EMBEDDING_DIMENSIONS, QdrantStoredPoint
 from codesight.rag.retriever import DEFAULT_DOC_SCORE_THRESHOLD
 
@@ -1534,7 +1534,7 @@ async def test_discover_live_ts_repo_edge_errors_and_archived_fallback(
     assert selected == "acme/archived-ts"
 
     # Also cover CODESIGHT_LIVE_TS_REPO env fallback and invalid slug ValueError conversion
-    from codesight.rag import live_eval
+    from evals import m2_live_eval as live_eval
 
     monkeypatch.setenv("CODESIGHT_LIVE_TS_REPO", "acme/env-ts-repo")
     resolved = await live_eval._resolve_ts_repo(
@@ -1557,9 +1557,7 @@ async def test_discover_live_ts_repo_edge_errors_and_archived_fallback(
 
 def test_probe_selection_helpers_callees_test_paths_and_fallback_ast() -> None:
     """Test independent ground-truth builder, fallback AST, and syntax-aware body canaries."""
-    from codesight.ast_engine.registry import ASTParserRegistry
-    from codesight.diff.smart_diff_parser import SmartDiffParser
-    from codesight.rag.live_eval import (
+    from evals.m2_live_eval import (
         _build_probe_diff,
         _extract_body_canaries,
         _is_test_path,
@@ -1568,6 +1566,9 @@ def test_probe_selection_helpers_callees_test_paths_and_fallback_ast() -> None:
         build_independent_repo_ground_truth,
         load_m2_ground_truth,
     )
+
+    from codesight.ast_engine.registry import ASTParserRegistry
+    from codesight.diff.smart_diff_parser import SmartDiffParser
 
     assert _is_test_path("tests/unit/test_a.py") is True
     assert _is_test_path("pkg/tests/helpers.py") is True
@@ -1670,7 +1671,8 @@ def test_probe_selection_helpers_callees_test_paths_and_fallback_ast() -> None:
 @pytest.mark.asyncio
 async def test_diagnostic_doc_scores_and_blob_skip_and_config_guards() -> None:
     """Cover diagnostic doc error isolation, ZeroCodeViolationError pass-through, and guards."""
-    from codesight.rag.live_eval import _measure_diagnostic_doc_scores
+    from evals.m2_live_eval import _measure_diagnostic_doc_scores
+
     from codesight.rag.models import EmbeddingConfigError, ZeroCodeViolationError
 
     store = _InMemoryEvalStore(collection_name="guard_col")
@@ -2118,7 +2120,7 @@ def test_s2_04_validator_rejects_zero_callee_recall_low_doc_recall_and_degraded_
     None
 ):
     """S2-04: Passing callers must never mask 0 callee/doc Recall@5 or degraded docs."""
-    from codesight.rag.live_eval import M2EvalCase
+    from evals.m2_live_eval import M2EvalCase
 
     degraded_py_case = M2EvalCase(
         repo_full_name="Tieens-04/CodeSight-AI",
@@ -2657,7 +2659,7 @@ async def test_s2_05_canary_selector_ignores_payload_and_catches_body_leak_insid
 
 def test_s2_05_resolve_body_start_line_skips_decorated_py_and_multiline_ts_return_types() -> None:
     """Important #2: Decorated Python defs & TS object return types must not leak into canaries."""
-    from codesight.rag.live_eval import _extract_body_canaries
+    from evals.m2_live_eval import _extract_body_canaries
 
     py_decorated = (
         "@router.post('/orders')  # note: creates order\n"
@@ -2722,7 +2724,7 @@ async def test_s2_04_doc_parts_subchunk_callees_fail_closed_defaults_and_tree_di
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Important #3, #4 & Minor #6: Fail-closed defaults, doc parts, subchunks, & tree discovery."""
-    from codesight.rag.live_eval import M2ProbeGroundTruth, M2RepoGroundTruth
+    from evals.m2_live_eval import M2ProbeGroundTruth, M2RepoGroundTruth
 
     # 1. Fail-closed defaults on bare M2LiveEvaluationReport (py_summary=None, ts_summary=None)
     bare_report = M2LiveEvaluationReport(

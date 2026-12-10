@@ -2762,3 +2762,40 @@ def test_langfuse_abort_and_close_dispatches_shutdown_off_event_loop() -> None:
     finally:
         release.set()
         assert finished.wait(timeout=1.0)
+
+
+def test_classify_llm_exception_recognizes_httpx2_transient_transport_errors() -> None:
+    from codesight.agents.llm_factory import classify_llm_exception
+    from codesight.core.errors import is_transient_transport_error
+
+    httpx2_timeout_cls = type(
+        "TimeoutException",
+        (Exception,),
+        {"__module__": "httpx2._exceptions"},
+    )
+    httpx2_network_cls = type(
+        "NetworkError",
+        (Exception,),
+        {"__module__": "httpx2._exceptions"},
+    )
+    httpx2_other_cls = type(
+        "HTTPStatusError",
+        (Exception,),
+        {"__module__": "httpx2._exceptions"},
+    )
+
+    timeout_exc = httpx2_timeout_cls("read timed out")
+    network_exc = httpx2_network_cls("connection reset")
+    other_exc = httpx2_other_cls("non-transport status error")
+
+    assert is_transient_transport_error(timeout_exc) is True
+    assert is_transient_transport_error(network_exc) is True
+    assert is_transient_transport_error(other_exc) is False
+
+    timeout_cls = classify_llm_exception(timeout_exc)
+    assert timeout_cls.retryable is True
+    assert timeout_cls.is_rate_limit is False
+
+    network_cls = classify_llm_exception(network_exc)
+    assert network_cls.retryable is True
+    assert network_cls.is_rate_limit is False

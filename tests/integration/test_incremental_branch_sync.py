@@ -745,13 +745,13 @@ async def test_s2_02_and_s2_03_eval_cli_isolates_postgres_cursor_and_preserves_m
     from urllib.parse import urlsplit
 
     import asyncpg
+    from evals.m2_live_eval import M2LiveEvaluationReport
 
     from codesight.rag.indexer import (
         AsyncRepoIndexLock,
         IncrementalBranchSyncer,
         InitialRepoIndexer,
     )
-    from codesight.rag.live_eval import M2LiveEvaluationReport
     from codesight.vcs.github_auth import GitHubAuthProvider
 
     cli_mod = _load_run_m2_eval_module()

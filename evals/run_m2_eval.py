@@ -1,4 +1,5 @@
 """Thin CLI runner for Milestone 2 real-world dual-language live evaluation (CA-16)."""
+# ruff: noqa: E402
 
 from __future__ import annotations
 
@@ -11,11 +12,17 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 from qdrant_client import AsyncQdrantClient
 
 from codesight.core.config import Settings
 from codesight.core.logging import configure_logging
-from codesight.rag.live_eval import (
+from codesight.rag.qdrant_store import QdrantZeroCodeStore
+from codesight.rag.retriever import DEFAULT_DOC_SCORE_THRESHOLD
+from evals.m2_live_eval import (
     DEFAULT_LIVE_PY_REPO,
     DEFAULT_PROBES_PER_REPO,
     M2RepoGroundTruth,
@@ -25,8 +32,6 @@ from codesight.rag.live_eval import (
     validate_eval_collection_name,
     validate_m2_kpi_thresholds,
 )
-from codesight.rag.qdrant_store import QdrantZeroCodeStore
-from codesight.rag.retriever import DEFAULT_DOC_SCORE_THRESHOLD
 
 DEFAULT_GROUND_TRUTH_PATH = Path(__file__).resolve().with_name("m2_ground_truth.json")
 

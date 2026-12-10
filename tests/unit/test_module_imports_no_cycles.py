@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import pkgutil
 import subprocess
 import sys
@@ -20,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
     [
         "codesight.config_reader.repo_config",
         "codesight.rag.doc_chunker",
-        "codesight.rag.live_eval",
+        "evals.m2_live_eval",
         "codesight.core.observability",
         "codesight.vcs.github_pr_client",
         "codesight.worker.sha_cache",
@@ -57,6 +58,8 @@ def test_all_codesight_submodules_import_cleanly() -> None:
 
 
 def test_eval_m2_cli_help_runs_cleanly() -> None:
+    assert not (REPO_ROOT / "src" / "codesight" / "rag" / "live_eval.py").exists()
+    assert importlib.util.find_spec("codesight.rag.live_eval") is None
     proc = subprocess.run(
         [sys.executable, "evals/run_m2_eval.py", "--help"],
         cwd=REPO_ROOT,

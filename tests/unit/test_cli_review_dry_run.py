@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
+import structlog
 from pydantic import SecretStr
 from rich.console import Console
 from typer.testing import CliRunner
@@ -591,6 +592,58 @@ async def test_fetch_pull_request_dry_run_handles_gzip_responses_and_default_bra
         kept_fb = bundle_406.parsed_diff.get_file("src/service.py")
         assert kept_fb is not None
         assert kept_fb.blob_sha == "1111222233334444555566667777888899990000"
+
+
+@pytest.mark.asyncio
+async def test_cli_fetch_optional_repo_config_logs_warning_on_fallback() -> None:
+    from codesight.cli.commands.review import _fetch_optional_repo_config
+    from codesight.config_reader.repo_config import RepoConfig
+
+    def _invalid_b64_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/badcfg/contents/.codesight.yaml":
+            return httpx.Response(
+                200,
+                json={"type": "file", "size": 8, "encoding": "base64", "content": "!!!bad!!!"},
+            )
+        return httpx.Response(404)
+
+    def _redirect_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/evil/contents/.codesight.yaml":
+            return httpx.Response(302, headers={"Location": "https://evil.example/cfg"})
+        return httpx.Response(404)
+
+    with structlog.testing.capture_logs() as logs_bad:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_invalid_b64_handler)) as client:
+            cfg_bad = await _fetch_optional_repo_config(
+                client,
+                api_base="https://api.github.com",
+                slug="acme/badcfg",
+                base_ref="main",
+                headers={},
+            )
+    assert cfg_bad == RepoConfig()
+    assert any(
+        entry.get("event") == "repo_config_invalid_fallback"
+        and entry.get("reason") == "invalid_base64"
+        for entry in logs_bad
+    )
+
+    with structlog.testing.capture_logs() as logs_redir:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_redirect_handler)) as client:
+            cfg_redir = await _fetch_optional_repo_config(
+                client,
+                api_base="https://api.github.com",
+                slug="acme/evil",
+                base_ref="main",
+                headers={},
+            )
+    assert cfg_redir == RepoConfig()
+    assert any(
+        entry.get("event") == "cli_repo_config_fetch_fallback"
+        and entry.get("repo") == "acme/evil"
+        and "cross-origin redirect" in str(entry.get("reason", "")).lower()
+        for entry in logs_redir
+    )
 
 
 def test_build_cli_console_and_render_reports_survive_cp1252_stdout() -> None:

@@ -18,22 +18,20 @@ import structlog
 
 from codesight import __version__
 from codesight.core.errors import (
-    RateLimitTaskError,
     RetryableTaskError,
     is_rate_limited_403,
-    parse_retry_after_header,
 )
 from codesight.diff.file_filter import estimate_tokens, normalize_diff_path
 from codesight.vcs._http import (
     BoundedStreamResult,
     build_http2_client,
     is_github_too_large_response,
+    public_github_headers,
+    raise_for_github_status,
     stream_same_origin_bounded,
     validate_positive_int,
 )
 from codesight.vcs.github_auth import (
-    GITHUB_ACCEPT_HEADER,
-    GITHUB_API_VERSION,
     GitHubAuthError,
     GitHubAuthProvider,
     validate_repo_full_name,
@@ -85,51 +83,8 @@ def _make_blob_fetch_error(message: str, status_code: int | None) -> GitHubBlobF
     return GitHubBlobFetchError(message, status_code=status_code)
 
 
-def _public_github_headers() -> dict[str, str]:
-    return {
-        "Accept": GITHUB_ACCEPT_HEADER,
-        "X-GitHub-Api-Version": GITHUB_API_VERSION,
-        "User-Agent": f"codesight-ai/{__version__}",
-    }
-
-
-def _raise_for_github_status(
-    status_code: int,
-    headers: httpx.Headers,
-    *,
-    slug: str,
-    context: str,
-) -> None:
-    if status_code == 200:
-        return
-    if status_code == 429 or (status_code == 403 and is_rate_limited_403(headers)):
-        delay = parse_retry_after_header(headers)
-        logger.warning(
-            "github_blob_fetcher_rate_limited",
-            repo=slug,
-            status_code=status_code,
-            retry_after_seconds=delay,
-        )
-        raise RateLimitTaskError(
-            f"GitHub rate limit ({status_code}) while fetching {context}.",
-            retry_after_seconds=delay,
-        )
-    if status_code in {401, 403}:
-        logger.error("github_blob_fetcher_auth_error", repo=slug, status_code=status_code)
-        raise GitHubAuthError(
-            f"GitHub API returned HTTP {status_code} while fetching {context}.",
-            status_code=status_code,
-        )
-    if 500 <= status_code < 600:
-        logger.warning("github_blob_fetcher_server_error", repo=slug, status_code=status_code)
-        raise RetryableTaskError(
-            f"GitHub API returned HTTP {status_code} while fetching {context}."
-        )
-    logger.error("github_blob_fetcher_http_error", repo=slug, status_code=status_code)
-    raise GitHubBlobFetchError(
-        f"GitHub API rejected request for {context} with HTTP {status_code}.",
-        status_code=status_code,
-    )
+def _make_auth_error(message: str, status_code: int | None) -> GitHubAuthError:
+    return GitHubAuthError(message, status_code=status_code)
 
 
 def decode_github_base64_blob(
@@ -325,7 +280,7 @@ class GitHubBlobFetcher:
     ) -> dict[str, str]:
         if self._auth is None:
             if self._allow_public_fallback:
-                return _public_github_headers()
+                return public_github_headers()
             raise GitHubAuthError("GitHub authentication provider is required.")
         try:
             headers = await self._auth.get_auth_headers(
@@ -335,7 +290,7 @@ class GitHubBlobFetcher:
             return {**headers, "User-Agent": f"codesight-ai/{__version__}"}
         except GitHubAuthError:
             if self._allow_public_fallback:
-                return _public_github_headers()
+                return public_github_headers()
             raise
 
     @staticmethod
@@ -525,7 +480,7 @@ class GitHubBlobFetcher:
                     and "Authorization" in active_headers
                     and attempt == 0
                 ):
-                    public_headers = _public_github_headers()
+                    public_headers = public_github_headers()
                     async with refresh_lock:
                         headers_by_slug[slug] = public_headers
                     active_headers = public_headers
@@ -568,11 +523,15 @@ class GitHubBlobFetcher:
                 )
             if status_code != 200:
                 stream_body = None
-                _raise_for_github_status(
+                raise_for_github_status(
                     status_code,
                     resp_headers,
                     slug=slug,
                     context=context,
+                    auth_error_factory=_make_auth_error,
+                    http_error_factory=_make_blob_fetch_error,
+                    log_prefix="github_blob_fetcher",
+                    logger_obj=logger,
                 )
             if exceeded_limit or stream_body is None:
                 return (

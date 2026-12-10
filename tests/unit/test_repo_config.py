@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import structlog
 import yaml
 from pydantic import SecretStr
 
@@ -320,6 +321,170 @@ def test_repo_config_source_globs_optional_and_hash_compatible() -> None:
     custom = parse_repo_config_yaml("source_globs:\n  - 'services/**'\n")
     assert custom.source_globs == ("services/**",)
     assert custom.config_hash != base_hash
+
+
+def test_shared_http_and_validation_helpers_and_decode_repo_config_response() -> None:
+    from codesight.config_reader.repo_config import decode_github_repo_config_response
+    from codesight.core.errors import validate_positive_int as core_validate_positive_int
+    from codesight.rag.models import validate_positive_int as rag_validate_positive_int
+    from codesight.vcs._http import (
+        GITHUB_ACCEPT_HEADER,
+        GITHUB_API_VERSION,
+        public_github_headers,
+        raise_for_github_status,
+    )
+    from codesight.vcs._http import (
+        validate_positive_int as http_validate_positive_int,
+    )
+
+    assert core_validate_positive_int is http_validate_positive_int is rag_validate_positive_int
+    assert core_validate_positive_int(5, name="limit", maximum=10) == 5
+    with pytest.raises(ValueError, match="<= 10"):
+        core_validate_positive_int(11, name="limit", maximum=10)
+    with pytest.raises(ValueError, match="positive integer"):
+        core_validate_positive_int(True, name="limit")
+
+    pub_headers = public_github_headers()
+    assert pub_headers["Accept"] == GITHUB_ACCEPT_HEADER
+    assert pub_headers["X-GitHub-Api-Version"] == GITHUB_API_VERSION
+    assert pub_headers["User-Agent"].startswith("codesight-ai/")
+
+    test_logger = structlog.get_logger("test.shared_http")
+    with structlog.testing.capture_logs() as http_logs:
+        raise_for_github_status(
+            200,
+            httpx.Headers({}),
+            slug="org/repo",
+            context="PR #1",
+            auth_error_factory=lambda msg, code: GitHubAuthError(msg, status_code=code),
+            http_error_factory=lambda msg, code: RuntimeError(f"{code}:{msg}"),
+            log_prefix="test_client",
+            logger_obj=test_logger,
+        )
+        with pytest.raises(RateLimitTaskError) as rl_info:
+            raise_for_github_status(
+                429,
+                httpx.Headers({"Retry-After": "12"}),
+                slug="org/repo",
+                context="PR #1",
+                auth_error_factory=lambda msg, code: GitHubAuthError(msg, status_code=code),
+                http_error_factory=lambda msg, code: RuntimeError(f"{code}:{msg}"),
+                log_prefix="test_client",
+                logger_obj=test_logger,
+            )
+        assert rl_info.value.retry_after_seconds == 12.0
+
+        with pytest.raises(GitHubAuthError):
+            raise_for_github_status(
+                401,
+                httpx.Headers({}),
+                slug="org/repo",
+                context="PR #1",
+                auth_error_factory=lambda msg, code: GitHubAuthError(msg, status_code=code),
+                http_error_factory=lambda msg, code: RuntimeError(f"{code}:{msg}"),
+                log_prefix="test_client",
+                logger_obj=test_logger,
+            )
+        with pytest.raises(RetryableTaskError):
+            raise_for_github_status(
+                502,
+                httpx.Headers({}),
+                slug="org/repo",
+                context="PR #1",
+                auth_error_factory=lambda msg, code: GitHubAuthError(msg, status_code=code),
+                http_error_factory=lambda msg, code: RuntimeError(f"{code}:{msg}"),
+                log_prefix="test_client",
+                logger_obj=test_logger,
+            )
+        with pytest.raises(RuntimeError, match="HTTP 422"):
+            raise_for_github_status(
+                422,
+                httpx.Headers({}),
+                slug="org/repo",
+                context="PR #1",
+                auth_error_factory=lambda msg, code: GitHubAuthError(msg, status_code=code),
+                http_error_factory=lambda msg, code: RuntimeError(f"{code}:{msg}"),
+                log_prefix="test_client",
+                logger_obj=test_logger,
+            )
+
+    assert [entry["event"] for entry in http_logs] == [
+        "test_client_rate_limited",
+        "test_client_auth_error",
+        "test_client_server_error",
+        "test_client_http_error",
+    ]
+
+    with structlog.testing.capture_logs() as cfg_logs:
+        assert (
+            decode_github_repo_config_response(
+                httpx.Response(404),
+                filename=".codesight.yaml",
+            )
+            is None
+        )
+        assert (
+            decode_github_repo_config_response(
+                httpx.Response(200, content=b"not-json"),
+                filename=".codesight.yaml",
+            )
+            == RepoConfig()
+        )
+        assert (
+            decode_github_repo_config_response(
+                httpx.Response(200, json={"type": "dir"}),
+                filename=".codesight.yaml",
+            )
+            == RepoConfig()
+        )
+        assert (
+            decode_github_repo_config_response(
+                httpx.Response(
+                    200,
+                    json={"type": "file", "size": MAX_REPO_CONFIG_BYTES + 1, "encoding": "base64"},
+                ),
+                filename=".codesight.yaml",
+            )
+            == RepoConfig()
+        )
+        assert (
+            decode_github_repo_config_response(
+                httpx.Response(200, json={"type": "file", "size": 10, "encoding": "utf-8"}),
+                filename=".codesight.yaml",
+            )
+            == RepoConfig()
+        )
+        assert (
+            decode_github_repo_config_response(
+                httpx.Response(
+                    200,
+                    json={"type": "file", "size": 10, "encoding": "base64", "content": "!!!"},
+                ),
+                filename=".codesight.yaml",
+            )
+            == RepoConfig()
+        )
+        ok_b64 = base64.b64encode(b"min_debt_score: 82\n").decode("ascii")
+        parsed = decode_github_repo_config_response(
+            httpx.Response(
+                200,
+                json={"type": "file", "size": 20, "encoding": "base64", "content": ok_b64},
+            ),
+            filename=".codesight.yaml",
+            repo="org/repo",
+        )
+        assert parsed is not None
+        assert parsed.min_debt_score == 82
+
+    reasons = [e.get("reason") for e in cfg_logs if e["event"] == "repo_config_invalid_fallback"]
+    assert reasons == [
+        "invalid_json_envelope",
+        "non_file_entry",
+        "oversize",
+        "unsupported_encoding",
+        "invalid_base64",
+    ]
+    assert any(e["event"] == "repo_config_loaded" and e.get("repo") == "org/repo" for e in cfg_logs)
 
 
 def test_yaml_depth_bomb_and_recursion_error_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
