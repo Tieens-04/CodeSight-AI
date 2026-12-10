@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
@@ -17,6 +19,40 @@ DEFAULT_HTTP_LIMITS: Final[httpx.Limits] = httpx.Limits(
     max_connections=32,
     max_keepalive_connections=20,
 )
+_FULL_BLOB_SHA_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+
+
+def is_full_blob_sha(raw: str | None) -> bool:
+    """Return True if `raw` is a full 40-hex SHA-1 or 64-hex SHA-256 Git blob SHA."""
+    if not isinstance(raw, str):
+        return False
+    return _FULL_BLOB_SHA_RE.fullmatch(raw.strip()) is not None
+
+
+def is_github_too_large_response(status_code: int, body_bytes: bytes | None) -> bool:
+    """Return True when GitHub Contents/Blobs API signals a >1 MiB 'too_large' error."""
+    if status_code not in {403, 422} or not body_bytes:
+        return False
+    try:
+        payload = json.loads(body_bytes)
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    errors = payload.get("errors")
+    if isinstance(errors, list):
+        for item in errors:
+            if (
+                isinstance(item, dict)
+                and str(item.get("code") or "").strip().lower() == "too_large"
+            ):
+                return True
+    message = payload.get("message")
+    if isinstance(message, str):
+        lower_msg = message.lower()
+        if "too large" in lower_msg or "blobs up to 1 mb" in lower_msg:
+            return True
+    return False
 
 
 def build_http2_client(*, timeout: float = 15.0) -> httpx.AsyncClient:

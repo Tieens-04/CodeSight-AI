@@ -44,6 +44,8 @@ from codesight.vcs.github_publisher import (
 )
 from codesight.worker.ai_review_pipeline import (
     PRReviewExecutionResult,
+    acquire_pr_review_xact_lock,
+    build_webhook_status_update_stmt,
     execute_ai_pr_review,
     parse_uuid,
     persist_pr_review_result,
@@ -669,9 +671,7 @@ class Week1PRReviewRunner(_BasePRReviewRunner):
             async with self._session_factory() as session:
                 if delivery_id:
                     await session.execute(
-                        sa.update(WebhookEvent)
-                        .where(WebhookEvent.delivery_id == delivery_id)
-                        .values(status=webhook_status)
+                        build_webhook_status_update_stmt(delivery_id, webhook_status)
                     )
                 repo_uuid = parse_uuid(repo_id)
                 if repo_uuid is not None:
@@ -680,6 +680,11 @@ class Week1PRReviewRunner(_BasePRReviewRunner):
                     )
                     if repo_exists is not None:
                         if review_status == "completed":
+                            await acquire_pr_review_xact_lock(
+                                session,
+                                repo_id=repo_uuid,
+                                pr_number=pr_number,
+                            )
                             await session.execute(
                                 sa.update(PRReview)
                                 .where(

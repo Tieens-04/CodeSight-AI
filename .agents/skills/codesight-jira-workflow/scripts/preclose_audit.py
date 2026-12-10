@@ -9,10 +9,12 @@ Checks:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 RESERVED_HOST_PORTS = {
@@ -27,6 +29,13 @@ RESERVED_HOST_PORTS = {
     "9001": "documind-minio-console",
 }
 SECRET_FILE_PATTERNS = re.compile(r"(^|/)\.env($|\.(?!example$|sample$|template$))|\.pem$|\.key$", re.IGNORECASE)
+CORE_COVERAGE_PACKAGES: tuple[str, ...] = (
+    "src/codesight/diff",
+    "src/codesight/ast_engine",
+    "src/codesight/rag",
+    "src/codesight/scoring",
+)
+CORE_COVERAGE_MIN_PCT = 80.0
 
 
 def run_cmd(cmd: list[str], cwd: Path) -> tuple[int, str]:
@@ -86,6 +95,66 @@ def check_docker_ports(repo_root: Path) -> list[str]:
     return errors
 
 
+def build_pytest_cov_cmd(
+    uv_bin: str,
+    *,
+    include_live_gemini: bool,
+    has_src: bool,
+    cov_json_path: Path | None = None,
+) -> list[str]:
+    cov_args = [uv_bin, "run", "pytest"]
+    if not include_live_gemini:
+        cov_args.extend(["-m", "not live"])
+    if has_src:
+        cov_args.extend(["--cov=src", "--cov-fail-under=80"])
+        if cov_json_path is not None:
+            cov_args.append(f"--cov-report=json:{cov_json_path}")
+    return cov_args
+
+
+def check_core_package_coverage(
+    coverage_json_path: Path,
+    *,
+    min_pct: float = CORE_COVERAGE_MIN_PCT,
+) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    summaries: list[str] = []
+    if not coverage_json_path.is_file():
+        errors.append(f"Coverage JSON report missing at {coverage_json_path}.")
+        return errors, summaries
+
+    data = json.loads(coverage_json_path.read_text(encoding="utf-8"))
+    files = {
+        k.replace("\\", "/"): v["summary"]
+        for k, v in (data.get("files") or {}).items()
+        if isinstance(v, dict) and isinstance(v.get("summary"), dict)
+    }
+    for pkg in CORE_COVERAGE_PACKAGES:
+        matched = [
+            s
+            for path, s in files.items()
+            if path.startswith(pkg + "/") or f"/{pkg}/" in path
+        ]
+        if not matched:
+            errors.append(f"{pkg}: no coverage entries found")
+            summaries.append(f"{pkg}: FAIL (no coverage entries)")
+            continue
+        covered = sum(
+            int(s.get("covered_lines", 0)) + int(s.get("covered_branches", 0))
+            for s in matched
+        )
+        total = sum(
+            int(s.get("num_statements", 0)) + int(s.get("num_branches", 0))
+            for s in matched
+        )
+        pct = (covered / total * 100.0) if total else 100.0
+        status = "PASS" if pct >= min_pct else "FAIL"
+        summaries.append(f"{pkg}: {status} ({pct:.2f}% {covered}/{total})")
+        if pct < min_pct:
+            errors.append(f"Core package '{pkg}' coverage {pct:.2f}% < {min_pct:.2f}% minimum.")
+    return errors, summaries
+
+
 def check_python_gates(
     repo_root: Path,
     *,
@@ -124,15 +193,33 @@ def check_python_gates(
         errors.append(f"`uv run mypy {' '.join(mypy_targets)}` failed:\n{out}")
 
     if (repo_root / "tests").exists():
-        cov_args = [uv_bin, "run", "pytest"]
-        if not include_live_gemini:
-            cov_args.extend(["-k", "not live_gemini and not opt_in_live"])
-        if (repo_root / "src").exists():
-            cov_args.extend(["--cov=src", "--cov-fail-under=80"])
-        rc, out = run_cmd(cov_args, repo_root)
-        summaries.append(f"pytest: {'PASS' if rc == 0 else 'FAIL'} ({out.splitlines()[-1] if out else 'ok'})")
-        if rc != 0:
-            errors.append(f"`{' '.join(cov_args)}` failed:\n{out}")
+        has_src = (repo_root / "src").exists()
+        cov_json_path: Path | None = None
+        if has_src:
+            with tempfile.NamedTemporaryFile(
+                prefix="codesight-preclose-cov-",
+                suffix=".json",
+                delete=False,
+            ) as tmp_cov:
+                cov_json_path = Path(tmp_cov.name)
+        try:
+            cov_args = build_pytest_cov_cmd(
+                uv_bin,
+                include_live_gemini=include_live_gemini,
+                has_src=has_src,
+                cov_json_path=cov_json_path,
+            )
+            rc, out = run_cmd(cov_args, repo_root)
+            summaries.append(f"pytest: {'PASS' if rc == 0 else 'FAIL'} ({out.splitlines()[-1] if out else 'ok'})")
+            if rc != 0:
+                errors.append(f"`{' '.join(cov_args)}` failed:\n{out}")
+            elif cov_json_path is not None:
+                core_errs, core_summaries = check_core_package_coverage(cov_json_path)
+                summaries.extend(core_summaries)
+                errors.extend(core_errs)
+        finally:
+            if cov_json_path is not None:
+                cov_json_path.unlink(missing_ok=True)
     else:
         errors.append("Missing `tests/` directory — unit tests are required before closing a ticket.")
 

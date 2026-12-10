@@ -8,7 +8,7 @@ import re
 import sys
 import types
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from evals.cassette import CassetteMissError, CassetteRecorderInvoker, CassetteReplayInvoker
@@ -818,3 +818,93 @@ async def test_run_benchmark_end_to_end_thresholds_judge_resilience_and_retries(
             factory_builder=_cassette_boom,
             throttle=throttle,
         )
+
+
+async def test_run_benchmark_preserves_manual_section4_on_markdown_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dataset_dir = tmp_path / "dataset"
+    _write_mini_dataset(dataset_dir)
+    cassettes_dir = tmp_path / "cassettes"
+    output_json = tmp_path / "results" / "latest_benchmark.json"
+    output_md = tmp_path / "docs" / "benchmark_results.md"
+    output_md.parent.mkdir(parents=True, exist_ok=True)
+
+    section4_block = "\n".join(
+        [
+            "## 4. Milestone 4 Full-Stack Live Demo E2E Verification (`CA-28`)",
+            "",
+            "| Stage | Measured Result | Evidence |",
+            "| :--- | :--- | :--- |",
+            "| **Full-Stack PR Review E2E** | `15.75s` | `84d59fde-baf3-4009-b52e-f7b9d0c9981d` |",
+            "| **Post-Merge Acceptance** | `0.69s` | `9e0ca4dcbe20eb3b4faa94293f31fb08` |",
+            "",
+        ]
+    )
+    output_md.write_text(
+        "# Old Heading\n\n## 1. Old\n\nstale\n\n" + section4_block,
+        encoding="utf-8",
+    )
+
+    def _empty_builder(
+        pr: LoadedGoldenPR,
+        mode: str,
+        s: Settings,
+        cass_dir: Path,
+    ) -> LLMFactory:
+        del pr, mode, cass_dir
+
+        async def _invoke[TModel: BaseModel](
+            role: LLMRole,
+            model_name: str,
+            schema: type[TModel],
+            messages: list[BaseMessage],
+            config: RunnableConfig | None,
+        ) -> StructuredInvocationResult[TModel]:
+            del role, messages, config
+            parsed: BaseModel = (
+                LLMCriticDraftOutput(verdicts=[])
+                if schema is LLMCriticDraftOutput
+                else LLMAuditorDraftOutput(findings=[])
+            )
+            return StructuredInvocationResult(
+                parsed=cast(TModel, parsed),
+                model_name=model_name,
+                input_tokens=10,
+                output_tokens=5,
+                total_tokens=15,
+                estimated_cost_usd=0.0,
+                latency_ms=5.0,
+                attempts=1,
+            )
+
+        return LLMFactory(settings=s, structured_invoker=_invoke, max_retries=0)
+
+    async def _noop_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr("evals.run_benchmark.asyncio.sleep", _noop_sleep)
+    throttle = AsyncRPMThrottle(rpm=10_000)
+    settings = Settings()
+
+    for _ in range(2):
+        await run_benchmark(
+            mode="cassette",
+            use_judge=False,
+            pr_ids=["py_01", "ts_11"],
+            dataset_dir=dataset_dir,
+            cassettes_dir=cassettes_dir,
+            output_path=output_json,
+            markdown_output_path=output_md,
+            settings=settings,
+            factory_builder=_empty_builder,
+            throttle=throttle,
+        )
+
+    final_md = output_md.read_text(encoding="utf-8")
+    assert "## 1. KPI Release Gate Summary" in final_md
+    assert "## 2. Per-PR Breakdown" in final_md
+    assert "## 3. False Positive & False Negative Analysis" in final_md
+    assert "stale" not in final_md
+    assert final_md.count("## 4. Milestone 4 Full-Stack Live Demo E2E Verification (`CA-28`)") == 1
+    assert final_md.endswith(section4_block)

@@ -540,3 +540,86 @@ async def test_auth_single_flight_wrapped_b64_invalid_json_and_401_invalidation(
         mode = "bad_json"
         with pytest.raises(GitHubAuthError, match="invalid JSON"):
             await provider.get_token(installation_id=77)
+
+
+@pytest.mark.asyncio
+async def test_expired_or_near_expired_installation_tokens_are_never_cached() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    pem_private, _ = _generate_rsa_keypair()
+    settings = Settings(
+        _env_file=None,
+        github_app_id="12345",
+        github_private_key=SecretStr(pem_private),
+    )
+
+    assert GitHubAuthProvider._compute_token_ttl("2020-01-01T00:00:00Z") == 0
+    near_expiry = (datetime.now(UTC) + timedelta(seconds=120)).isoformat().replace("+00:00", "Z")
+    assert GitHubAuthProvider._compute_token_ttl(near_expiry) == 0
+
+    boundary_expiry = (
+        (datetime.now(UTC) + timedelta(seconds=330)).isoformat().replace("+00:00", "Z")
+    )
+    boundary_ttl = GitHubAuthProvider._compute_token_ttl(boundary_expiry)
+    assert 1 <= boundary_ttl <= 30
+
+    fake_redis = _FakeAsyncRedis()
+    expiry_to_return = "2020-01-01T00:00:00Z"
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/app/installations/88/access_tokens":
+            return httpx.Response(
+                201,
+                json={"token": "ghs_short_lived", "expires_at": expiry_to_return},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        provider = GitHubAuthProvider(
+            settings,
+            redis_client=fake_redis,  # type: ignore[arg-type]
+            http_client=client,
+        )
+        tok_expired = await provider.get_token(installation_id=88)
+        assert tok_expired.get_secret_value() == "ghs_short_lived"
+        assert fake_redis.set_calls == []
+
+        expiry_to_return = near_expiry
+        tok_near = await provider.get_token(installation_id=88)
+        assert tok_near.get_secret_value() == "ghs_short_lived"
+        assert fake_redis.set_calls == []
+
+        # Direct _write_cache with non-positive TTL must also be a strict no-op.
+        await provider._write_cache(
+            "gh_inst_token:88",
+            "ghs_short_lived",
+            ttl_seconds=0,
+            redis_client=fake_redis,  # type: ignore[arg-type]
+        )
+        assert fake_redis.set_calls == []
+
+
+@pytest.mark.asyncio
+async def test_invalidate_repo_installation_token_evicts_both_token_and_repo_mapping() -> None:
+    pem_private, _ = _generate_rsa_keypair()
+    settings = Settings(
+        _env_file=None,
+        github_app_id="12345",
+        github_private_key=SecretStr(pem_private),
+    )
+    fake_redis = _FakeAsyncRedis(
+        {
+            "gh_repo_inst:Org/Repo": "502",
+            "gh_inst_token:502": "ghs_stale_token_502",
+        }
+    )
+    provider = GitHubAuthProvider(
+        settings,
+        redis_client=fake_redis,  # type: ignore[arg-type]
+    )
+    await provider.invalidate_repo_installation_token("Org/Repo")
+    assert "gh_inst_token:502" not in fake_redis.store
+    assert "gh_repo_inst:Org/Repo" not in fake_redis.store
+
+    # Missing repo mapping entry is handled cleanly without error.
+    await provider.invalidate_repo_installation_token("Org/Absent")

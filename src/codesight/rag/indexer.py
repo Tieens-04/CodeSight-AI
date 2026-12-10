@@ -49,6 +49,7 @@ from codesight.rag.models import (
 from codesight.rag.qdrant_store import QdrantPointRef, QdrantZeroCodeStore
 from codesight.vcs._http import (
     REDIRECT_STATUSES,
+    is_github_too_large_response,
     origin_tuple,
     resolve_same_origin_redirect,
     stream_same_origin_bounded,
@@ -712,6 +713,14 @@ class GitHubRepoIndexClient:
             break
 
         if stream_res.status_code == 404:
+            return None
+        if is_github_too_large_response(stream_res.status_code, stream_res.body_bytes):
+            logger.warning(
+                "github_repo_index_blob_too_large",
+                repo=slug,
+                blob_sha=blob_sha[:12],
+                status_code=stream_res.status_code,
+            )
             return None
         if stream_res.status_code != 200:
             _raise_for_github_status(

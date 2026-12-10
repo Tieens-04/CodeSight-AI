@@ -58,6 +58,7 @@ from codesight.worker.sha_cache import (
     build_reduced_parsed_diff,
     compute_combined_tokens_saved_pct,
     compute_patch_fingerprint,
+    compute_review_profile_hash,
     is_full_blob_sha,
 )
 
@@ -263,6 +264,7 @@ async def execute_ai_pr_review(
     cache_context_mode: SHACacheContextMode = (
         "rag" if (qdrant_store is not None and blob_fetcher is not None) else "ast_only"
     )
+    review_profile_hash = compute_review_profile_hash(settings)
 
     if sha_cache is not None:
         lookup = await sha_cache.get_many(
@@ -270,6 +272,7 @@ async def execute_ai_pr_review(
             config_hash=repo_config.config_hash,
             files=parsed_diff.files,
             context_mode=cache_context_mode,
+            review_profile_hash=review_profile_hash,
         )
         cached_hits = lookup.hits
         uncached_files = list(lookup.misses)
@@ -379,9 +382,12 @@ async def execute_ai_pr_review(
 
             rag_ast_ms = max(0, int((time.perf_counter() - rag_ast_started) * 1000))
 
-            active_llm_factory = (
-                llm_factory if llm_factory is not None else LLMFactory(settings=settings)
-            )
+            owned_llm_factory: LLMFactory | None = None
+            if llm_factory is None:
+                owned_llm_factory = LLMFactory(settings=settings)
+                active_llm_factory = owned_llm_factory
+            else:
+                active_llm_factory = llm_factory
             review_context = PRReviewContext(
                 file_contexts=tuple(file_contexts),
                 assembled_context=assembled_context,
@@ -390,19 +396,23 @@ async def execute_ai_pr_review(
             )
             deferred_flush_sink: list[DeferredTelemetryHandle] = []
             llm_started = time.perf_counter()
-            with bind_pr_sla_deadline(settings.pr_review_sla_budget_seconds):
-                final_state = await run_pr_review_graph(
-                    parsed_diff=reduced_diff,
-                    llm_factory=active_llm_factory,
-                    review_context=review_context,
-                    pr_id=f"{repo_full_name}#{pr_number}",
-                    head_sha=head_sha,
-                    trace_id=trace_id,
-                    settings=settings,
-                    span_exporter=span_exporter,
-                    defer_telemetry_flush=defer_telemetry_flush,
-                    deferred_flush_sink=deferred_flush_sink,
-                )
+            try:
+                with bind_pr_sla_deadline(settings.pr_review_sla_budget_seconds):
+                    final_state = await run_pr_review_graph(
+                        parsed_diff=reduced_diff,
+                        llm_factory=active_llm_factory,
+                        review_context=review_context,
+                        pr_id=f"{repo_full_name}#{pr_number}",
+                        head_sha=head_sha,
+                        trace_id=trace_id,
+                        settings=settings,
+                        span_exporter=span_exporter,
+                        defer_telemetry_flush=defer_telemetry_flush,
+                        deferred_flush_sink=deferred_flush_sink,
+                    )
+            finally:
+                if owned_llm_factory is not None:
+                    await owned_llm_factory.aclose()
             llm_graph_ms = max(0, int((time.perf_counter() - llm_started) * 1000))
             if deferred_flush_sink:
                 pending_telemetry_flush = deferred_flush_sink[0]
@@ -470,6 +480,7 @@ async def execute_ai_pr_review(
                             config_hash=repo_config.config_hash,
                             patch_fingerprint=compute_patch_fingerprint(pf),
                             context_mode=cache_context_mode,
+                            review_profile_hash=review_profile_hash,
                             findings=tuple(fresh_by_file.get(norm_path, ())),
                             net_delta_cc=fc.net_delta_cc,
                             high_cc_count=fc.high_cc_count,
@@ -481,6 +492,7 @@ async def execute_ai_pr_review(
                         config_hash=repo_config.config_hash,
                         entries=cache_entries,
                         context_mode=cache_context_mode,
+                        review_profile_hash=review_profile_hash,
                     )
 
         cached_findings: list[VerifiedFinding] = []
@@ -612,6 +624,38 @@ async def execute_ai_pr_review(
         raise
 
 
+async def acquire_pr_review_xact_lock(
+    session: AsyncSession,
+    *,
+    repo_id: uuid.UUID,
+    pr_number: int,
+) -> bool:
+    """Acquire a PostgreSQL transaction-scoped advisory lock per `(repo_id, pr_number)`."""
+    get_bind = getattr(session, "get_bind", None)
+    if not callable(get_bind):
+        return False
+    try:
+        bind = get_bind()
+    except Exception:
+        return False
+    if getattr(getattr(bind, "dialect", None), "name", None) != "postgresql":
+        return False
+    await session.execute(
+        sa.text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))").bindparams(
+            lock_key=f"pr_review:{repo_id}:{pr_number}"
+        )
+    )
+    return True
+
+
+def build_webhook_status_update_stmt(delivery_id: str, webhook_status: str) -> sa.Update:
+    """Build a monotonic WebhookEvent status UPDATE that never downgrades 'processed'."""
+    stmt = sa.update(WebhookEvent).where(WebhookEvent.delivery_id == delivery_id)
+    if webhook_status != "processed":
+        stmt = stmt.where(WebhookEvent.status != "processed")
+    return stmt.values(status=webhook_status)
+
+
 async def persist_pr_review_result(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -633,11 +677,7 @@ async def persist_pr_review_result(
     """Persist `PRReview` and `ReviewFinding` rows (plus `WebhookEvent` status) to PostgreSQL."""
     async with session_factory() as session:
         if delivery_id:
-            await session.execute(
-                sa.update(WebhookEvent)
-                .where(WebhookEvent.delivery_id == delivery_id)
-                .values(status=webhook_status)
-            )
+            await session.execute(build_webhook_status_update_stmt(delivery_id, webhook_status))
 
         target_repo_uuid: uuid.UUID | None = None
         parsed_repo_uuid = parse_uuid(repo_id)
@@ -668,6 +708,11 @@ async def persist_pr_review_result(
         )
 
         if review_status == "completed":
+            await acquire_pr_review_xact_lock(
+                session,
+                repo_id=target_repo_uuid,
+                pr_number=pr_number,
+            )
             await session.execute(
                 sa.update(PRReview)
                 .where(

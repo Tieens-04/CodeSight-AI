@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import importlib.util
+import threading
+import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -120,3 +124,43 @@ async def isolated_postgres_dsn() -> AsyncIterator[str]:
             await cleanup_conn.execute(f'DROP DATABASE IF EXISTS "{db_name}"')
         finally:
             await cleanup_conn.close()
+
+
+class SlidingWindowRPMPacer:
+    """Session-safe sliding-window pacer keeping live Gemini Free Tier RPM bounded."""
+
+    def __init__(self, *, max_calls_per_window: int = 8, window_seconds: float = 60.0) -> None:
+        if max_calls_per_window < 1:
+            raise ValueError("max_calls_per_window must be >= 1")
+        self._max_calls = max_calls_per_window
+        self._window = window_seconds
+        self._timestamps: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    async def wait_for_slot(self, estimated_calls: int = 3) -> None:
+        needed = min(max(1, estimated_calls), self._max_calls)
+        while True:
+            sleep_for = 0.0
+            with self._lock:
+                now = time.monotonic()
+                while self._timestamps and now - self._timestamps[0] >= self._window:
+                    self._timestamps.popleft()
+                if len(self._timestamps) + needed <= self._max_calls or not self._timestamps:
+                    return
+                oldest = self._timestamps[0]
+                sleep_for = max(0.5, (oldest + self._window) - now + 0.5)
+            await asyncio.sleep(sleep_for)
+
+    def record_calls(self, count: int) -> None:
+        if count <= 0:
+            return
+        now = time.monotonic()
+        with self._lock:
+            for _ in range(count):
+                self._timestamps.append(now)
+
+
+@pytest.fixture(scope="session")
+def live_gemini_rpm_pacer() -> SlidingWindowRPMPacer:
+    """Share a Free-Tier RPM budget across opt-in live Gemini integration tests."""
+    return SlidingWindowRPMPacer(max_calls_per_window=8, window_seconds=60.0)

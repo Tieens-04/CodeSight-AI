@@ -34,6 +34,7 @@ from codesight.vcs._http import (
 from codesight.vcs.github_auth import (
     GitHubAuthError,
     GitHubAuthProvider,
+    refresh_auth_headers_on_401,
     validate_repo_full_name,
 )
 
@@ -155,7 +156,7 @@ def parse_repo_config_yaml(
 
     try:
         parsed = yaml.load(text, Loader=_NoAliasSafeLoader)
-    except yaml.YAMLError as exc:
+    except (yaml.YAMLError, RecursionError) as exc:
         logger.warning(
             "repo_config_invalid_fallback",
             source=source,
@@ -252,6 +253,56 @@ class RepoConfigLoader:
                 return None
         return None
 
+    async def _fetch_config_outcomes(
+        self,
+        client: httpx.AsyncClient,
+        urls: list[str],
+        *,
+        headers: dict[str, str],
+        slug: str,
+    ) -> list[httpx.Response | None]:
+        # Probe .codesight.yaml and .codesight.yml concurrently; cancel .yml if .yaml resolves.
+        probe_tasks = [
+            asyncio.create_task(self._get_same_origin(client, url, headers=headers)) for url in urls
+        ]
+        try:
+            outcomes: list[httpx.Response | None] = []
+            for idx, task in enumerate(probe_tasks):
+                try:
+                    resp = await task
+                except BaseException as exc:
+                    for remaining_task in probe_tasks[idx + 1 :]:
+                        if not remaining_task.done():
+                            remaining_task.cancel()
+                    if probe_tasks[idx + 1 :]:
+                        await asyncio.gather(*probe_tasks[idx + 1 :], return_exceptions=True)
+                    if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
+                        logger.warning(
+                            "repo_config_transient_error",
+                            repo=slug,
+                            error_type=type(exc).__name__,
+                        )
+                        raise RetryableTaskError(
+                            f"Transient network failure reading "
+                            f"{CONFIG_FILENAMES[idx]} from '{slug}'."
+                        ) from exc
+                    raise
+                outcomes.append(resp)
+                if resp is None or resp.status_code != 404:
+                    for remaining_task in probe_tasks[idx + 1 :]:
+                        if not remaining_task.done():
+                            remaining_task.cancel()
+                    if probe_tasks[idx + 1 :]:
+                        await asyncio.gather(*probe_tasks[idx + 1 :], return_exceptions=True)
+                    break
+            return outcomes
+        finally:
+            pending = [task for task in probe_tasks if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
     async def load(
         self,
         repo_full_name: str,
@@ -276,153 +327,136 @@ class RepoConfigLoader:
                 f"{self._base_url}/repos/{slug}/contents/{filename}?ref={encoded_ref}"
                 for filename in CONFIG_FILENAMES
             ]
-            # Probe .codesight.yaml and .codesight.yml concurrently; cancel .yml if .yaml resolves.
-            probe_tasks = [
-                asyncio.create_task(self._get_same_origin(client, url, headers=headers))
-                for url in urls
-            ]
-            try:
-                outcomes: list[httpx.Response | None] = []
-                for idx, task in enumerate(probe_tasks):
-                    try:
-                        resp = await task
-                    except BaseException as exc:
-                        for remaining_task in probe_tasks[idx + 1 :]:
-                            if not remaining_task.done():
-                                remaining_task.cancel()
-                        if probe_tasks[idx + 1 :]:
-                            await asyncio.gather(*probe_tasks[idx + 1 :], return_exceptions=True)
-                        if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
-                            logger.warning(
-                                "repo_config_transient_error",
-                                repo=slug,
-                                error_type=type(exc).__name__,
-                            )
-                            raise RetryableTaskError(
-                                f"Transient network failure reading "
-                                f"{CONFIG_FILENAMES[idx]} from '{slug}'."
-                            ) from exc
-                        raise
-                    outcomes.append(resp)
-                    if resp is None or resp.status_code != 404:
-                        for remaining_task in probe_tasks[idx + 1 :]:
-                            if not remaining_task.done():
-                                remaining_task.cancel()
-                        if probe_tasks[idx + 1 :]:
-                            await asyncio.gather(*probe_tasks[idx + 1 :], return_exceptions=True)
-                        break
-            finally:
-                pending = [task for task in probe_tasks if not task.done()]
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-
-            for filename, resp in zip(CONFIG_FILENAMES, outcomes, strict=False):
-                if resp is None:
-                    logger.warning(
-                        "repo_config_invalid_fallback",
-                        source=filename,
-                        reason="blocked_redirect",
-                    )
-                    return RepoConfig()
-
-                code = resp.status_code
-                if code == 404:
-                    continue
-
-                if code == 429 or (code == 403 and is_rate_limited_403(resp.headers)):
-                    delay = parse_retry_after_header(resp.headers)
-                    logger.warning(
-                        "repo_config_rate_limited",
-                        repo=slug,
-                        status_code=code,
-                        retry_after_seconds=delay,
-                    )
-                    raise RateLimitTaskError(
-                        f"GitHub rate limit ({code}) while reading {filename} for '{slug}'.",
-                        retry_after_seconds=delay,
-                    )
-
-                if code in {401, 403}:
-                    if code == 401 and installation_id is not None:
-                        await self._auth.invalidate_installation_token(installation_id)
-                    logger.error("repo_config_auth_error", repo=slug, status_code=code)
-                    raise GitHubAuthError(
-                        f"GitHub Contents API returned HTTP {code} for '{slug}'.",
-                        status_code=code,
-                    )
-
-                if 500 <= code < 600:
-                    logger.warning("repo_config_transient_error", repo=slug, status_code=code)
-                    raise RetryableTaskError(
-                        f"GitHub Contents API returned HTTP {code} for '{slug}'."
-                    )
-
-                if code != 200:
-                    logger.warning(
-                        "repo_config_invalid_fallback",
-                        source=filename,
-                        reason=f"unexpected_http_{code}",
-                    )
-                    return RepoConfig()
-
-                try:
-                    body = resp.json()
-                except ValueError:
-                    logger.warning(
-                        "repo_config_invalid_fallback",
-                        source=filename,
-                        reason="invalid_json_envelope",
-                    )
-                    return RepoConfig()
-
-                if not isinstance(body, dict) or body.get("type") != "file":
-                    logger.warning(
-                        "repo_config_invalid_fallback",
-                        source=filename,
-                        reason="non_file_entry",
-                    )
-                    return RepoConfig()
-
-                declared_size = body.get("size")
-                if isinstance(declared_size, int) and declared_size > MAX_REPO_CONFIG_BYTES:
-                    logger.warning(
-                        "repo_config_invalid_fallback",
-                        source=filename,
-                        reason="oversize",
-                    )
-                    return RepoConfig()
-
-                encoding = body.get("encoding")
-                raw_b64 = body.get("content")
-                if encoding != "base64" or not isinstance(raw_b64, str):
-                    logger.warning(
-                        "repo_config_invalid_fallback",
-                        source=filename,
-                        reason="unsupported_encoding",
-                    )
-                    return RepoConfig()
-
-                compact_b64 = "".join(raw_b64.split())
-                try:
-                    decoded_bytes = base64.b64decode(compact_b64.encode("ascii"), validate=True)
-                except (binascii.Error, UnicodeEncodeError, ValueError):
-                    logger.warning(
-                        "repo_config_invalid_fallback",
-                        source=filename,
-                        reason="invalid_base64",
-                    )
-                    return RepoConfig()
-
-                cfg = parse_repo_config_yaml(decoded_bytes, source=filename)
-                logger.info(
-                    "repo_config_loaded",
-                    repo=slug,
-                    source=filename,
-                    config_hash=cfg.config_hash,
+            for attempt in range(2):
+                outcomes = await self._fetch_config_outcomes(
+                    client, urls, headers=headers, slug=slug
                 )
-                return cfg
+                retry_headers: dict[str, str] | None = None
+
+                for filename, resp in zip(CONFIG_FILENAMES, outcomes, strict=False):
+                    if resp is None:
+                        logger.warning(
+                            "repo_config_invalid_fallback",
+                            source=filename,
+                            reason="blocked_redirect",
+                        )
+                        return RepoConfig()
+
+                    code = resp.status_code
+                    if code == 404:
+                        continue
+
+                    if code == 429 or (code == 403 and is_rate_limited_403(resp.headers)):
+                        delay = parse_retry_after_header(resp.headers)
+                        logger.warning(
+                            "repo_config_rate_limited",
+                            repo=slug,
+                            status_code=code,
+                            retry_after_seconds=delay,
+                        )
+                        raise RateLimitTaskError(
+                            f"GitHub rate limit ({code}) while reading {filename} for '{slug}'.",
+                            retry_after_seconds=delay,
+                        )
+
+                    if code == 401:
+                        retry_headers = await refresh_auth_headers_on_401(
+                            self._auth,
+                            installation_id=installation_id,
+                            repo_full_name=slug,
+                            failed_headers=headers,
+                            allow_refresh=(attempt == 0),
+                        )
+                        if retry_headers is not None:
+                            break
+                        logger.error("repo_config_auth_error", repo=slug, status_code=code)
+                        raise GitHubAuthError(
+                            f"GitHub Contents API returned HTTP {code} for '{slug}'.",
+                            status_code=code,
+                        )
+
+                    if code == 403:
+                        logger.error("repo_config_auth_error", repo=slug, status_code=code)
+                        raise GitHubAuthError(
+                            f"GitHub Contents API returned HTTP {code} for '{slug}'.",
+                            status_code=code,
+                        )
+
+                    if 500 <= code < 600:
+                        logger.warning("repo_config_transient_error", repo=slug, status_code=code)
+                        raise RetryableTaskError(
+                            f"GitHub Contents API returned HTTP {code} for '{slug}'."
+                        )
+
+                    if code != 200:
+                        logger.warning(
+                            "repo_config_invalid_fallback",
+                            source=filename,
+                            reason=f"unexpected_http_{code}",
+                        )
+                        return RepoConfig()
+
+                    try:
+                        body = resp.json()
+                    except ValueError:
+                        logger.warning(
+                            "repo_config_invalid_fallback",
+                            source=filename,
+                            reason="invalid_json_envelope",
+                        )
+                        return RepoConfig()
+
+                    if not isinstance(body, dict) or body.get("type") != "file":
+                        logger.warning(
+                            "repo_config_invalid_fallback",
+                            source=filename,
+                            reason="non_file_entry",
+                        )
+                        return RepoConfig()
+
+                    declared_size = body.get("size")
+                    if isinstance(declared_size, int) and declared_size > MAX_REPO_CONFIG_BYTES:
+                        logger.warning(
+                            "repo_config_invalid_fallback",
+                            source=filename,
+                            reason="oversize",
+                        )
+                        return RepoConfig()
+
+                    encoding = body.get("encoding")
+                    raw_b64 = body.get("content")
+                    if encoding != "base64" or not isinstance(raw_b64, str):
+                        logger.warning(
+                            "repo_config_invalid_fallback",
+                            source=filename,
+                            reason="unsupported_encoding",
+                        )
+                        return RepoConfig()
+
+                    compact_b64 = "".join(raw_b64.split())
+                    try:
+                        decoded_bytes = base64.b64decode(compact_b64.encode("ascii"), validate=True)
+                    except (binascii.Error, UnicodeEncodeError, ValueError):
+                        logger.warning(
+                            "repo_config_invalid_fallback",
+                            source=filename,
+                            reason="invalid_base64",
+                        )
+                        return RepoConfig()
+
+                    cfg = parse_repo_config_yaml(decoded_bytes, source=filename)
+                    logger.info(
+                        "repo_config_loaded",
+                        repo=slug,
+                        source=filename,
+                        config_hash=cfg.config_hash,
+                    )
+                    return cfg
+
+                if retry_headers is not None:
+                    headers = retry_headers
+                    continue
+                break
 
         logger.info("repo_config_not_found", repo=slug, ref=effective_ref)
         return RepoConfig()

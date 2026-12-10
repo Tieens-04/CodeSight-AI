@@ -414,6 +414,48 @@ def parse_git_status_porcelain(porcelain_output: str) -> ParsedGitStatus:
     )
 
 
+GIT_NAME_STATUS_CODES: frozenset[str] = frozenset({"A", "M", "D", "R", "C", "T", "U"})
+
+
+def parse_git_name_status(name_status_output: str) -> tuple[list[str], list[str]]:
+    modified: list[str] = []
+    deleted: list[str] = []
+    modified_seen: set[str] = set()
+    deleted_seen: set[str] = set()
+
+    for raw_line in (name_status_output or "").splitlines():
+        if not raw_line.strip():
+            continue
+        parts = raw_line.split("\t")
+        if len(parts) < 2:
+            continue
+        code = parts[0].strip()
+        if not code or code[0] not in GIT_NAME_STATUS_CODES:
+            continue
+        if code[0] in {"R", "C"}:
+            if len(parts) < 3 or not (len(code) == 1 or code[1:].isdigit()):
+                continue
+        elif len(code) != 1:
+            continue
+
+        file_path = normalize_slashes(unquote_git_path(parts[-1]))
+        if not file_path or _is_ignored_workflow_path(file_path):
+            continue
+
+        if code[0] == "D":
+            if file_path in modified_seen:
+                modified_seen.remove(file_path)
+                modified = [f for f in modified if f != file_path]
+            if file_path not in deleted_seen:
+                deleted_seen.add(file_path)
+                deleted.append(file_path)
+        elif file_path not in modified_seen:
+            modified_seen.add(file_path)
+            modified.append(file_path)
+
+    return modified, deleted
+
+
 def classify_scopes(live_files: list[str], deleted_files: list[str] | None = None) -> ScopeSummary:
     all_files = [normalize_slashes(f) for f in [*live_files, *(deleted_files or [])]]
 
@@ -1802,24 +1844,18 @@ def collect_working_tree_context(repo_root: Path, ticket: str | None = None) -> 
             repo_root,
         )
         if rc_branch_diff == 0:
+            diff_modified, diff_deleted = parse_git_name_status(branch_diff_out)
             modified_seen = set(modified_files)
             deleted_seen = set(deleted_files)
-            for raw_line in branch_diff_out.splitlines():
-                if not raw_line.strip():
-                    continue
-                parts = raw_line.split("\t")
-                code = parts[0]
-                file_path = normalize_slashes(unquote_git_path(parts[-1]))
-                if not file_path or _is_ignored_workflow_path(file_path):
-                    continue
-                if code.startswith("D"):
-                    if file_path in modified_seen:
-                        modified_seen.remove(file_path)
-                        modified_files = [f for f in modified_files if f != file_path]
-                    if file_path not in deleted_seen:
-                        deleted_seen.add(file_path)
-                        deleted_files.append(file_path)
-                elif file_path not in modified_seen:
+            for file_path in diff_deleted:
+                if file_path in modified_seen:
+                    modified_seen.remove(file_path)
+                    modified_files = [f for f in modified_files if f != file_path]
+                if file_path not in deleted_seen:
+                    deleted_seen.add(file_path)
+                    deleted_files.append(file_path)
+            for file_path in diff_modified:
+                if file_path not in modified_seen:
                     modified_seen.add(file_path)
                     modified_files.append(file_path)
 
@@ -2037,6 +2073,54 @@ def summarize_pytest_output(output: str) -> str:
     if summary_line and cov_pct:
         return f"{summary_line} · cov {cov_pct}"
     return summary_line or lines[-1]
+
+
+def build_pytest_gate_commands(
+    uv_bin: str,
+    *,
+    skip_integration: bool,
+    integration_targets: list[str] | None,
+) -> tuple[list[str], list[str] | None]:
+    """Build Gate 4 (`not live` / `not integration`) and Gate 5 (`integration and not live`) cmds."""
+    gate4_marker = (
+        "not integration and not live"
+        if (skip_integration or integration_targets is not None)
+        else "not live"
+    )
+    gate4_cmd = [uv_bin, "run", "pytest", "-m", gate4_marker, "--cov=src", "--cov-fail-under=80"]
+    if integration_targets is None:
+        return gate4_cmd, None
+    targets = (
+        []
+        if (len(integration_targets) == 0 or integration_targets == ["all"])
+        else list(integration_targets)
+    )
+    gate5_cmd = [uv_bin, "run", "pytest", "-m", "integration and not live", *targets]
+    return gate4_cmd, gate5_cmd
+
+
+def build_kpi_guard_commands(python_bin: str, repo_root: Path) -> list[tuple[str, str, list[str]]]:
+    """Build Gate 6 KPI self-test and committed live benchmark verification commands."""
+    kpi_guard = repo_root / ".agents/skills/codesight-kpi-benchmark/scripts/check_kpi_gates.py"
+    if not kpi_guard.exists():
+        return []
+    commands: list[tuple[str, str, list[str]]] = [
+        (
+            "KPI Gate Guard",
+            "check_kpi_gates.py --self-test",
+            [python_bin, str(kpi_guard), "--self-test"],
+        )
+    ]
+    report_path = repo_root / "evals/results/latest_benchmark.json"
+    if report_path.exists():
+        commands.append(
+            (
+                "KPI Live Benchmark Guard",
+                "check_kpi_gates.py --report evals/results/latest_benchmark.json --require-live",
+                [python_bin, str(kpi_guard), "--report", str(report_path), "--require-live"],
+            )
+        )
+    return commands
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -2260,13 +2344,18 @@ def main(argv: list[str] | None = None) -> int:
         failures.append(("Mypy Strict", out_mypy))
 
     # 4. Pytest + Branch Coverage >= 80%
-    pytest_cmd = [uv_bin, "run", "pytest", "--cov=src", "--cov-fail-under=80"]
+    pytest_cmd, int_cmd = build_pytest_gate_commands(
+        uv_bin,
+        skip_integration=args.skip_integration,
+        integration_targets=args.integration,
+    )
+    gate4_display = f'uv run pytest -m "{pytest_cmd[4]}" --cov=src --cov-fail-under=80'
     rc_cov, out_cov, sec_cov = _run_proc(pytest_cmd, repo_root)
     cov_tail = summarize_pytest_output(out_cov)
     gates.append(
         GateRecord(
             name="Pytest + Coverage (>=80%)",
-            command="uv run pytest --cov=src --cov-fail-under=80",
+            command=gate4_display,
             status="PASS" if rc_cov == 0 else "FAIL",
             detail=f"{sec_cov:.1f}s ({cov_tail})",
         )
@@ -2274,22 +2363,20 @@ def main(argv: list[str] | None = None) -> int:
     if rc_cov != 0:
         failures.append(("Pytest + Coverage (>=80%)", out_cov))
 
-    # 5. Live Integration Tests (`-m integration`)
+    # 5. Live Integration Tests (`-m "integration and not live"`)
     needs_integration = (
         ctx.scopes.touches_api_worker_db or ctx.scopes.touches_alembic or ctx.scopes.touches_ast_rag
     )
-    if args.integration is not None:
-        targets = (
-            []
-            if (len(args.integration) == 0 or args.integration == ["all"])
-            else list(args.integration)
+    if int_cmd is not None:
+        targets_tail = int_cmd[5:]
+        gate5_display = 'uv run pytest -m "integration and not live"' + (
+            f" {' '.join(targets_tail)}" if targets_tail else ""
         )
-        int_cmd = [uv_bin, "run", "pytest", "-m", "integration", *targets]
         rc_int, out_int, sec_int = _run_proc(int_cmd, repo_root)
         gates.append(
             GateRecord(
                 name="Live Integration Tests",
-                command=" ".join(["uv", "run", "pytest", "-m", "integration", *targets]),
+                command=gate5_display,
                 status="PASS" if rc_int == 0 else "FAIL",
                 detail=f"{sec_int:.1f}s ({summarize_pytest_output(out_int)})",
             )
@@ -2360,22 +2447,20 @@ def main(argv: list[str] | None = None) -> int:
                 failures.append(("Diff & HTTP-422 Guard", out_dg))
 
     if ctx.scopes.touches_scoring_radar_evals or args.all_guards:
-        kpi_guard = repo_root / ".agents/skills/codesight-kpi-benchmark/scripts/check_kpi_gates.py"
-        if kpi_guard.exists():
-            rc_kpi, out_kpi, sec_kpi = _run_proc(
-                [sys.executable, str(kpi_guard), "--self-test"],
-                repo_root,
-            )
+        for gate_name, gate_cmd_display, kpi_cmd in build_kpi_guard_commands(
+            sys.executable, repo_root
+        ):
+            rc_kpi, out_kpi, sec_kpi = _run_proc(kpi_cmd, repo_root)
             gates.append(
                 GateRecord(
-                    name="KPI Gate Guard",
-                    command="check_kpi_gates.py --self-test",
+                    name=gate_name,
+                    command=gate_cmd_display,
                     status="PASS" if rc_kpi == 0 else "FAIL",
                     detail=f"{sec_kpi:.1f}s",
                 )
             )
             if rc_kpi != 0:
-                failures.append(("KPI Gate Guard", out_kpi))
+                failures.append((gate_name, out_kpi))
 
     # 7. Pre-Close Audit (when --preclose passed)
     if args.preclose:
