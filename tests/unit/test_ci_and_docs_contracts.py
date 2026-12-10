@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import re
+import sys
 import textwrap
 import tomllib
 from pathlib import Path
@@ -165,7 +167,7 @@ def test_ci_workflow_structure_and_gates() -> None:
     pytest_step_env = pytest_step.get("env", {})
     assert pytest_step_env.get("CODESIGHT_QDRANT_CONTAINER") == "${{ job.services.qdrant.id }}"
     pytest_step_run = str(pytest_step.get("run", ""))
-    assert "not live_gemini and not opt_in_live and not ca26_live" in pytest_step_run
+    assert '-m "not live"' in pytest_step_run
     assert "--cov=src" in pytest_step_run
     assert "--cov-fail-under=80" in pytest_step_run
     assert "--cov-report=json:.coverage.json" in pytest_step_run
@@ -185,6 +187,7 @@ def test_ci_workflow_structure_and_gates() -> None:
     assert "docker compose -f docker-compose.yml config -q" in docker_runs
     assert "docker compose -p codesight build" in docker_runs
     assert "docker run --rm codesight-ai:local codesight version" in docker_runs
+    assert "load_benchmark_overlay" in docker_runs
 
 
 def test_adr_index_and_five_madr_files() -> None:
@@ -373,3 +376,142 @@ def test_live_demo_assets_and_runbook_contracts() -> None:
         assert required_benchmark_ref in benchmark_text, (
             f"docs/benchmark_results.md missing {required_benchmark_ref!r}"
         )
+
+
+def test_pyproject_declares_live_pytest_marker() -> None:
+    """Verify pyproject.toml registers the `live` marker for strict_markers=true."""
+    pyproject_data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
+    markers = pyproject_data["tool"]["pytest"]["ini_options"]["markers"]
+    assert any(isinstance(m, str) and m.startswith("live:") for m in markers)
+
+
+def test_dockerfile_and_dockerignore_contracts() -> None:
+    """Verify pinned uv tag, benchmark JSON copy in runtime image, and slim build context."""
+    dockerfile_text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert ":latest" not in dockerfile_text
+    assert "ghcr.io/astral-sh/uv:0.13.8" in dockerfile_text
+    assert "evals/results/latest_benchmark.json" in dockerfile_text
+
+    ignore_raw = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    ignore_lines = {ln.strip() for ln in ignore_raw.splitlines() if ln.strip()}
+    for excluded in ("graphify-out", "evals/cassettes", "evals/dataset"):
+        assert excluded in ignore_lines, f".dockerignore missing {excluded!r}"
+    assert "evals" not in ignore_lines
+    assert "evals/results" not in ignore_lines
+
+
+def test_docker_compose_hardening_and_redis_password_contracts() -> None:
+    """Verify codesight-migrate hardening and codesight-redis conditional REDIS_PASSWORD support."""
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+
+    migrate = services["codesight-migrate"]
+    assert migrate.get("read_only") is True
+    assert "no-new-privileges:true" in migrate.get("security_opt", [])
+    assert any(str(entry).startswith("/tmp:") for entry in migrate.get("tmpfs", []))
+
+    redis_svc = services["codesight-redis"]
+    assert "127.0.0.1:${REDIS_PORT:-6381}:6379" in redis_svc.get("ports", [])
+    redis_env = redis_svc.get("environment", {})
+    assert isinstance(redis_env, dict) and "REDIS_PASSWORD" in redis_env
+
+    raw_cmd = redis_svc.get("command")
+    cmd_text = (
+        " ".join(str(part) for part in raw_cmd) if isinstance(raw_cmd, list) else str(raw_cmd)
+    )
+    assert "--requirepass" in cmd_text
+    assert "REDIS_PASSWORD" in cmd_text
+    assert "exec docker-entrypoint.sh" in cmd_text
+
+    hc_test = redis_svc.get("healthcheck", {}).get("test", [])
+    hc_text = " ".join(str(part) for part in hc_test) if isinstance(hc_test, list) else str(hc_test)
+    assert "REDISCLI_AUTH" in hc_text
+    assert "REDIS_PASSWORD" in hc_text
+    assert "PONG" in hc_text
+    assert "= PONG" in hc_text
+
+
+def test_preclose_audit_marker_filter_and_core_package_coverage(tmp_path: Path) -> None:
+    """Verify preclose_audit.py filters `-m not live` and checks >=80% per core package."""
+    script_path = (
+        REPO_ROOT
+        / ".agents"
+        / "skills"
+        / "codesight-jira-workflow"
+        / "scripts"
+        / "preclose_audit.py"
+    )
+    spec = importlib.util.spec_from_file_location("test_preclose_audit_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod: Any = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    cov_json = tmp_path / "cov.json"
+    cmd_filtered = mod.build_pytest_cov_cmd(
+        "uv", include_live_gemini=False, has_src=True, cov_json_path=cov_json
+    )
+    assert "-m" in cmd_filtered
+    m_idx = cmd_filtered.index("-m")
+    assert cmd_filtered[m_idx + 1] == "not live"
+    assert "--cov=src" in cmd_filtered
+    assert "--cov-fail-under=80" in cmd_filtered
+    assert f"--cov-report=json:{cov_json}" in cmd_filtered
+
+    cmd_live = mod.build_pytest_cov_cmd("uv", include_live_gemini=True, has_src=True)
+    assert "-m" not in cmd_live
+
+    pass_payload = {
+        "files": {
+            "src\\codesight\\diff\\parser.py": {
+                "summary": {
+                    "covered_lines": 80,
+                    "num_statements": 90,
+                    "covered_branches": 10,
+                    "num_branches": 10,
+                }
+            },
+            "src/codesight/ast_engine/registry.py": {
+                "summary": {
+                    "covered_lines": 40,
+                    "num_statements": 45,
+                    "covered_branches": 5,
+                    "num_branches": 5,
+                }
+            },
+            "src/codesight/rag/retriever.py": {
+                "summary": {
+                    "covered_lines": 40,
+                    "num_statements": 45,
+                    "covered_branches": 5,
+                    "num_branches": 5,
+                }
+            },
+            "src/codesight/scoring/debt_scorer.py": {
+                "summary": {
+                    "covered_lines": 40,
+                    "num_statements": 45,
+                    "covered_branches": 5,
+                    "num_branches": 5,
+                }
+            },
+        }
+    }
+    pass_path = tmp_path / "cov_pass.json"
+    pass_path.write_text(json.dumps(pass_payload), encoding="utf-8")
+    errors_ok, summaries_ok = mod.check_core_package_coverage(pass_path)
+    assert errors_ok == []
+    assert len(summaries_ok) == 4
+
+    fail_payload = json.loads(json.dumps(pass_payload))
+    fail_payload["files"]["src/codesight/rag/retriever.py"]["summary"] = {
+        "covered_lines": 60,
+        "num_statements": 80,
+        "covered_branches": 10,
+        "num_branches": 20,
+    }
+    fail_path = tmp_path / "cov_fail.json"
+    fail_path.write_text(json.dumps(fail_payload), encoding="utf-8")
+    errors_fail, _ = mod.check_core_package_coverage(fail_path)
+    assert len(errors_fail) == 1
+    assert "src/codesight/rag" in errors_fail[0]

@@ -15,6 +15,7 @@ from typing import Any, Final
 import structlog
 
 DEFAULT_EPHEMERAL_PREFIX: Final[str] = "codesight-ws-"
+_MAX_CLEANUP_ATTEMPTS: Final[int] = 3
 
 logger = structlog.get_logger("codesight.core.ephemeral")
 
@@ -47,6 +48,15 @@ def _chmod_parent_if_inside_root(target_path: str, ws_root: Path | None) -> None
         pass
 
 
+def _chmod_non_symlink(path: str | Path, mode: int) -> None:
+    if os.path.islink(path):
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def _on_rmtree_error(
     func: Callable[..., Any],
     target_path: str,
@@ -55,10 +65,10 @@ def _on_rmtree_error(
     ws_root: Path | None = None,
 ) -> None:
     _chmod_parent_if_inside_root(target_path, ws_root)
-    if not os.path.islink(target_path):
-        mode = stat.S_IRWXU if os.path.isdir(target_path) else (stat.S_IWRITE | stat.S_IREAD)
-        os.chmod(target_path, mode)
-    func(target_path)
+    mode = stat.S_IRWXU if os.path.isdir(target_path) else (stat.S_IWRITE | stat.S_IREAD)
+    _chmod_non_symlink(target_path, mode)
+    if func in (os.unlink, os.remove, os.rmdir):
+        func(target_path)
 
 
 def _make_rmtree_error_handler(
@@ -70,15 +80,38 @@ def _make_rmtree_error_handler(
     return _handler
 
 
-def _cleanup_workspace_dir(ws_path: Path) -> None:
+def _chmod_tree_writable(ws_path: Path) -> None:
+    _chmod_non_symlink(ws_path, stat.S_IRWXU)
+    for root, dirnames, filenames in os.walk(ws_path, topdown=True, followlinks=False):
+        for dirname in dirnames:
+            _chmod_non_symlink(os.path.join(root, dirname), stat.S_IRWXU)
+        for filename in filenames:
+            _chmod_non_symlink(os.path.join(root, filename), stat.S_IWRITE | stat.S_IREAD)
+
+
+def _cleanup_workspace_dir(
+    ws_path: Path,
+    *,
+    max_attempts: int = _MAX_CLEANUP_ATTEMPTS,
+) -> None:
     if not ws_path.exists():
         return
-    try:
-        shutil.rmtree(ws_path, onexc=_make_rmtree_error_handler(ws_path))
-    except OSError as exc:
+    last_exc: OSError | None = None
+    handler = _make_rmtree_error_handler(ws_path)
+    for attempt in range(max_attempts):
+        try:
+            shutil.rmtree(ws_path, onexc=handler)
+            return
+        except OSError as exc:
+            last_exc = exc
+            if not ws_path.exists():
+                return
+            if attempt + 1 < max_attempts:
+                _chmod_tree_writable(ws_path)
+    if last_exc is not None and ws_path.exists():
         logger.error(
             "ephemeral_workspace_cleanup_failed",
-            error_type=type(exc).__name__,
+            error_type=type(last_exc).__name__,
         )
 
 

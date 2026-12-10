@@ -87,6 +87,7 @@ testpaths = ["tests"]
 strict_markers = true
 markers = [
     "integration: tests requiring live local Docker services (PostgreSQL 5433 / Redis 6381 / Qdrant 6333-6334)",
+    "live: opt-in tests calling external live APIs (Gemini, Langfuse Cloud, GitHub)",
 ]
 
 [tool.coverage.run]

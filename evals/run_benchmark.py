@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -59,8 +60,21 @@ DEFAULT_MARKDOWN_PATH: Final[Path] = (
     Path(__file__).resolve().parent.parent / "docs" / "benchmark_results.md"
 )
 _OUTER_SEMAPHORE_CAPACITY: Final[int] = 64
+_PRESERVED_SECTION_RE: Final[re.Pattern[str]] = re.compile(r"(?m)^## 4\.")
 
 logger = structlog.get_logger(__name__)
+
+
+def merge_benchmark_markdown(rendered: str, existing: str | None) -> str:
+    """Preserve manual Section 4+ (`CA-28`) blocks when regenerating benchmark markdown."""
+    base = rendered.rstrip()
+    if existing:
+        match = _PRESERVED_SECTION_RE.search(existing)
+        if match is not None:
+            preserved = existing[match.start() :].strip()
+            if preserved:
+                return f"{base}\n\n{preserved}\n"
+    return f"{base}\n"
 
 
 class JudgeProtocol(Protocol):
@@ -669,7 +683,13 @@ async def run_benchmark(
 
     if resolved_markdown is not None:
         resolved_markdown.parent.mkdir(parents=True, exist_ok=True)
-        resolved_markdown.write_text(render_benchmark_markdown(report), encoding="utf-8")
+        existing_markdown = (
+            resolved_markdown.read_text(encoding="utf-8") if resolved_markdown.is_file() else None
+        )
+        resolved_markdown.write_text(
+            merge_benchmark_markdown(render_benchmark_markdown(report), existing_markdown),
+            encoding="utf-8",
+        )
 
     return report
 

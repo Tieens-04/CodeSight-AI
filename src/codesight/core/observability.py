@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Final, Literal, cast
 
 import structlog
-from langchain_core.messages import BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 from langfuse import Langfuse
 from langfuse import __version__ as langfuse_version
@@ -161,10 +161,37 @@ def estimate_model_cost_usd(
     return {"input": in_cost, "output": out_cost, "total": total_cost}
 
 
+_MAX_OTEL_ATTR_DEPTH: Final[int] = 8
+
+
 def _is_safe_short_string(value: str) -> bool:
     if len(value) > 128 or "\n" in value or "\r" in value:
         return False
     return not contains_secret_leak(value)
+
+
+def _has_secret_in_otel_value(value: Any, *, _depth: int = 0) -> bool:
+    if _depth > _MAX_OTEL_ATTR_DEPTH or isinstance(value, (bytes, bytearray)):
+        return True
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
+    if isinstance(value, str):
+        return contains_secret_leak(value)
+    if isinstance(value, Sequence):
+        return any(_has_secret_in_otel_value(item, _depth=_depth + 1) for item in value)
+    return True
+
+
+def _is_safe_metadata_value(value: Any, *, _depth: int = 0) -> bool:
+    if _depth > _MAX_OTEL_ATTR_DEPTH or isinstance(value, (bytes, bytearray)):
+        return False
+    if value is None or isinstance(value, (bool, int, float)):
+        return True
+    if isinstance(value, str):
+        return _is_safe_short_string(value)
+    if isinstance(value, Sequence):
+        return all(_is_safe_metadata_value(item, _depth=_depth + 1) for item in value)
+    return False
 
 
 def _sanitize_primitive(value: Any) -> Any:
@@ -286,7 +313,7 @@ def mask_otel_spans_allowlist(params: MaskOtelSpansParams) -> MaskOtelSpansResul
 
         for key, value in attrs.items():
             if key in ALLOWED_OTEL_EXACT_ATTRIBUTES:
-                if isinstance(value, str) and contains_secret_leak(value):
+                if _has_secret_in_otel_value(value):
                     del_attrs.append(key)
                 continue
 
@@ -305,9 +332,13 @@ def mask_otel_spans_allowlist(params: MaskOtelSpansParams) -> MaskOtelSpansResul
                 continue
 
             if key.startswith(("langfuse.observation.metadata.", "langfuse.trace.metadata.")):
-                subkey = key.rsplit(".", 1)[-1]
+                subkey = (
+                    key.removeprefix("langfuse.observation.metadata.")
+                    if key.startswith("langfuse.observation.metadata.")
+                    else key.removeprefix("langfuse.trace.metadata.")
+                )
                 if subkey in ALLOWED_METADATA_SUBKEYS:
-                    if isinstance(value, str) and not _is_safe_short_string(value):
+                    if not _is_safe_metadata_value(value):
                         del_attrs.append(key)
                 else:
                     del_attrs.append(key)
@@ -472,25 +503,35 @@ class CodeSightLangfuseCallbackHandler(LangfuseCallbackHandler):
                         model_name = raw_resp_meta.get("model_name") or raw_resp_meta.get("model")
                         if isinstance(model_name, str) and _is_safe_short_string(model_name):
                             safe_resp_meta["model_name"] = model_name
-                    scrubbed_msg = msg.model_copy(
-                        update={
-                            "content": '{"redacted": true}',
-                            "additional_kwargs": {},
-                            "response_metadata": safe_resp_meta,
-                        }
-                    )
-                    if hasattr(scrubbed_msg, "tool_calls"):
-                        try:
-                            scrubbed_msg = scrubbed_msg.model_copy(update={"tool_calls": []})
-                        except Exception:
-                            pass
-                    if hasattr(scrubbed_msg, "invalid_tool_calls"):
-                        try:
-                            scrubbed_msg = scrubbed_msg.model_copy(
-                                update={"invalid_tool_calls": []}
-                            )
-                        except Exception:
-                            pass
+                    update_fields: dict[str, Any] = {
+                        "content": '{"redacted": true}',
+                        "additional_kwargs": {},
+                        "response_metadata": safe_resp_meta,
+                    }
+                    if hasattr(msg, "tool_calls"):
+                        update_fields["tool_calls"] = []
+                    if hasattr(msg, "invalid_tool_calls"):
+                        update_fields["invalid_tool_calls"] = []
+                    scrubbed_msg: BaseMessage
+                    try:
+                        candidate_msg = msg.model_copy(update=update_fields)
+                        if (
+                            not isinstance(candidate_msg, BaseMessage)
+                            or candidate_msg.content != '{"redacted": true}'
+                            or bool(getattr(candidate_msg, "additional_kwargs", None))
+                            or bool(getattr(candidate_msg, "tool_calls", None))
+                            or bool(getattr(candidate_msg, "invalid_tool_calls", None))
+                        ):
+                            raise ValueError("Scrubbed message retained unredacted fields")
+                        scrubbed_msg = candidate_msg
+                    except Exception:
+                        scrubbed_msg = AIMessage(
+                            content='{"redacted": true}',
+                            additional_kwargs={},
+                            response_metadata=safe_resp_meta,
+                            tool_calls=[],
+                            invalid_tool_calls=[],
+                        )
                     safe_gen_info: dict[str, Any] = {}
                     if isinstance(gen.generation_info, Mapping):
                         if "usage_metadata" in gen.generation_info:

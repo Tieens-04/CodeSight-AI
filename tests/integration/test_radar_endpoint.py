@@ -63,11 +63,21 @@ async def test_merge_acceptance_and_radar_endpoints_postgres(
 
     app = create_app(settings=settings, session_factory=session_factory)
 
+    def _fail_outbound_http(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(
+            f"Unexpected outbound HTTP call in offline test: {request.method} {request.url}"
+        )
+
     try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app),
-            base_url="http://test",
-        ) as client:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+            ) as client,
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(_fail_outbound_http),
+            ) as no_network_http_client,
+        ):
             # 1. Empty state check
             r_empty_json = await client.get("/api/v1/metrics/radar")
             assert r_empty_json.status_code == 200
@@ -365,6 +375,7 @@ async def test_merge_acceptance_and_radar_endpoints_postgres(
                         "pr_head_sha": "sha-unreviewed-25",
                     },
                     settings=settings,
+                    http_client=no_network_http_client,
                     session_factory=session_factory,
                     is_final_attempt=False,
                 )
@@ -386,6 +397,7 @@ async def test_merge_acceptance_and_radar_endpoints_postgres(
                     "pr_head_sha": "sha-head-25",
                 },
                 settings=settings,
+                http_client=no_network_http_client,
                 session_factory=session_factory,
                 is_final_attempt=False,
                 in_memory_sources={
@@ -424,6 +436,7 @@ async def test_merge_acceptance_and_radar_endpoints_postgres(
                     "pr_head_sha": "sha-head-25",
                 },
                 settings=settings,
+                http_client=no_network_http_client,
                 session_factory=session_factory,
                 is_final_attempt=False,
             )
@@ -443,6 +456,7 @@ async def test_merge_acceptance_and_radar_endpoints_postgres(
                         "pr_head_sha": "sha-missing-26",
                     },
                     settings=settings,
+                    http_client=no_network_http_client,
                     session_factory=session_factory,
                     is_final_attempt=False,
                 )
@@ -463,6 +477,7 @@ async def test_merge_acceptance_and_radar_endpoints_postgres(
                     "pr_head_sha": "sha-missing-26",
                 },
                 settings=settings,
+                http_client=no_network_http_client,
                 session_factory=session_factory,
                 is_final_attempt=True,
             )

@@ -215,7 +215,7 @@ class SuggestionAcceptanceTracker:
                         file_path=norm_path,
                         start_line=1,
                         end_line=_MAX_WHOLE_FILE_END_LINE,
-                        ref=target_ref,
+                        ref=None,
                         prefer_in_memory=True,
                     )
                     for norm_path in sorted(unique_merged_paths)
@@ -235,25 +235,27 @@ class SuggestionAcceptanceTracker:
                             skipped_files += 1
 
                 if head_in_memory_sources is not None and unique_head_pairs:
+                    sorted_head_pairs = sorted(unique_head_pairs)
                     head_requests = [
                         BlobSliceRequest(
                             repo_full_name=repo_full_name,
                             file_path=norm_path,
                             start_line=1,
                             end_line=_MAX_WHOLE_FILE_END_LINE,
-                            ref=head_sha,
+                            ref=None,
                             prefer_in_memory=True,
                         )
-                        for head_sha, norm_path in sorted(unique_head_pairs)
+                        for _, norm_path in sorted_head_pairs
                     ]
                     head_report = await self._blob_fetcher.fetch_slices(
                         head_requests,
                         installation_id=installation_id,
                         in_memory_sources=head_in_memory_sources,
                     )
-                    for slice_res in head_report.slices:
-                        ref_key = slice_res.request.ref or target_ref
-                        slices_by_ref_path[(ref_key, slice_res.request.file_path)] = (
+                    for (head_sha, _), slice_res in zip(
+                        sorted_head_pairs, head_report.slices, strict=True
+                    ):
+                        slices_by_ref_path[(head_sha, slice_res.request.file_path)] = (
                             slice_res.status,
                             slice_res.content,
                         )

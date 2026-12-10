@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import structlog
 
@@ -899,3 +900,73 @@ def test_load_benchmark_overlay_cache_missing_and_malformed(tmp_path: Path) -> N
     assert overlay.avg_e2e_latency_seconds == 19.69
     # Second call uses cached object for same mtime
     assert load_benchmark_overlay(valid) is overlay
+
+
+@pytest.mark.asyncio
+async def test_tracker_in_memory_sources_missing_files_do_not_call_github_api() -> None:
+    def _fail_outbound_http(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(
+            f"Unexpected outbound HTTP call in offline test: {request.method} {request.url}"
+        )
+
+    rows = [
+        _FakeFindingRow(
+            id=uuid.uuid4(),
+            file_path="src/applied.py",
+            start_line=2,
+            end_line=2,
+            suggestion_code="return validate_ok()",
+            head_sha="sha-head-offline",
+        ),
+        _FakeFindingRow(
+            id=uuid.uuid4(),
+            file_path="src/deleted.py",
+            start_line=2,
+            end_line=2,
+            suggestion_code="return cleanup_temp()",
+            head_sha="sha-head-offline",
+        ),
+        _FakeFindingRow(
+            id=uuid.uuid4(),
+            file_path="src/missing_head.py",
+            start_line=2,
+            end_line=2,
+            suggestion_code="return keep_safe()",
+            head_sha="sha-head-offline",
+        ),
+    ]
+    factory = _FakeSessionFactory(rows, known_head_shas={"sha-head-offline"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_fail_outbound_http)) as fail_client:
+        fetcher = GitHubBlobFetcher(
+            auth_provider=None,
+            http_client=fail_client,
+            allow_public_fallback=True,
+        )
+        tracker = SuggestionAcceptanceTracker(factory, fetcher)  # type: ignore[arg-type]
+
+        summary = await tracker.track_merged_pr(
+            repo_id=uuid.uuid4(),
+            repo_full_name="Tieens-04/CodeSight-AI",
+            pr_number=33,
+            merge_commit_sha="deadbeef" * 5,
+            base_ref="main",
+            pr_head_sha="sha-head-offline",
+            in_memory_sources={
+                "src/applied.py": "def fn():\n    return validate_ok()\n",
+                "src/missing_head.py": "def fn():\n    return keep_safe()\n",
+            },
+            head_in_memory_sources={
+                "src/applied.py": "def fn():\n    return False\n",
+                "src/deleted.py": "def cleanup():\n    return old_cleanup()\n",
+            },
+        )
+
+    assert summary.status == "tracked"
+    assert summary.evaluated_count == 2
+    assert summary.accepted_count == 1
+    assert summary.rejected_count == 1
+    assert summary.skipped_files == 2
+    assert rows[0].accepted_on_merge is True
+    assert rows[1].accepted_on_merge is False
+    assert rows[2].accepted_on_merge is None

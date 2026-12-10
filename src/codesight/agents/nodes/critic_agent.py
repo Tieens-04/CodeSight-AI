@@ -19,7 +19,7 @@ from codesight.agents.llm_factory import LLMFactory
 from codesight.agents.nodes._auditor_common import (
     BatchDiffIndex,
     extract_diff_secret_literals,
-    is_evidence_grounded,
+    is_evidence_grounded_with_redaction,
     mask_sensitive_values,
     metrics_from_invocation,
     normalize_auditor_suggestion,
@@ -493,29 +493,14 @@ def _is_candidate_grounded(
         file_contents=file_contents,
         deleted_lines=(deleted_lines if candidate.role == "logic_performance_auditor" else ()),
     )
-    if is_evidence_grounded(
+    return is_evidence_grounded_with_redaction(
         candidate.evidence,
         anchored_lines=anchored_lines,
         start_line=candidate.start_line,
         end_line=candidate.end_line,
         reference_context_text=ref_text,
-    ):
-        return True
-    if "***REDACTED***" in candidate.evidence:
-        masked_anchored = [
-            mask_sensitive_values(ln, extra_literals=secret_literals) for ln in anchored_lines
-        ]
-        masked_ref = (
-            mask_sensitive_values(ref_text, extra_literals=secret_literals) if ref_text else ""
-        )
-        return is_evidence_grounded(
-            candidate.evidence,
-            anchored_lines=masked_anchored,
-            start_line=candidate.start_line,
-            end_line=candidate.end_line,
-            reference_context_text=masked_ref,
-        )
-    return False
+        secret_literals=secret_literals,
+    )
 
 
 def reconcile_critic_findings(

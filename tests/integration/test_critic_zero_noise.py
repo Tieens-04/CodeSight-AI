@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -51,6 +52,8 @@ class _RecordingSpanExporter(SpanExporter):
 
 
 def _has_live_gemini_credentials() -> bool:
+    if os.getenv("CODESIGHT_RUN_LIVE_LLM_TESTS") != "1":
+        return False
     try:
         cfg = Settings()
     except Exception:
@@ -941,34 +944,52 @@ class TestCriticZeroNoiseHermetic:
         assert reduced["stripped_suggestions_count"] == 3
 
 
+@pytest.mark.live
 @pytest.mark.integration
 @pytest.mark.skipif(
     not _has_live_gemini_credentials(),
-    reason="Requires GEMINI_API_KEY in env/.env for live Gemini CA-20 zero-noise gate.",
+    reason=(
+        "Opt-in live Gemini CA-20 zero-noise gate disabled "
+        "(set CODESIGHT_RUN_LIVE_LLM_TESTS=1 with GEMINI_API_KEY)."
+    ),
 )
 @pytest.mark.asyncio
-async def test_ca20_live_gemini_clean_code_pr_zero_false_positives() -> None:
+async def test_ca20_live_gemini_clean_code_pr_zero_false_positives(
+    live_gemini_rpm_pacer: Any,
+) -> None:
     """E2E Live Gemini run on Clean Code PR must yield 0 verified findings."""
     parsed_diff, after_sources = _clean_code_pr_fixture()
     factory = LLMFactory(settings=Settings())
-    state = await run_pr_review_graph(
-        parsed_diff=parsed_diff,
-        llm_factory=factory,
-        review_context=PRReviewContext(after_sources_by_file=after_sources),
-        pr_id="Tieens-04/CodeSight-AI#live-clean",
-        head_sha="liveclean20",
-    )
+    await live_gemini_rpm_pacer.wait_for_slot(estimated_calls=3)
+    recorded_calls = 3
+    try:
+        state = await run_pr_review_graph(
+            parsed_diff=parsed_diff,
+            llm_factory=factory,
+            review_context=PRReviewContext(after_sources_by_file=after_sources),
+            pr_id="Tieens-04/CodeSight-AI#live-clean",
+            head_sha="liveclean20",
+        )
+        recorded_calls = len(state.llm_metrics) or 3
+    finally:
+        live_gemini_rpm_pacer.record_calls(recorded_calls)
     assert state.status == "completed"
     assert state.verified_findings == []
 
 
+@pytest.mark.live
 @pytest.mark.integration
 @pytest.mark.skipif(
     not _has_live_gemini_credentials(),
-    reason="Requires GEMINI_API_KEY in env/.env for live Gemini CA-20 critic filtering gate.",
+    reason=(
+        "Opt-in live Gemini CA-20 critic filtering gate disabled "
+        "(set CODESIGHT_RUN_LIVE_LLM_TESTS=1 with GEMINI_API_KEY)."
+    ),
 )
 @pytest.mark.asyncio
-async def test_ca20_live_gemini_critic_filters_noise_and_validator_strips_bad_suggestion() -> None:
+async def test_ca20_live_gemini_critic_filters_noise_and_validator_strips_bad_suggestion(
+    live_gemini_rpm_pacer: Any,
+) -> None:
     """Focused Live Gemini Critic test with noisy candidates + 1 real SQLi & broken indent."""
     _parsed_diff, after_sources, batch = _build_mixed_noise_fixture()
     review_ctx = PRReviewContext(
@@ -1055,13 +1076,17 @@ async def test_ca20_live_gemini_critic_filters_noise_and_validator_strips_bad_su
     ]
 
     factory = LLMFactory(settings=Settings())
-    result = await run_critic_agent(
-        batch=batch,
-        candidates=candidates,
-        llm_factory=factory,
-        max_user_tokens=12_000,
-        review_context=review_ctx,
-    )
+    await live_gemini_rpm_pacer.wait_for_slot(estimated_calls=1)
+    try:
+        result = await run_critic_agent(
+            batch=batch,
+            candidates=candidates,
+            llm_factory=factory,
+            max_user_tokens=12_000,
+            review_context=review_ctx,
+        )
+    finally:
+        live_gemini_rpm_pacer.record_calls(1)
 
     kept_ids = {vf.candidate_id for vf in result.verified_findings}
     assert "b000-sec-000" in kept_ids
