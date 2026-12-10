@@ -34,6 +34,12 @@ import httpx
 import pytest
 import redis.asyncio as redis_async
 import sqlalchemy as sa
+from evals.m2_live_eval import (
+    DEFAULT_LIVE_PY_REPO,
+    load_m2_ground_truth,
+    run_milestone2_live_evaluation,
+    validate_m2_kpi_thresholds,
+)
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -43,12 +49,6 @@ from codesight.core.config import Settings
 from codesight.db.models import Base, Repository, WebhookEvent
 from codesight.diff.smart_diff_parser import SmartDiffParser
 from codesight.rag.embedder import GeminiEmbedder
-from codesight.rag.live_eval import (
-    DEFAULT_LIVE_PY_REPO,
-    load_m2_ground_truth,
-    run_milestone2_live_evaluation,
-    validate_m2_kpi_thresholds,
-)
 from codesight.rag.models import (
     DEFAULT_EMBED_BATCH_SIZE,
     EMBEDDING_DIMENSIONS,
