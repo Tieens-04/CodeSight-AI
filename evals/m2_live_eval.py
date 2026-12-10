@@ -156,7 +156,7 @@ type PointsLoaderFn = Callable[
 type AuditorFn = Callable[..., int]
 type DiskScannerFn = Callable[[str, str, Sequence[str]], list[str]]
 
-logger = structlog.get_logger("codesight.rag.live_eval")
+logger = structlog.get_logger("evals.m2_live_eval")
 
 
 def validate_eval_collection_name(raw_name: str) -> str:
