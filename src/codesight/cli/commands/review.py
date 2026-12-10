@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import sys
-import base64
-import binascii
 import time
 import uuid
 from collections.abc import Coroutine, Sequence

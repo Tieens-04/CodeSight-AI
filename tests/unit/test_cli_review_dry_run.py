@@ -644,6 +644,8 @@ async def test_cli_fetch_optional_repo_config_logs_warning_on_fallback() -> None
         and "cross-origin redirect" in str(entry.get("reason", "")).lower()
         for entry in logs_redir
     )
+
+
 def test_build_cli_console_and_render_reports_survive_cp1252_stdout() -> None:
     cp1252_stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
     utf8_stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="strict")

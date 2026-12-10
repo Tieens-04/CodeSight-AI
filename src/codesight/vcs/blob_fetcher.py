@@ -25,9 +25,9 @@ from codesight.diff.file_filter import estimate_tokens, normalize_diff_path
 from codesight.vcs._http import (
     BoundedStreamResult,
     build_http2_client,
+    is_github_too_large_response,
     public_github_headers,
     raise_for_github_status,
-    is_github_too_large_response,
     stream_same_origin_bounded,
     validate_positive_int,
 )

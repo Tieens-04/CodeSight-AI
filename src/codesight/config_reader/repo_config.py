@@ -468,65 +468,9 @@ class RepoConfigLoader:
                         )
                         return RepoConfig()
 
-                    try:
-                        body = resp.json()
-                    except ValueError:
-                        logger.warning(
-                            "repo_config_invalid_fallback",
-                            source=filename,
-                            reason="invalid_json_envelope",
-                        )
-                        return RepoConfig()
+                    cfg = decode_github_repo_config_response(resp, filename=filename, repo=slug)
+                    return cfg if cfg is not None else RepoConfig()
 
-                    if not isinstance(body, dict) or body.get("type") != "file":
-                        logger.warning(
-                            "repo_config_invalid_fallback",
-                            source=filename,
-                            reason="non_file_entry",
-                        )
-                        return RepoConfig()
-
-                    declared_size = body.get("size")
-                    if isinstance(declared_size, int) and declared_size > MAX_REPO_CONFIG_BYTES:
-                        logger.warning(
-                            "repo_config_invalid_fallback",
-                            source=filename,
-                            reason="oversize",
-                        )
-                        return RepoConfig()
-
-                    encoding = body.get("encoding")
-                    raw_b64 = body.get("content")
-                    if encoding != "base64" or not isinstance(raw_b64, str):
-                        logger.warning(
-                            "repo_config_invalid_fallback",
-                            source=filename,
-                            reason="unsupported_encoding",
-                        )
-                        return RepoConfig()
-
-                    compact_b64 = "".join(raw_b64.split())
-                    try:
-                        decoded_bytes = base64.b64decode(compact_b64.encode("ascii"), validate=True)
-                    except (binascii.Error, UnicodeEncodeError, ValueError):
-                        logger.warning(
-                            "repo_config_invalid_fallback",
-                            source=filename,
-                            reason="invalid_base64",
-                        )
-                        return RepoConfig()
-
-                    cfg = parse_repo_config_yaml(decoded_bytes, source=filename)
-                    logger.info(
-                        "repo_config_loaded",
-                        repo=slug,
-                        source=filename,
-                        config_hash=cfg.config_hash,
-                    )
-                    return cfg
-
-                cfg = decode_github_repo_config_response(resp, filename=filename, repo=slug)
-                return cfg if cfg is not None else RepoConfig()
                 if retry_headers is not None:
                     headers = retry_headers
                     continue

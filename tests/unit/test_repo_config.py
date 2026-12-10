@@ -485,6 +485,8 @@ def test_shared_http_and_validation_helpers_and_decode_repo_config_response() ->
         "invalid_base64",
     ]
     assert any(e["event"] == "repo_config_loaded" and e.get("repo") == "org/repo" for e in cfg_logs)
+
+
 def test_yaml_depth_bomb_and_recursion_error_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     # Depth 33 exceeds MAX_YAML_DEPTH=32 and raises yaml.YAMLError (not RecursionError).
     with pytest.raises(yaml.YAMLError):
