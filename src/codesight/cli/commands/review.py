@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import sys
 import time
 import uuid
@@ -32,9 +30,8 @@ from codesight.agents.llm_factory import (
 )
 from codesight.config_reader.repo_config import (
     CONFIG_FILENAMES,
-    MAX_REPO_CONFIG_BYTES,
     RepoConfig,
-    parse_repo_config_yaml,
+    decode_github_repo_config_response,
 )
 from codesight.core.config import Settings, get_settings
 from codesight.core.errors import RateLimitTaskError, RetryableTaskError, is_rate_limited_403
@@ -343,31 +340,6 @@ def _raise_for_github_status(
     raise CLIReviewError(f"GitHub API returned unexpected HTTP {status_code} for {context}.")
 
 
-def _decode_repo_config_response(resp: httpx.Response, *, filename: str) -> RepoConfig | None:
-    if resp.status_code != 200:
-        return None
-    try:
-        envelope = resp.json()
-    except ValueError:
-        return RepoConfig()
-
-    if not isinstance(envelope, dict) or envelope.get("type") != "file":
-        return RepoConfig()
-    declared_size = envelope.get("size")
-    if isinstance(declared_size, int) and declared_size > MAX_REPO_CONFIG_BYTES:
-        return RepoConfig()
-    if envelope.get("encoding") != "base64" or not isinstance(envelope.get("content"), str):
-        return RepoConfig()
-
-    compact_b64 = "".join(envelope["content"].split())
-    try:
-        decoded_bytes = base64.b64decode(compact_b64.encode("ascii"), validate=True)
-    except (binascii.Error, UnicodeEncodeError, ValueError):
-        return RepoConfig()
-
-    return parse_repo_config_yaml(decoded_bytes, source=filename)
-
-
 async def _fetch_optional_repo_config(
     client: httpx.AsyncClient,
     *,
@@ -382,11 +354,18 @@ async def _fetch_optional_repo_config(
         responses = await _gather_or_cancel(
             *(_get_same_origin(client, url, headers=headers, api_base=api_base) for url in urls)
         )
-    except CLIReviewError:
+    except CLIReviewError as exc:
+        logger.warning(
+            "cli_repo_config_fetch_fallback",
+            repo=slug,
+            ref=base_ref,
+            error_type=type(exc).__name__,
+            reason=str(exc),
+        )
         return RepoConfig()
 
     for filename, resp in zip(CONFIG_FILENAMES, responses, strict=True):
-        cfg = _decode_repo_config_response(resp, filename=filename)
+        cfg = decode_github_repo_config_response(resp, filename=filename)
         if cfg is not None:
             return cfg
     return RepoConfig()
