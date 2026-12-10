@@ -991,3 +991,265 @@ async def test_m1_worker_log_keys_stage3_cancel_audit_and_pr_merged_auth_failed(
         )
     assert len(merged_updates) == 1
     assert merged_updates[0].get("status") == "failed"
+
+
+@pytest.mark.asyncio
+async def test_llm_factory_aclose_handles_async_sync_and_isolated_errors() -> None:
+    """[A01-08] LLMFactory.aclose() closes async/sync models, isolates errors, and clears cache."""
+    from typing import Any
+
+    from pydantic import SecretStr
+
+    from codesight.agents.llm_factory import LLMFactory
+    from codesight.core.config import Settings
+
+    events: list[str] = []
+
+    class _AsyncFailModel:
+        async def aclose(self) -> None:
+            events.append("async_fail")
+            raise RuntimeError("close boom")
+
+    class _AsyncOkModel:
+        async def aclose(self) -> None:
+            events.append("async_ok")
+
+    class _SyncOkModel:
+        def close(self) -> None:
+            events.append("sync_ok")
+
+    models_by_role: dict[str, Any] = {
+        "security_auditor": _AsyncFailModel(),
+        "logic_performance_auditor": _AsyncOkModel(),
+        "critic": _SyncOkModel(),
+    }
+    settings = Settings(_env_file=None, gemini_api_key=SecretStr("fake-key"))
+    factory = LLMFactory(
+        settings=settings,
+        chat_model_builder=lambda role, _model: models_by_role[role],
+    )
+    factory._get_or_build_chat_model("security_auditor")
+    factory._get_or_build_chat_model("logic_performance_auditor")
+    factory._get_or_build_chat_model("critic")
+    assert len(factory._chat_model_cache) == 3
+
+    await factory.aclose()
+    assert factory._chat_model_cache == {}
+    assert set(events) == {"async_fail", "async_ok", "sync_ok"}
+
+
+@pytest.mark.asyncio
+async def test_worker_runtime_pools_llm_factory_and_skips_rag_when_superseded_or_processed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[A01-08/A01-09] Pool LLMFactory across tasks and check idempotency/supersede before RAG."""
+    import asyncio
+    import uuid
+    from typing import Any
+
+    from pydantic import SecretStr
+
+    from codesight.agents.llm_factory import get_remaining_pr_sla_seconds
+    from codesight.core.config import Settings
+    from codesight.worker import celery_app as celery_mod
+    from codesight.worker.supersede_lock import pr_active_sha_key
+
+    closed_factories: list[int] = []
+    created_factories: list[Any] = []
+
+    class _SpyLLMFactory:
+        def __init__(self, *, settings: Settings) -> None:
+            self.settings = settings
+            self.idx = len(created_factories) + 1
+            created_factories.append(self)
+
+        async def aclose(self) -> None:
+            closed_factories.append(self.idx)
+
+    monkeypatch.setattr(celery_mod, "LLMFactory", _SpyLLMFactory)
+
+    runtime = celery_mod._WorkerAsyncRuntime()
+    s1 = Settings(
+        _env_file=None,
+        github_token=SecretStr("ghp_test"),
+        gemini_api_key=SecretStr("gem-key-1"),
+        auditor_model="gemini-2.5-flash",
+    )
+    s2 = Settings(
+        _env_file=None,
+        github_token=SecretStr("ghp_test"),
+        gemini_api_key=SecretStr("gem-key-2"),
+        auditor_model="gemini-2.5-flash",
+    )
+
+    f1 = await runtime._ensure_llm_factory(s1)
+    f1_again = await runtime._ensure_llm_factory(s1)
+    assert f1 is f1_again
+    assert len(created_factories) == 1
+
+    f2 = await runtime._ensure_llm_factory(s2)
+    assert f2 is not f1
+    assert closed_factories == [1]
+
+    # Pre-RAG idempotency & supersede guard tests
+    repo_uuid = str(uuid.uuid4())
+    rag_calls = 0
+    captured_runs: list[dict[str, Any]] = []
+    delivery_status = "processed"
+    active_sha = "sha-current"
+
+    class _GuardRedis:
+        async def get(self, key: str) -> str | None:
+            if key == pr_active_sha_key(repo_uuid, 77):
+                return active_sha
+            return None
+
+    class _GuardSession:
+        async def __aenter__(self) -> "_GuardSession":
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def scalar(self, _stmt: Any) -> Any:
+            return delivery_status
+
+    async def _fake_ensure_pools(_cfg: Settings) -> tuple[Any, Any, Any]:
+        return object(), _GuardRedis(), lambda: _GuardSession()
+
+    async def _fake_ensure_auth(_cfg: Settings, **_kw: Any) -> Any:
+        return object()
+
+    async def _spy_rag_pools(_cfg: Settings) -> tuple[Any, Any]:
+        nonlocal rag_calls
+        rag_calls += 1
+        return object(), object()
+
+    async def _spy_run_pr_task(payload: Any, **kwargs: Any) -> dict[str, str]:
+        captured_runs.append(
+            {
+                "payload": payload,
+                "kwargs": kwargs,
+                "sla_remaining": get_remaining_pr_sla_seconds(),
+            }
+        )
+        return {"status": "superseded" if kwargs.get("qdrant_store") is None else "completed"}
+
+    monkeypatch.setattr(runtime, "_ensure_pools", _fake_ensure_pools)
+    monkeypatch.setattr(runtime, "_ensure_auth_provider", _fake_ensure_auth)
+    monkeypatch.setattr(runtime, "_ensure_pr_rag_pools", _spy_rag_pools)
+    monkeypatch.setattr(celery_mod, "run_pr_webhook_task", _spy_run_pr_task)
+
+    try:
+        # 1. Already processed delivery returns early with 0 Qdrant calls and 0 runner calls
+        res_done = await asyncio.to_thread(
+            runtime.run_pr_webhook_task_sync,
+            {
+                "delivery_id": "deliv-done",
+                "repo_id": repo_uuid,
+                "repo_full_name": "acme/app",
+                "pr_number": 77,
+                "head_sha": "sha-current",
+            },
+            settings=s2,
+        )
+        assert res_done["status"] == "completed"
+        assert rag_calls == 0
+        assert captured_runs == []
+
+        # 2. Superseded SHA skips _ensure_pr_rag_pools (0 Qdrant calls) but delegates audit
+        delivery_status = "queued"
+        active_sha = "sha-newer"
+        res_sup = await asyncio.to_thread(
+            runtime.run_pr_webhook_task_sync,
+            {
+                "delivery_id": "deliv-sup",
+                "repo_id": repo_uuid,
+                "repo_full_name": "acme/app",
+                "pr_number": 77,
+                "head_sha": "sha-stale",
+            },
+            settings=s2,
+        )
+        assert res_sup["status"] == "superseded"
+        assert rag_calls == 0
+        assert len(captured_runs) == 1
+        assert captured_runs[0]["kwargs"]["qdrant_store"] is None
+        assert captured_runs[0]["kwargs"]["embedder"] is None
+        assert captured_runs[0]["kwargs"]["llm_factory"] is None
+
+        # 3. Active PR attaches pooled llm_factory and binds outer PR SLA deadline
+        active_sha = "sha-live"
+        res_live = await asyncio.to_thread(
+            runtime.run_pr_webhook_task_sync,
+            {
+                "delivery_id": "deliv-live",
+                "repo_id": repo_uuid,
+                "repo_full_name": "acme/app",
+                "pr_number": 77,
+                "head_sha": "sha-live",
+            },
+            settings=s2,
+        )
+        assert res_live["status"] == "completed"
+        assert rag_calls == 1
+        assert len(captured_runs) == 2
+        assert captured_runs[1]["kwargs"]["llm_factory"] is f2
+        assert captured_runs[1]["sla_remaining"] is not None
+        assert captured_runs[1]["sla_remaining"] > 0.0
+    finally:
+        runtime.shutdown()
+
+    assert closed_factories == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_push_sync_persist_webhook_event_status_is_monotonic_against_processed() -> None:
+    """[A01-21] _persist_webhook_event_status does not overwrite 'processed' with 'failed'."""
+    from typing import Any, cast
+
+    from sqlalchemy.dialects import postgresql
+
+    from codesight.worker.tasks.indexing_tasks import _persist_webhook_event_status
+
+    pg_dialect = cast(Any, postgresql.dialect)()
+    executed_stmts: list[tuple[str, dict[str, Any]]] = []
+
+    class _RecordingSession:
+        async def __aenter__(self) -> "_RecordingSession":
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def execute(self, stmt: Any) -> None:
+            compiled = stmt.compile(dialect=pg_dialect)
+            executed_stmts.append((str(compiled), dict(compiled.params)))
+
+        async def commit(self) -> None:
+            return None
+
+    await _persist_webhook_event_status(
+        lambda: _RecordingSession(),  # type: ignore[arg-type]
+        "deliv-push-1",
+        webhook_status="failed",
+        trace_id="t-push-1",
+    )
+    assert len(executed_stmts) == 1
+    fail_sql, fail_params = executed_stmts[0]
+    assert "UPDATE webhook_events" in fail_sql
+    assert "webhook_events.status !=" in fail_sql
+    assert "processed" in fail_params.values()
+    assert "failed" in fail_params.values()
+
+    await _persist_webhook_event_status(
+        lambda: _RecordingSession(),  # type: ignore[arg-type]
+        "deliv-push-2",
+        webhook_status="processed",
+        trace_id="t-push-2",
+    )
+    assert len(executed_stmts) == 2
+    ok_sql, ok_params = executed_stmts[1]
+    assert "UPDATE webhook_events" in ok_sql
+    assert "webhook_events.status !=" not in ok_sql
+    assert "processed" in ok_params.values()
