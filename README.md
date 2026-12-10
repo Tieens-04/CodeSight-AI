@@ -160,6 +160,6 @@ All changes are verified via the 3-job parallel [CI workflow](.github/workflows/
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy src tests evals alembic
-uv run pytest -k "not live_gemini and not opt_in_live and not ca26_live" --cov=src --cov-fail-under=80
+uv run pytest -m "not live" --cov=src --cov-fail-under=80
 docker compose -f docker-compose.yml config -q
 ```
