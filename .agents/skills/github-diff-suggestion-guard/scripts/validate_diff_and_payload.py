@@ -90,7 +90,7 @@ def validate_review_comments(
         if not isinstance(path, str) or path not in diff_map:
             errors.append(f"Comment #{i}: path {path!r} has no RIGHT-side diff hunks (downgrade to Summary).")
             continue
-        if not isinstance(line, int):
+        if isinstance(line, bool) or not isinstance(line, int):
             errors.append(f"Comment #{i} ({path}): `line` must be int, got {line!r}.")
             continue
 
@@ -100,7 +100,7 @@ def validate_review_comments(
             continue
 
         if start_line is not None:
-            if not isinstance(start_line, int):
+            if isinstance(start_line, bool) or not isinstance(start_line, int):
                 errors.append(f"Comment #{i} ({path}): `start_line` must be int.")
                 continue
             if start_line >= line:
@@ -119,6 +119,11 @@ def validate_review_comments(
                     f"Comment #{i} ({path}:{start_line}-{line}): crosses hunk boundary "
                     f"(hunk {right_lines[start_line]} vs {right_lines[line]}) -> HTTP 422!"
                 )
+        elif start_side is not None:
+            errors.append(
+                f"Comment #{i} ({path}:{line}): `start_side` ({start_side!r}) must be omitted when `start_line` is None "
+                "(triggers GitHub HTTP 422 on single-line comments)."
+            )
     return errors
 
 
@@ -168,10 +173,23 @@ def run_self_test() -> int:
         {"path": "src/auth.py", "start_line": 10, "start_side": "RIGHT", "line": 10, "side": "RIGHT", "body": "x"},
         {"path": "src/auth.py", "start_line": 10, "start_side": "RIGHT", "line": 21, "side": "RIGHT", "body": "x"},
         {"path": "src/auth.py", "line": 99, "side": "RIGHT", "body": "x"},
+        {"path": "src/auth.py", "line": 10, "side": "RIGHT", "start_side": "RIGHT", "body": "stray start_side"},
+        {"path": "src/auth.py", "line": True, "side": "RIGHT", "body": "bool line"},
+        {
+            "path": "src/auth.py",
+            "start_line": False,
+            "start_side": "RIGHT",
+            "line": 22,
+            "side": "RIGHT",
+            "body": "bool start_line",
+        },
     ]
     errs = validate_review_comments(mapped, bad_comments)
-    assert len(errs) == 3, f"Expected 3 validation errors, got {errs}"
-    print("[PASS] github-diff-suggestion-guard self-test passed (5/5 edge cases verified).")
+    assert len(errs) == 6, f"Expected 6 validation errors, got {errs}"
+    assert "start_side" in errs[3]
+    assert "must be int" in errs[4]
+    assert "must be int" in errs[5]
+    print("[PASS] github-diff-suggestion-guard self-test passed (8/8 edge cases verified).")
     return 0
 
 

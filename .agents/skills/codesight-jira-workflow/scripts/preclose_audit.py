@@ -38,9 +38,9 @@ CORE_COVERAGE_PACKAGES: tuple[str, ...] = (
 CORE_COVERAGE_MIN_PCT = 80.0
 
 
-def run_cmd(cmd: list[str], cwd: Path) -> tuple[int, str]:
+def run_cmd(cmd: list[str], cwd: Path, *, strip: bool = True) -> tuple[int, str]:
     proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    out = (proc.stdout + "\n" + proc.stderr).strip()
+    out = (proc.stdout + "\n" + proc.stderr).strip() if strip else proc.stdout.rstrip("\r\n")
     return proc.returncode, out
 
 
@@ -65,10 +65,15 @@ def check_git(repo_root: Path, ticket: str | None) -> list[str]:
     elif ticket and not branch.startswith(expected_prefix):
         errors.append(f"Active Git branch '{branch}' does not match ticket '{ticket}' (expected '{expected_prefix}*').")
 
-    rc, status_out = run_cmd(["git", "status", "--porcelain"], repo_root)
+    rc, status_out = run_cmd(["git", "status", "--porcelain=v1", "-uall"], repo_root, strip=False)
     if rc == 0 and status_out:
         for line in status_out.splitlines():
-            path_part = line[3:].strip().strip('"')
+            if len(line) < 4:
+                continue
+            path_part = line[3:].strip()
+            if " -> " in path_part:
+                path_part = path_part.split(" -> ", 1)[1].strip()
+            path_part = path_part.strip('"')
             if SECRET_FILE_PATTERNS.search(path_part):
                 errors.append(f"Secret/credential file exposed in git workspace: '{path_part}'. Add to .gitignore!")
     return errors
