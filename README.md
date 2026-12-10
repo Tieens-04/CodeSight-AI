@@ -69,7 +69,7 @@ docker compose -p codesight up -d --build
 curl -sf http://localhost:8082/health
 uv run codesight version
 
-# 4. Index a repository into Qdrant (AST metadata + architecture docs only, NFR-3; set GITHUB_TOKEN for >50 files)
+# 4. Index a repository into Qdrant (AST metadata + architecture docs only, NFR-3; GEMINI_API_KEY from Step 1 is required even when INDEX_EMBED_CODE_CHUNKS=false for architecture_doc embeddings; set GITHUB_TOKEN for >50 files)
 uv run codesight index https://github.com/Tieens-04/CodeSight-AI
 ```
 

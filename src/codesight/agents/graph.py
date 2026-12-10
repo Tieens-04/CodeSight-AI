@@ -406,14 +406,14 @@ def split_parsed_diff_into_batches(
             continue
         if estimate_tokens(parsed_file.annotated_diff) <= max_batch_tokens:
             accumulator.flush()
-            accumulator.try_add_chunk(
+            if accumulator.try_add_chunk(
                 parsed_file.file_path,
                 hdr,
                 file_hunks_body,
                 line_hunks=parsed_file.right_line_to_hunk,
                 left_deleted_hunks=file_left_deleted,
-            )
-            continue
+            ):
+                continue
 
         # 2. Hunk-level packing: split oversized file at hunk boundaries.
         for hunk in parsed_file.hunks:
@@ -431,14 +431,14 @@ def split_parsed_diff_into_batches(
                 continue
             if estimate_tokens(f"{hdr}\n{hunk.annotated_text}") <= max_batch_tokens:
                 accumulator.flush()
-                accumulator.try_add_chunk(
+                if accumulator.try_add_chunk(
                     parsed_file.file_path,
                     hdr,
                     hunk.annotated_text,
                     line_hunks=hunk_line_hunks,
                     left_deleted_hunks=hunk_left_deleted,
-                )
-                continue
+                ):
+                    continue
 
             # 3. Line-level packing: split oversized hunk at line boundaries preserving L-numbers.
             accumulator.flush()

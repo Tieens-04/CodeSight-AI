@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
-import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -56,6 +53,7 @@ from codesight.vcs._http import (
     resolve_same_origin_redirect,
     stream_same_origin_bounded,
 )
+from codesight.vcs.blob_fetcher import decode_github_base64_blob
 from codesight.vcs.github_auth import (
     GITHUB_ACCEPT_HEADER,
     GITHUB_API_VERSION,
@@ -375,10 +373,22 @@ class GitHubRepoIndexClient:
         installation_id: int | None = None,
         allow_404: bool = False,
     ) -> dict[str, Any] | None:
-        headers = await self.resolve_headers(slug=slug, installation_id=installation_id)
-        resp = await self._get_same_origin(url, slug=slug, headers=headers)
-        if resp.status_code == 401 and installation_id is not None and self._auth is not None:
-            await self._auth.invalidate_installation_token(installation_id)
+        active_headers = await self.resolve_headers(slug=slug, installation_id=installation_id)
+        for attempt in range(2):
+            resp = await self._get_same_origin(url, slug=slug, headers=active_headers)
+            if (
+                resp.status_code == 401
+                and installation_id is not None
+                and self._auth is not None
+                and "Authorization" in active_headers
+            ):
+                await self._auth.invalidate_installation_token(installation_id)
+                if attempt == 0:
+                    active_headers = await self.resolve_headers(
+                        slug=slug, installation_id=installation_id
+                    )
+                    continue
+            break
         if allow_404 and resp.status_code == 404:
             return None
         _raise_for_github_status(resp.status_code, resp.headers, slug=slug, context=context)
@@ -691,9 +701,10 @@ class GitHubRepoIndexClient:
                 stream_res.status_code == 401
                 and installation_id is not None
                 and self._auth is not None
+                and "Authorization" in active_headers
             ):
                 await self._auth.invalidate_installation_token(installation_id)
-                if headers is not None and attempt == 0:
+                if attempt == 0:
                     active_headers = await self.resolve_headers(
                         slug=slug, installation_id=installation_id
                     )
@@ -712,29 +723,11 @@ class GitHubRepoIndexClient:
         if stream_res.exceeded_limit or stream_res.body_bytes is None:
             return None
 
-        try:
-            payload = json.loads(stream_res.body_bytes)
-        except ValueError:
-            return None
-        if not isinstance(payload, dict):
-            return None
-
-        declared_size = payload.get("size")
-        if isinstance(declared_size, int) and declared_size > max_bytes:
-            return None
-
-        encoding = payload.get("encoding")
-        raw_content = payload.get("content")
-        if encoding != "base64" or not isinstance(raw_content, str):
-            return None
-
-        compact = "".join(raw_content.split())
-        try:
-            decoded = base64.b64decode(compact.encode("ascii"), validate=True)
-        except (binascii.Error, UnicodeEncodeError, ValueError):
-            return None
-
-        if len(decoded) > max_bytes or b"\x00" in decoded:
+        decoded, decode_status, _ = decode_github_base64_blob(
+            stream_res.body_bytes,
+            max_bytes=max_bytes,
+        )
+        if decode_status != "ok" or decoded is None:
             return None
         return decoded
 

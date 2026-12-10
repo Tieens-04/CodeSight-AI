@@ -17,6 +17,7 @@ Hệ thống điều phối phát triển phần mềm theo Jira ticket `CA-*` d
 | **Xem bảng tiến độ toàn dự án (`THE BOARD`)** | `/ai-workflow board` *(hoặc chạy terminal: `python .ai-workflow/scripts/verify.py board`)* |
 | **Kiểm tra / Tiếp tục 1 ticket đang làm dở** | `/ai-workflow CA-18` |
 | **Chốt đóng Jira `41` (`Done`) sau khi `git commit` (Bước 7)** | `/ai-workflow close CA-18` |
+| **Kiểm toán & sửa lỗi toàn codebase (luồng riêng)** | `/ai-audit` *(xem [`.ai-workflow/audit/README.md`](./audit/README.md))* |
 
 Ở cuối mỗi bước, Agent tự động cập nhật `state.md` + `BOARD.md` và in ra **Hộp Chuyển Tiếp** gồm: **Model khuyên chọn**, **mẹo mở New Chat / `/compact`** và **câu lệnh copy-paste** cho bước kế tiếp.
 
@@ -91,7 +92,13 @@ python .ai-workflow/scripts/verify.py check --ticket CA-18 --full-format --precl
 # 4. Đồng bộ bảng trạng thái toàn bộ các ticket CA-* (.ai-workflow/BOARD.md — 0 LLM tokens):
 python .ai-workflow/scripts/verify.py board
 
-# 5. Tự kiểm thử chính công cụ verify.py:
+# 5. Quét kiểm kê + Security Baselines + Hygiene toàn repo cho luồng /ai-audit:
+python .ai-workflow/scripts/verify.py audit-scan
+
+# 6. Đồng bộ bảng theo dõi các đợt kiểm toán toàn codebase (.ai-workflow/AUDIT_BOARD.md):
+python .ai-workflow/scripts/verify.py audit-board
+
+# 7. Tự kiểm thử chính công cụ verify.py:
 uv run python .ai-workflow/scripts/test_verify.py -v
 ```
 
@@ -122,6 +129,12 @@ Công thức chi phí token thực tế là **`Số vòng gọi công cụ × Đ
 ├── README.md                      # Tài liệu hướng dẫn tổng quan v4.0 (tracked)
 ├── MEMORY.md                      # Bộ nhớ dài hạn chống mục nát: Decisions, Canonical Sources, Prompts, Lessons (tracked)
 ├── BOARD.md                       # Bảng quản lý 5 trạng thái Todo | Working | Blocked | Ready for Review | Done (gitignored)
+├── AUDIT_BOARD.md                 # Bảng 5 trạng thái cho các đợt /ai-audit (gitignored)
+├── audit/                         # Luồng kiểm toán đa chiều toàn repo (/ai-audit)
+│   ├── README.md
+│   ├── rules/audit-dimensions.md
+│   ├── prompts/00..06*.md
+│   └── runs/AUDIT-XX/             # Hồ sơ từng đợt audit (gitignored tự động)
 ├── scripts/
 │   ├── verify.py                  # CLI kiểm chứng 1 lệnh (diff | check | board) — Python 3.12 stdlib (tracked)
 │   └── test_verify.py             # Unit tests bảo vệ verify.py (tracked)

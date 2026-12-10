@@ -62,8 +62,8 @@ def log_push_stub_fallback(
             trace_id=trace_id,
             repo=str(payload.get("repo_full_name", "")),
             ref=str(payload.get("ref", "")),
-            has_github_credentials=settings.has_github_credentials,
-            has_gemini_api_key=settings.has_gemini_api_key,
+            github_auth_configured=settings.has_github_credentials,
+            gemini_configured=settings.has_gemini_api_key,
             index_embed_code_chunks=settings.index_embed_code_chunks,
         )
     logger.info(

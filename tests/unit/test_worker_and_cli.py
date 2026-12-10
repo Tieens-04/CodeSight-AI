@@ -787,3 +787,207 @@ async def test_pr_task_timeouts_and_truncated_push_sync_status(
     assert out["status"] == "incomplete"
     assert recorded == ["failed"]
     await runner._http_client.aclose()  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_m1_worker_log_keys_stage3_cancel_audit_and_pr_merged_auth_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import uuid
+    from typing import Any
+
+    import httpx
+    from pydantic import SecretStr
+
+    from codesight.config_reader.repo_config import RepoConfig
+    from codesight.core.config import Settings
+    from codesight.core.logging import clear_trace_context, configure_logging
+    from codesight.diff.smart_diff_parser import SmartDiffParser
+    from codesight.scoring.debt_scorer import TechnicalDebtScorer
+    from codesight.scoring.report_composer import evaluate_smart_quality_gate
+    from codesight.vcs.github_auth import GitHubAuthConfigError
+    from codesight.worker.ai_review_pipeline import PRReviewExecutionResult
+    from codesight.worker.celery_app import run_pr_merged_webhook_task
+    from codesight.worker.pr_review_runner import Sprint3PRReviewRunner
+    from codesight.worker.supersede_lock import pr_active_sha_key
+    from codesight.worker.tasks.indexing_tasks import log_push_stub_fallback
+
+    # 1. log_push_stub_fallback emits unredacted boolean github_auth_configured / gemini_configured
+    log_stream = io.StringIO()
+    configure_logging(level="INFO", service_name="test-push-stub-flags", stream=log_stream)
+    try:
+        log_push_stub_fallback(
+            {"repo_full_name": "acme/repo", "ref": "refs/heads/main"},
+            settings=Settings(_env_file=None),
+            trace_id="trace-push-flags",
+        )
+    finally:
+        configure_logging()
+        clear_trace_context()
+
+    log_records = [
+        json.loads(line) for line in log_stream.getvalue().strip().splitlines() if line.strip()
+    ]
+    skip_rec = next(
+        rec for rec in log_records if rec.get("event") == "push_sync_skipped_missing_credentials"
+    )
+    assert skip_rec["github_auth_configured"] is False
+    assert skip_rec["gemini_configured"] is False
+
+    # 2. Sprint3PRReviewRunner Stage-3 CancelledError after audit_task skips duplicate failed audit
+    repo_uuid = str(uuid.uuid4())
+    head_sha = "a" * 40
+    audit_calls: list[tuple[str, str]] = []
+
+    class _FakeRedis:
+        def __init__(self) -> None:
+            self._store: dict[str, str] = {pr_active_sha_key(repo_uuid, 91): head_sha}
+
+        async def get(self, key: str) -> str | None:
+            return self._store.get(key)
+
+        async def set(self, key: str, value: str, **_kwargs: Any) -> bool:
+            self._store[key] = value
+            return True
+
+    class _FakeSession:
+        async def __aenter__(self) -> "_FakeSession":
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def scalar(self, stmt: Any) -> Any:
+            if "webhook_events" in str(stmt):
+                return "queued"
+            return uuid.UUID(repo_uuid)
+
+        async def execute(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        def add(self, _obj: Any) -> None:
+            return None
+
+        async def flush(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+    class _CancellingTelemetryHandle:
+        async def flush(self) -> None:
+            await asyncio.sleep(0.05)
+            raise asyncio.CancelledError("Stage-3 telemetry cancelled")
+
+        def abort(self) -> None:
+            return None
+
+    raw_diff = (
+        "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+    )
+    parsed_diff = SmartDiffParser().parse_diff(raw_diff)
+    breakdown = TechnicalDebtScorer().score([], parsed_diff=parsed_diff)
+    gate = evaluate_smart_quality_gate(breakdown, RepoConfig())
+
+    async def _fake_ai_exec(**_kwargs: Any) -> PRReviewExecutionResult:
+        return PRReviewExecutionResult(
+            parsed_diff=parsed_diff,
+            verified_findings=(),
+            inline_drafts=(),
+            info_findings=(),
+            breakdown=breakdown,
+            gate=gate,
+            summary_markdown="Clean PR",
+            cache_hits=0,
+            cache_misses=1,
+            tokens_saved_pct=50.0,
+            latency_ms=10,
+            after_sources_by_file={},
+            llm_calls=1,
+            trace_id="deliv-stage3-cancel",
+            pending_telemetry_flush=_CancellingTelemetryHandle(),  # type: ignore[arg-type]
+        )
+
+    def _gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith((".codesight.yaml", ".codesight.yml")):
+            return httpx.Response(404)
+        if path == "/repos/acme/app/check-runs":
+            return httpx.Response(201, json={"id": 9101, "status": "in_progress"})
+        if path == "/repos/acme/app/check-runs/9101":
+            return httpx.Response(200, json={"id": 9101, "status": "completed"})
+        if path == "/repos/acme/app/pulls/91":
+            if "vnd.github.diff" in request.headers.get("accept", ""):
+                return httpx.Response(200, text=raw_diff)
+            return httpx.Response(200, json=[])
+        if path == "/repos/acme/app/pulls/91/files":
+            return httpx.Response(200, json=[])
+        if path == "/repos/acme/app/pulls/91/reviews":
+            return httpx.Response(200, json={"id": 9102, "state": "COMMENTED"})
+        return httpx.Response(404)
+
+    monkeypatch.setattr("codesight.worker.pr_review_runner.execute_ai_pr_review", _fake_ai_exec)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_gh_handler)) as http_client:
+        runner_s3 = Sprint3PRReviewRunner(
+            settings=Settings(_env_file=None, github_token=SecretStr("ghp_test")),
+            http_client=http_client,
+            session_factory=lambda: _FakeSession(),  # type: ignore[arg-type]
+            redis_client=_FakeRedis(),  # type: ignore[arg-type]
+        )
+        orig_audit = runner_s3._record_audit_best_effort
+
+        async def _spy_audit(**kwargs: Any) -> None:
+            audit_calls.append((kwargs["review_status"], kwargs["webhook_status"]))
+            await orig_audit(**kwargs)
+
+        monkeypatch.setattr(runner_s3, "_record_audit_best_effort", _spy_audit)
+        with pytest.raises(asyncio.CancelledError):
+            await runner_s3.execute(
+                {
+                    "delivery_id": "deliv-stage3-cancel",
+                    "repo_id": repo_uuid,
+                    "repo_full_name": "acme/app",
+                    "pr_number": 91,
+                    "head_sha": head_sha,
+                    "default_branch": "main",
+                },
+                is_final_attempt=True,
+            )
+
+    assert audit_calls == [("completed", "processed")]
+
+    # 3. run_pr_merged_webhook_task marks WebhookEvent failed on production GitHubAuthConfigError
+    merged_updates: list[dict[str, Any]] = []
+
+    class _FailUpdateSession:
+        async def __aenter__(self) -> "_FailUpdateSession":
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def execute(self, stmt: Any) -> None:
+            merged_updates.append(dict(stmt.compile().params))
+
+        async def commit(self) -> None:
+            return None
+
+    with pytest.raises(GitHubAuthConfigError):
+        await run_pr_merged_webhook_task(
+            {
+                "delivery_id": "deliv-merged-prod-auth",
+                "repo_id": repo_uuid,
+                "repo_full_name": "acme/app",
+                "pr_number": 91,
+                "base_ref": "main",
+            },
+            settings=Settings(
+                _env_file=None,
+                app_env="production",
+                postgres_password=SecretStr("real_prod_pw"),
+            ),
+            session_factory=lambda: _FailUpdateSession(),  # type: ignore[arg-type]
+        )
+    assert len(merged_updates) == 1
+    assert merged_updates[0].get("status") == "failed"

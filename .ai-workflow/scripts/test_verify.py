@@ -303,6 +303,413 @@ class VerifyWorkflowCliTests(unittest.TestCase):
             "508 passed, 2 skipped in 189.61s · cov 90%",
         )
 
+    def test_validate_branch_name_supports_audit_branches_without_weakening_ca_rules(
+        self,
+    ) -> None:
+        for valid_audit in [
+            "bugfix/audit-01-wave1-sec",
+            "chore/audit-02-lean",
+            "audit/audit-01-full",
+            "docs/audit-01-report",
+        ]:
+            self.assertEqual(
+                verify.validate_branch_name(valid_audit),
+                (True, None),
+                f"Expected audit branch '{valid_audit}' to pass",
+            )
+
+        ok_mismatch, reason_mismatch = verify.validate_branch_name(
+            "bugfix/audit-01-wave1-sec",
+            ticket="CA-18",
+        )
+        self.assertFalse(ok_mismatch)
+        self.assertIn("CA-18", reason_mismatch or "")
+
+        for invalid_audit in [
+            "codex/audit-01-fix",
+            "feature/audit-01-fix",
+            "bugfix/ca-18-fix",
+            "chore/ca-18-fix",
+            "bugfix/AUDIT-01-uppercase",
+        ]:
+            ok, reason = verify.validate_branch_name(invalid_audit)
+            self.assertFalse(ok, f"Expected branch '{invalid_audit}' to fail")
+            self.assertTrue(reason)
+
+    def test_scan_repository_audit_passes_clean_repo_and_flags_security_hygiene_and_smells(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="ca-audit-scan-clean-") as tmp:
+            root = Path(tmp)
+            (root / "src/codesight/rag").mkdir(parents=True)
+            (root / "tests/unit").mkdir(parents=True)
+            (root / "alembic/versions").mkdir(parents=True)
+            (root / "evals/dataset/python").mkdir(parents=True)
+            (root / "docs").mkdir(parents=True)
+            (root / "graphify-out").mkdir(parents=True)
+
+            (root / ".gitignore").write_text(
+                "\n".join(
+                    [
+                        ".ai-workflow/BOARD.md",
+                        ".ai-workflow/tasks/*",
+                        ".ai-workflow/AUDIT_BOARD.md",
+                        ".ai-workflow/audit/runs/*",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (root / "docker-compose.yml").write_text(
+                "\n".join(
+                    [
+                        "services:",
+                        "  codesight-api:",
+                        "    ports:",
+                        '      - "127.0.0.1:${API_PORT:-8082}:8000"',
+                        "    read_only: true",
+                        "    security_opt:",
+                        "      - no-new-privileges:true",
+                        "    tmpfs:",
+                        "      - /tmp:size=128m,mode=1777",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (root / "Dockerfile").write_text(
+                "FROM python:3.12-slim\nUSER codesight\n",
+                encoding="utf-8",
+            )
+            (root / ".env.example").write_text(
+                "API_PORT=8082\nPOSTGRES_PORT=5433\nREDIS_PORT=6381\n"
+                "QDRANT_HTTP_PORT=6333\nQDRANT_GRPC_PORT=6334\n",
+                encoding="utf-8",
+            )
+            (root / "src/codesight/rag/retriever.py").write_text(
+                "\n".join(
+                    [
+                        "from google import genai",
+                        "import yaml",
+                        "def run() -> None:",
+                        "    # TODO: tune hybrid weight",
+                        '    _ = yaml.load("a: 1", Loader=NoAliasSafeLoader)',
+                        "    try:",
+                        "        pass",
+                        "    except Exception:",
+                        "        pass  # silent",
+                        "    x = 1  # type: ignore[assignment]",
+                        "    y = 2  # noqa: F841",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (root / "tests/unit/test_retriever.py").write_text(
+                "def test_ok() -> None:\n    assert True\n",
+                encoding="utf-8",
+            )
+            (root / "evals/dataset/python/pr_01.json").write_text(
+                '{"fake_leak": "AIzaSyDummyGoldenDatasetPattern1234567890"}',
+                encoding="utf-8",
+            )
+            (root / "graphify-out/GRAPH_REPORT.md").write_text("# Graph\n", encoding="utf-8")
+
+            tracked = [
+                ".gitignore",
+                "docker-compose.yml",
+                "Dockerfile",
+                ".env.example",
+                "src/codesight/rag/retriever.py",
+                "tests/unit/test_retriever.py",
+                "alembic/versions/001_init.py",
+                "evals/dataset/python/pr_01.json",
+                "docs/demo_runbook.md",
+            ]
+            clean_res = verify.scan_repository_audit(
+                repo_root=root,
+                tracked_files=tracked,
+                scope="all",
+            )
+            self.assertTrue(clean_res.ok, f"Clean repo failed: {clean_res.security_baselines}")
+            self.assertEqual(clean_res.inventory.src_ast_diff_rag, 1)
+            self.assertEqual(clean_res.inventory.unit_tests, 1)
+            self.assertTrue(clean_res.inventory.has_graph_report)
+            self.assertEqual(clean_res.advisories.todo_fixme.count, 1)
+            self.assertEqual(clean_res.advisories.silent_except.count, 1)
+            self.assertEqual(clean_res.advisories.type_ignore.count, 1)
+            self.assertEqual(clean_res.advisories.noqa.count, 1)
+
+            rag_res = verify.scan_repository_audit(
+                repo_root=root,
+                tracked_files=tracked,
+                scope="rag",
+            )
+            self.assertEqual(rag_res.inventory.total_files, 1)
+            self.assertEqual(rag_res.inventory.unit_tests, 0)
+
+        with tempfile.TemporaryDirectory(prefix="ca-audit-scan-dirty-") as tmp_dirty:
+            dirty_root = Path(tmp_dirty)
+            (dirty_root / "src/codesight/core").mkdir(parents=True)
+            (dirty_root / ".gitignore").write_text(".ai-workflow/BOARD.md\n", encoding="utf-8")
+            (dirty_root / "docker-compose.yml").write_text(
+                'services:\n  api:\n    ports:\n      - "${API_PORT:-8080}:8000"\n',
+                encoding="utf-8",
+            )
+            (dirty_root / "Dockerfile").write_text("FROM python:3.12-slim\n", encoding="utf-8")
+            (dirty_root / ".env.example").write_text("REDIS_PORT=6379\n", encoding="utf-8")
+            (dirty_root / "src/codesight/core/bad.py").write_text(
+                "\n".join(
+                    [
+                        "import yaml",
+                        "import google.generativeai as genai",
+                        "def broken(raw: str) -> object:",
+                        "    print('debug')",
+                        "    breakpoint()",
+                        '    tok = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD"',
+                        "    return yaml.load(raw)",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            dirty_res = verify.scan_repository_audit(
+                repo_root=dirty_root,
+                tracked_files=[
+                    ".gitignore",
+                    ".env.prod",
+                    "docker-compose.yml",
+                    "Dockerfile",
+                    ".env.example",
+                    "src/codesight/core/bad.py",
+                ],
+                scope="all",
+            )
+            self.assertFalse(dirty_res.ok)
+            sec_joined = "\n".join(dirty_res.security_baselines.issues)
+            hyg_joined = "\n".join(dirty_res.hygiene.issues)
+            self.assertIn(".env.prod", sec_joined)
+            self.assertIn("8080", sec_joined)
+            self.assertIn("REDIS_PORT=6379", sec_joined)
+            self.assertIn("yaml.load", sec_joined)
+            self.assertIn("google.generativeai", sec_joined)
+            self.assertIn("audit/runs/*", sec_joined)
+            self.assertIn("print(", hyg_joined)
+            self.assertIn("breakpoint()", hyg_joined)
+            self.assertIn("secret", hyg_joined)
+
+    def test_audit_board_state_inference_and_sorting(self) -> None:
+        parsed = verify.parse_audit_state_markdown(
+            "\n".join(
+                [
+                    "# Audit Handoff State: AUDIT-02",
+                    "- **Status**: Blocked",
+                    "- **Step**: 05-verify",
+                    "- **Branch**: `bugfix/audit-02-wave1-sec`",
+                    "- **Scope**: full",
+                    "- **Waves**: 1/2",
+                    "- **Findings**: total=5, P0=1, P1=2, P2=2, P3=0",
+                    "- **Strikes**: 2",
+                    "- **Next Gate**: Human decision on Alembic migration",
+                ]
+            )
+        )
+        self.assertEqual(parsed.status, "Blocked")
+        self.assertEqual(parsed.strikes, 2)
+        self.assertEqual(parsed.waves, "1/2")
+
+        # Pending wave keeps deliver.md in Working rather than Done
+        partial_deliver = verify.infer_audit_state(
+            audit_id="AUDIT-03",
+            files=["scope.md", "audit-report.md", "fix-plan.md", "deliver.md"],
+            state_content=None,
+            fix_plan_content=(
+                "- **Branch**: `bugfix/audit-03-wave1`\n| Wave 2 | `PENDING` | `A03-04` | Evals |\n"
+            ),
+            deliver_content="**`DELIVERED — PR CREATED`**\n",
+        )
+        self.assertEqual(partial_deliver.status, "Working")
+        self.assertIn("Wave", partial_deliver.next_gate)
+
+        # Final wave delivered with no PENDING rows -> Done
+        full_deliver = verify.infer_audit_state(
+            audit_id="AUDIT-01",
+            files=["scope.md", "audit-report.md", "fix-plan.md", "deliver.md"],
+            state_content=None,
+            audit_report_content="- **Scope**: `rag` · **Base**: `main`\n- **Total**: 2",
+            fix_plan_content=(
+                "- **Branch**: `bugfix/audit-01-wave1`\n| Wave 1 | `DONE` | `A01-01` | RAG |\n"
+            ),
+            deliver_content="**`DELIVERED — PR CREATED`**\n",
+        )
+        self.assertEqual(full_deliver.status, "Done")
+        self.assertEqual(full_deliver.scope, "rag")
+
+        with tempfile.TemporaryDirectory(prefix="ca-audit-board-") as tmp:
+            root = Path(tmp)
+            runs_dir = root / ".ai-workflow" / "audit" / "runs"
+            (runs_dir / "AUDIT-01").mkdir(parents=True)
+            (runs_dir / "AUDIT-02").mkdir(parents=True)
+            (runs_dir / "AUDIT-03").mkdir(parents=True)
+
+            (runs_dir / "AUDIT-01" / "fix-plan.md").write_text(
+                "| Wave 1 | `DONE` | `A01-01` | Core |\n",
+                encoding="utf-8",
+            )
+            (runs_dir / "AUDIT-01" / "deliver.md").write_text(
+                "**`DELIVERED — PR CREATED`**\n",
+                encoding="utf-8",
+            )
+            (runs_dir / "AUDIT-02" / "state.md").write_text(
+                "\n".join(
+                    [
+                        "# Audit Handoff State: AUDIT-02",
+                        "- **Status**: Blocked",
+                        "- **Step**: 05-verify",
+                        "- **Scope**: full",
+                        "- **Waves**: 1/2",
+                        "- **Branch**: `bugfix/audit-02-wave1`",
+                        "- **Strikes**: 2",
+                        "- **Findings**: total=4, P0=1",
+                        "- **Next Gate**: Human escalation",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (runs_dir / "AUDIT-03" / "final-audit.md").write_text(
+                "Verdict: CHANGES REQUESTED\n",
+                encoding="utf-8",
+            )
+
+            board = verify.build_audit_board_from_disk(
+                repo_root=root,
+                current_branch="bugfix/audit-02-wave1",
+                write_to_disk=True,
+            )
+            self.assertEqual(len(board.active), 2)
+            self.assertEqual(board.active[0].audit_id, "AUDIT-02")
+            self.assertEqual(board.active[1].audit_id, "AUDIT-03")
+            self.assertEqual(len(board.done), 1)
+            self.assertEqual(board.done[0].audit_id, "AUDIT-01")
+
+            board_path = root / ".ai-workflow" / "AUDIT_BOARD.md"
+            self.assertTrue(board_path.exists())
+            written = board_path.read_text(encoding="utf-8")
+            self.assertIn("AUDIT-02", written)
+            self.assertEqual(written, verify.render_audit_board_markdown(board))
+
+    def test_build_pytest_and_kpi_gate_commands(self) -> None:
+        gate4_default, gate5_default = verify.build_pytest_gate_commands(
+            "uv", skip_integration=False, integration_targets=None
+        )
+        self.assertEqual(
+            gate4_default,
+            ["uv", "run", "pytest", "-m", "not live", "--cov=src", "--cov-fail-under=80"],
+        )
+        self.assertIsNone(gate5_default)
+
+        gate4_skip, gate5_skip = verify.build_pytest_gate_commands(
+            "uv", skip_integration=True, integration_targets=None
+        )
+        self.assertEqual(
+            gate4_skip,
+            [
+                "uv",
+                "run",
+                "pytest",
+                "-m",
+                "not integration and not live",
+                "--cov=src",
+                "--cov-fail-under=80",
+            ],
+        )
+        self.assertIsNone(gate5_skip)
+
+        gate4_all, gate5_all = verify.build_pytest_gate_commands(
+            "uv", skip_integration=False, integration_targets=["all"]
+        )
+        self.assertEqual(
+            gate4_all,
+            [
+                "uv",
+                "run",
+                "pytest",
+                "-m",
+                "not integration and not live",
+                "--cov=src",
+                "--cov-fail-under=80",
+            ],
+        )
+        self.assertEqual(
+            gate5_all,
+            ["uv", "run", "pytest", "-m", "integration and not live"],
+        )
+
+        _, gate5_targeted = verify.build_pytest_gate_commands(
+            "uv",
+            skip_integration=False,
+            integration_targets=["tests/integration/test_a.py"],
+        )
+        self.assertEqual(
+            gate5_targeted,
+            [
+                "uv",
+                "run",
+                "pytest",
+                "-m",
+                "integration and not live",
+                "tests/integration/test_a.py",
+            ],
+        )
+
+        with tempfile.TemporaryDirectory(prefix="ca-kpi-cmds-") as tmp:
+            root = Path(tmp)
+            self.assertEqual(verify.build_kpi_guard_commands(sys.executable, root), [])
+
+            kpi_script = (
+                root / ".agents" / "skills" / "codesight-kpi-benchmark" / "scripts" / "check_kpi_gates.py"
+            )
+            kpi_script.parent.mkdir(parents=True, exist_ok=True)
+            kpi_script.write_text("# stub\n", encoding="utf-8")
+
+            cmds_no_report = verify.build_kpi_guard_commands(sys.executable, root)
+            self.assertEqual(len(cmds_no_report), 1)
+            self.assertEqual(cmds_no_report[0][1], "check_kpi_gates.py --self-test")
+
+            report_file = root / "evals" / "results" / "latest_benchmark.json"
+            report_file.parent.mkdir(parents=True, exist_ok=True)
+            report_file.write_text("{}\n", encoding="utf-8")
+
+            cmds_with_report = verify.build_kpi_guard_commands(sys.executable, root)
+            self.assertEqual(len(cmds_with_report), 2)
+            self.assertEqual(
+                cmds_with_report[1][1],
+                "check_kpi_gates.py --report evals/results/latest_benchmark.json --require-live",
+            )
+            self.assertEqual(
+                cmds_with_report[1][2],
+                [sys.executable, str(kpi_script), "--report", str(report_file), "--require-live"],
+            )
+
+    def test_parse_git_name_status_ignores_crlf_warnings_and_handles_renames(self) -> None:
+        sample = "\n".join(
+            [
+                "M\tdocker-compose.yml",
+                "A\ttests/unit/new_test.py",
+                "D\tsrc/codesight/old_mod.py",
+                "R100\tdocs/old.md\tdocs/new.md",
+                (
+                    "warning: in the working copy of "
+                    "'.agents/skills/codesight-kpi-benchmark/scripts/check_kpi_gates.py', "
+                    "LF will be replaced by CRLF the next time Git touches it"
+                ),
+                "warning:\twith_tab_noise",
+                "M\t.ai-workflow/scripts/verify.py",
+            ]
+        )
+        modified, deleted = verify.parse_git_name_status(sample)
+        self.assertEqual(
+            modified,
+            ["docker-compose.yml", "tests/unit/new_test.py", "docs/new.md"],
+        )
+        self.assertEqual(deleted, ["src/codesight/old_mod.py"])
+
 
 if __name__ == "__main__":
     unittest.main()

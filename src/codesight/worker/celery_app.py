@@ -1042,11 +1042,33 @@ async def run_pr_merged_webhook_task(
         logger.warning("pr_merged_invalid_repo_id", trace_id=trace_id)
         return {"status": "ignored", "trace_id": trace_id}
 
+    delivery_id = (
+        parsed.delivery_id.strip() if parsed.delivery_id and parsed.delivery_id.strip() else None
+    )
+
     if (
         active_settings.app_env == "production"
         and auth_provider is None
         and not has_github_credentials(active_settings)
     ):
+        if session_factory is not None and delivery_id:
+            try:
+                async with session_factory() as fail_session:
+                    await fail_session.execute(
+                        sa.update(WebhookEvent)
+                        .where(
+                            WebhookEvent.delivery_id == delivery_id,
+                            WebhookEvent.status != "processed",
+                        )
+                        .values(status="failed")
+                    )
+                    await fail_session.commit()
+            except Exception:
+                logger.warning(
+                    "pr_merged_mark_failed_error",
+                    trace_id=trace_id,
+                    delivery_id=delivery_id,
+                )
         raise GitHubAuthConfigError(
             "GitHub App credentials are required in production worker mode."
         )
@@ -1059,9 +1081,6 @@ async def run_pr_merged_webhook_task(
     base_ref = (parsed.base_ref or parsed.default_branch or "main").strip() or "main"
     pr_head_sha = (
         parsed.pr_head_sha.strip() if parsed.pr_head_sha and parsed.pr_head_sha.strip() else None
-    )
-    delivery_id = (
-        parsed.delivery_id.strip() if parsed.delivery_id and parsed.delivery_id.strip() else None
     )
 
     owned_engine: AsyncEngine | None = None

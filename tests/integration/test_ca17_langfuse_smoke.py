@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+from typing import Any
+
 import pytest
 
 from codesight.agents.graph import run_pr_review_graph
@@ -12,6 +15,8 @@ from codesight.diff.smart_diff_parser import SmartDiffParser
 
 
 def _has_live_ca17_credentials() -> bool:
+    if os.getenv("CODESIGHT_RUN_LIVE_LLM_TESTS") != "1":
+        return False
     try:
         cfg = Settings()
     except Exception:
@@ -19,13 +24,19 @@ def _has_live_ca17_credentials() -> bool:
     return cfg.has_gemini_api_key and cfg.has_langfuse_credentials and cfg.langfuse_tracing_enabled
 
 
+@pytest.mark.live
 @pytest.mark.integration
 @pytest.mark.skipif(
     not _has_live_ca17_credentials(),
-    reason=("Requires GEMINI_API_KEY, LANGFUSE_PUBLIC_KEY, and LANGFUSE_SECRET_KEY in env/.env."),
+    reason=(
+        "Opt-in live Gemini + Langfuse test disabled "
+        "(set CODESIGHT_RUN_LIVE_LLM_TESTS=1 with GEMINI_API_KEY and LANGFUSE_* keys)."
+    ),
 )
 @pytest.mark.asyncio
-async def test_ca17_live_gemini_and_langfuse_cloud_smoke() -> None:
+async def test_ca17_live_gemini_and_langfuse_cloud_smoke(
+    live_gemini_rpm_pacer: Any,
+) -> None:
     """Verify real 3-call LangGraph execution and NFR-3 masked hierarchical Langfuse export."""
     patch_text = "\n".join(
         [
@@ -44,12 +55,18 @@ async def test_ca17_live_gemini_and_langfuse_cloud_smoke() -> None:
     cfg = Settings()
     factory = LLMFactory(settings=cfg)
 
-    final_state = await run_pr_review_graph(
-        parsed_diff=parsed_diff,
-        llm_factory=factory,
-        pr_id="Tieens-04/CodeSight-AI#smoke-ca17",
-        head_sha="smoke001",
-    )
+    await live_gemini_rpm_pacer.wait_for_slot(estimated_calls=3)
+    recorded_calls = 3
+    try:
+        final_state = await run_pr_review_graph(
+            parsed_diff=parsed_diff,
+            llm_factory=factory,
+            pr_id="Tieens-04/CodeSight-AI#smoke-ca17",
+            head_sha="smoke001",
+        )
+        recorded_calls = len(final_state.llm_metrics) or 3
+    finally:
+        live_gemini_rpm_pacer.record_calls(recorded_calls)
 
     assert final_state.status == "completed"
     assert final_state.batching_mode == "single_batch"

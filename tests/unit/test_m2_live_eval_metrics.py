@@ -438,9 +438,8 @@ class _FakeEvalGenAIClient:
         del model, config
         # Query vector yields ~0.58 cosine similarity against _unit_vec(0, 1, 1.4)
         # Wait: dot([1, 0], [cos(theta), sin(theta)]) == cos(theta); 1 / sqrt(1 + 1.4^2) = 0.5812!
-        del contents
         return SimpleNamespace(
-            embeddings=[SimpleNamespace(values=_unit_vec(0, 2, 0.0)) for _ in range(1)]
+            embeddings=[SimpleNamespace(values=_unit_vec(0, 2, 0.0)) for _ in contents]
         )
 
 

@@ -166,8 +166,29 @@ def format_markdown_code_span(raw_text: str) -> str:
     return f"{fence}{sanitized}{fence}"
 
 
+def _find_open_fence(text: str) -> tuple[str, int, int] | None:
+    open_fence: str | None = None
+    open_start = -1
+    for match in _CODE_FENCE_LINE_RE.finditer(text):
+        marker = match.group(1)
+        if open_fence is None:
+            open_fence = marker
+            open_start = match.start()
+        elif marker[0] == open_fence[0] and len(marker) >= len(open_fence):
+            open_fence = None
+            open_start = -1
+    if open_fence is None:
+        return None
+    line_end = text.find("\n", open_start)
+    if line_end == -1:
+        line_end = len(text)
+    return open_fence, open_start, line_end
+
+
 def truncate_markdown_body(text: str, limit: int = MAX_REVIEW_BODY_CHARS) -> str:
     """Truncate Markdown text to <= limit chars while closing any dangling code fence."""
+    if limit <= 0:
+        return ""
     if len(text) <= limit:
         return text
 
@@ -175,20 +196,32 @@ def truncate_markdown_body(text: str, limit: int = MAX_REVIEW_BODY_CHARS) -> str
     budget = max(0, limit - len(_TRUNCATION_FOOTER) - open_fence_reserve)
     prefix = text[:budget].rstrip()
 
-    open_fence: str | None = None
-    for match in _CODE_FENCE_LINE_RE.finditer(prefix):
-        marker = match.group(1)
-        if open_fence is None:
-            open_fence = marker
-        elif marker[0] == open_fence[0] and len(marker) >= len(open_fence):
-            open_fence = None
+    while True:
+        open_state = _find_open_fence(prefix)
+        if open_state is None:
+            candidate = f"{prefix}{_TRUNCATION_FOOTER}"
+            break
 
-    if open_fence is not None:
-        closing = f"\n{open_fence[0] * min(len(open_fence), 3)}"
+        open_fence, open_start, line_end = open_state
+        closing = f"\n{open_fence[0] * len(open_fence)}"
+        max_prefix_len = limit - len(_TRUNCATION_FOOTER) - len(closing)
+        if max_prefix_len < line_end:
+            prefix = prefix[:open_start].rstrip()
+            continue
+        if len(prefix) > max_prefix_len:
+            trimmed = prefix[:max_prefix_len].rstrip()
+            if trimmed == prefix:
+                prefix = prefix[:open_start].rstrip()
+                continue
+            prefix = trimmed
+            continue
         candidate = f"{prefix}{closing}{_TRUNCATION_FOOTER}"
-    else:
-        candidate = f"{prefix}{_TRUNCATION_FOOTER}"
+        break
 
+    if len(candidate) <= limit:
+        return candidate
+    if limit <= len(_TRUNCATION_FOOTER):
+        return _TRUNCATION_FOOTER[:limit]
     return candidate[:limit]
 
 

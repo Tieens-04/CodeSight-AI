@@ -824,3 +824,35 @@ async def test_publisher_rejects_3xx_truncates_oversize_body_and_guards_request_
         assert res_big.used_422_fallback is True
         assert all(len(p["body"]) <= MAX_REVIEW_BODY_CHARS for p in posted_bodies)
         assert "Unprocessable Entity" in log_stream.getvalue()
+
+
+def test_truncate_markdown_body_closes_four_plus_backtick_fences_cleanly() -> None:
+    from codesight.vcs.github_publisher import _TRUNCATION_FOOTER, truncate_markdown_body
+
+    # Outer 4-backtick fence wrapping an inner 3-backtick block
+    fenced_4 = (
+        "Summary header\n"
+        "````markdown\n"
+        "Inner example:\n"
+        "```python\n"
+        "print('hello')\n"
+        "```\n" + ("detail line\n" * 60) + "````\n"
+    )
+    truncated = truncate_markdown_body(fenced_4, limit=240)
+    assert len(truncated) <= 240
+    assert truncated.endswith(f"\n````{_TRUNCATION_FOOTER}")
+
+    # Tight limit that only barely fits header + opening line + closing fence + footer,
+    # and an even tighter limit that forces dropping the uncloseable fence while keeping footer.
+    tight = truncate_markdown_body(fenced_4, limit=85)
+    assert len(tight) <= 85
+    assert tight.endswith(_TRUNCATION_FOOTER)
+    assert "````" not in tight or tight.endswith(f"\n````{_TRUNCATION_FOOTER}")
+
+    # 5-tilde fence must also close with all 5 tildes.
+    fenced_5_tilde = "Intro\n~~~~~\n" + ("x = 1\n" * 40) + "~~~~~\n"
+    truncated_tilde = truncate_markdown_body(fenced_5_tilde, limit=140)
+    assert len(truncated_tilde) <= 140
+    assert truncated_tilde.endswith(f"\n~~~~~{_TRUNCATION_FOOTER}")
+
+    assert truncate_markdown_body(fenced_4, limit=0) == ""

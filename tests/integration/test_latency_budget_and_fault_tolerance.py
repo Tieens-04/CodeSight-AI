@@ -224,7 +224,7 @@ def _make_hermetic_llm_factory(settings: Settings) -> LLMFactory:
         config: Any,
     ) -> StructuredInvocationResult[Any]:
         _ = (model_name, schema, messages, config)
-        if role == "critic_agent":
+        if role == "critic":
             return StructuredInvocationResult(
                 parsed=LLMCriticDraftOutput(verdicts=[]),
                 model_name="gemini-2.5-flash",
@@ -862,6 +862,7 @@ async def test_ca26_malformed_yaml_and_nfr3_zero_secret_logs_and_zero_temp_files
     assert RepoConfig().config_hash in published_reviews[0]["body"]
 
 
+@pytest.mark.live
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.skipif(

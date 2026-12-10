@@ -318,6 +318,135 @@ async def test_github_pr_client_error_classification_and_http_pool_ownership() -
         ext_pr_client._ensure_client()
 
 
+async def test_github_pr_client_retries_401_once_and_propagates_refreshed_headers() -> None:
+    """HTTP 401 invalidates token once, keeps diff Accept, and propagates across pages."""
+
+    class _RotatingAuth(GitHubAuthProvider):
+        def __init__(self, http_client: httpx.AsyncClient) -> None:
+            super().__init__(
+                Settings(_env_file=None, github_token=SecretStr("ghp_unused")),
+                http_client=http_client,
+            )
+            self.token_version = 1
+            self.invalidated: list[int] = []
+
+        async def get_auth_headers(
+            self,
+            *,
+            installation_id: int | None = None,
+            repo_full_name: str | None = None,
+        ) -> dict[str, str]:
+            del installation_id, repo_full_name
+            return {
+                "Authorization": f"Bearer tok-{self.token_version}",
+                "Accept": "application/vnd.github+json",
+            }
+
+        async def invalidate_installation_token(self, installation_id: int) -> None:
+            self.invalidated.append(installation_id)
+            self.token_version += 1
+
+    diff_auth_headers: list[tuple[str | None, str | None]] = []
+    files_auth_headers: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth_hdr = request.headers.get("authorization")
+        accept_hdr = request.headers.get("accept")
+        if request.url.path == "/repos/acme/api/pulls/7" and "vnd.github.diff" in (
+            accept_hdr or ""
+        ):
+            diff_auth_headers.append((auth_hdr, accept_hdr))
+            if auth_hdr == "Bearer tok-1":
+                return httpx.Response(401, json={"message": "Bad credentials"})
+            return httpx.Response(
+                200,
+                text=(
+                    "diff --git a/app.py b/app.py\n"
+                    "--- a/app.py\n"
+                    "+++ b/app.py\n"
+                    "@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+                ),
+            )
+        if request.url.path == "/repos/acme/api/pulls/8":
+            # Force /files fallback on PR #8
+            return httpx.Response(406, json={"message": "Diff too large"})
+        if request.url.path == "/repos/acme/api/pulls/8/files":
+            page = request.url.params.get("page", "1")
+            files_auth_headers.append((page, auth_hdr))
+            if auth_hdr == "Bearer tok-2":
+                return httpx.Response(401, json={"message": "Expired token"})
+            if page == "1":
+                items = [
+                    {
+                        "filename": f"src/f_{i}.py",
+                        "status": "modified",
+                        "patch": "@@ -1 +1 @@\n-a = 1\n+a = 2",
+                    }
+                    for i in range(100)
+                ]
+                return httpx.Response(
+                    200,
+                    json=items,
+                    headers={
+                        "Link": (
+                            "<https://api.github.com/repos/acme/api/pulls/8/files?page=2>;"
+                            ' rel="last"'
+                        )
+                    },
+                )
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "src/f_100.py",
+                        "status": "modified",
+                        "patch": "@@ -1 +1 @@\n-b = 1\n+b = 2",
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        auth = _RotatingAuth(client)
+        pr_client = GitHubPullRequestClient(auth, http_client=client)
+
+        # 1. Raw diff 401 refreshes token & preserves application/vnd.github.diff Accept header
+        raw_res = await pr_client.fetch_pull_request_diff("acme/api", 7, installation_id=42)
+        assert raw_res.diff_source == "diff"
+        assert diff_auth_headers == [
+            ("Bearer tok-1", "application/vnd.github.diff"),
+            ("Bearer tok-2", "application/vnd.github.diff"),
+        ]
+        assert auth.invalidated == [42]
+
+        # 2. Pagination page 1 hits 401 -> refreshes to tok-3 and propagates tok-3 to page 2
+        files_res = await pr_client.fetch_pull_request_diff("acme/api", 8, installation_id=42)
+        assert files_res.diff_source == "files_api"
+        assert len(files_res.parsed_diff.files) == 101
+        assert files_auth_headers == [
+            ("1", "Bearer tok-2"),
+            ("1", "Bearer tok-3"),
+            ("2", "Bearer tok-3"),
+        ]
+        assert auth.invalidated == [42, 42]
+
+    # 3. Public-repo fallback (auth_provider=None, no Authorization header) must NOT retry on 401
+    public_calls = 0
+
+    def public_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal public_calls
+        assert "authorization" not in request.headers
+        public_calls += 1
+        return httpx.Response(401, json={"message": "Unauthorized"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(public_handler)) as pub_http:
+        pub_client = GitHubPullRequestClient(None, http_client=pub_http, allow_public_fallback=True)
+        with pytest.raises(GitHubAuthError) as pub_exc:
+            await pub_client.fetch_pull_request_diff("acme/api", 7, installation_id=42)
+        assert pub_exc.value.status_code == 401
+        assert public_calls == 1
+
+
 class _InMemoryAsyncRedis:
     def __init__(self) -> None:
         self.store: dict[str, str] = {}
@@ -1145,7 +1274,10 @@ async def test_runner_records_audit_via_injected_session_factory_and_tolerates_d
         assert len(sessions_created) == 2
         sess_ok = sessions_created[-1]
         assert sess_ok.committed is True
-        assert len(sess_ok.executed) == 1
+        # 2 UPDATE statements: mark WebhookEvent processed + supersede prior completed PRReviews
+        assert len(sess_ok.executed) == 2
+        executed_tables = [stmt.table.name for stmt in sess_ok.executed]
+        assert executed_tables == ["webhook_events", "pr_reviews"]
         assert len(sess_ok.added) == 1
         assert isinstance(sess_ok.added[0], PRReview)
         assert sess_ok.added[0].status == "completed"

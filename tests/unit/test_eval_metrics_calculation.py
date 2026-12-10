@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from evals.loader import GoldenKPICategory, GroundTruthDefect
+from evals.loader import GoldenKPICategory, GroundTruthDefect, map_runtime_category
 from evals.metrics import (
     PRBenchmarkResult,
     aggregate_benchmark_metrics,
@@ -346,3 +346,13 @@ def test_aggregate_benchmark_metrics_live_vs_cassette_latency() -> None:
     cassette_agg = aggregate_benchmark_metrics(pr_rows, mode="cassette")
     assert cassette_agg.avg_e2e_latency_seconds is None
     assert cassette_agg.p95_e2e_latency_seconds is None
+
+
+def test_map_runtime_category_maps_breaking_contract_labels_to_correctness() -> None:
+    assert map_runtime_category("Signature Change", "logic_performance_auditor") == "correctness"
+    assert map_runtime_category("API_BREAKING_CHANGE", "logic_performance_auditor") == "correctness"
+    assert map_runtime_category("contract_mismatch", "logic_performance_auditor") == "correctness"
+    assert (
+        map_runtime_category("broken_caller_contract", "logic_performance_auditor") == "correctness"
+    )
+    assert map_runtime_category("interface_mismatch", "logic_performance_auditor") == "correctness"

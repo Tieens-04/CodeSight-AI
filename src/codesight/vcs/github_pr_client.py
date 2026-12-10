@@ -227,38 +227,54 @@ class GitHubPullRequestClient:
         max_redirects: int = 3,
     ) -> str | None:
         client = self._ensure_client()
-        try:
-            stream_res = await stream_same_origin_bounded(
-                client,
-                url,
-                headers=headers,
-                api_base=self._base_url,
-                max_bytes=self._max_diff_bytes,
-                error_factory=_make_publish_error,
-                max_redirects=max_redirects,
-                early_return_statuses=frozenset({406, 422}),
-            )
-        except (httpx.TimeoutException, httpx.TransportError) as exc:
-            logger.warning(
-                "github_pr_client_transport_error",
-                repo=slug,
-                error_type=type(exc).__name__,
-            )
-            raise RetryableTaskError(
-                f"Transient network failure streaming diff for {slug}#{pull_number}."
-            ) from exc
+        active_headers = headers
+        diff_accept = headers.get("Accept", GITHUB_DIFF_ACCEPT_HEADER)
+        for attempt in range(2):
+            try:
+                stream_res = await stream_same_origin_bounded(
+                    client,
+                    url,
+                    headers=active_headers,
+                    api_base=self._base_url,
+                    max_bytes=self._max_diff_bytes,
+                    error_factory=_make_publish_error,
+                    max_redirects=max_redirects,
+                    early_return_statuses=frozenset({406, 422}),
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                logger.warning(
+                    "github_pr_client_transport_error",
+                    repo=slug,
+                    error_type=type(exc).__name__,
+                )
+                raise RetryableTaskError(
+                    f"Transient network failure streaming diff for {slug}#{pull_number}."
+                ) from exc
 
-        if stream_res.status_code in {406, 422}:
-            logger.info(
-                "github_pr_diff_fallback_to_files_api",
-                repo=slug,
-                pr_number=pull_number,
-                status_code=stream_res.status_code,
-            )
-            return None
+            if stream_res.status_code in {406, 422}:
+                logger.info(
+                    "github_pr_diff_fallback_to_files_api",
+                    repo=slug,
+                    pr_number=pull_number,
+                    status_code=stream_res.status_code,
+                )
+                return None
 
-        if stream_res.status_code == 401 and installation_id is not None and self._auth is not None:
-            await self._auth.invalidate_installation_token(installation_id)
+            if (
+                stream_res.status_code == 401
+                and installation_id is not None
+                and self._auth is not None
+                and "Authorization" in active_headers
+            ):
+                await self._auth.invalidate_installation_token(installation_id)
+                if attempt == 0:
+                    refreshed_headers, _ = await self._resolve_headers(
+                        slug=slug,
+                        installation_id=installation_id,
+                    )
+                    active_headers = {**refreshed_headers, "Accept": diff_accept}
+                    continue
+            break
 
         if stream_res.status_code != 200:
             _raise_for_github_status(
@@ -289,11 +305,25 @@ class GitHubPullRequestClient:
         page: int,
         headers: dict[str, str],
         installation_id: int | None = None,
-    ) -> tuple[list[object], int | None]:
+    ) -> tuple[list[object], int | None, dict[str, str]]:
         url = f"{self._base_url}/repos/{slug}/pulls/{pull_number}/files?per_page=100&page={page}"
-        resp = await self._get_same_origin(url, slug=slug, headers=headers)
-        if resp.status_code == 401 and installation_id is not None and self._auth is not None:
-            await self._auth.invalidate_installation_token(installation_id)
+        active_headers = headers
+        for attempt in range(2):
+            resp = await self._get_same_origin(url, slug=slug, headers=active_headers)
+            if (
+                resp.status_code == 401
+                and installation_id is not None
+                and self._auth is not None
+                and "Authorization" in active_headers
+            ):
+                await self._auth.invalidate_installation_token(installation_id)
+                if attempt == 0:
+                    active_headers, _ = await self._resolve_headers(
+                        slug=slug,
+                        installation_id=installation_id,
+                    )
+                    continue
+            break
         _raise_for_github_status(
             resp.status_code,
             resp.headers,
@@ -322,7 +352,7 @@ class GitHubPullRequestClient:
                 parsed_last = int(match.group(1))
                 if parsed_last >= 1:
                     last_page = min(parsed_last, MAX_FILE_PAGES)
-        return items, last_page
+        return items, last_page, active_headers
 
     async def _fetch_paginated_files(
         self,
@@ -333,11 +363,12 @@ class GitHubPullRequestClient:
         installation_id: int | None = None,
     ) -> list[PatchFileEntry]:
         entries: list[PatchFileEntry] = []
-        first_items, known_last_page = await self._fetch_files_page_items(
+        active_headers = headers
+        first_items, known_last_page, active_headers = await self._fetch_files_page_items(
             slug=slug,
             pull_number=pull_number,
             page=1,
-            headers=headers,
+            headers=active_headers,
             installation_id=installation_id,
         )
         entries.extend(parse_github_files_page(first_items))
@@ -359,7 +390,7 @@ class GitHubPullRequestClient:
                             slug=slug,
                             pull_number=pull_number,
                             page=page_num,
-                            headers=headers,
+                            headers=active_headers,
                             installation_id=installation_id,
                         )
                     )
@@ -374,7 +405,9 @@ class GitHubPullRequestClient:
                     await asyncio.gather(*page_tasks, return_exceptions=True)
                     raise
                 done = False
-                for items, _ in page_results:
+                for items, _, returned_headers in page_results:
+                    if returned_headers is not active_headers:
+                        active_headers = returned_headers
                     entries.extend(parse_github_files_page(items))
                     if len(items) < 100:
                         done = True
@@ -383,11 +416,11 @@ class GitHubPullRequestClient:
                     break
         else:
             for page in range(2, MAX_FILE_PAGES + 1):
-                items, _ = await self._fetch_files_page_items(
+                items, _, active_headers = await self._fetch_files_page_items(
                     slug=slug,
                     pull_number=pull_number,
                     page=page,
-                    headers=headers,
+                    headers=active_headers,
                     installation_id=installation_id,
                 )
                 entries.extend(parse_github_files_page(items))

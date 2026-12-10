@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -1151,6 +1152,8 @@ class TestSecurityAuditorIntegration:
 
 
 def _has_live_gemini_credentials() -> bool:
+    if os.getenv("CODESIGHT_RUN_LIVE_LLM_TESTS") != "1":
+        return False
     try:
         cfg = Settings()
     except Exception:
@@ -1158,25 +1161,37 @@ def _has_live_gemini_credentials() -> bool:
     return cfg.has_gemini_api_key
 
 
+@pytest.mark.live
 @pytest.mark.integration
 @pytest.mark.skipif(
     not _has_live_gemini_credentials(),
-    reason="Requires GEMINI_API_KEY in env/.env for live Gemini CA-18 OWASP audit gate.",
+    reason=(
+        "Opt-in live Gemini CA-18 OWASP gate disabled "
+        "(set CODESIGHT_RUN_LIVE_LLM_TESTS=1 with GEMINI_API_KEY)."
+    ),
 )
 @pytest.mark.asyncio
-async def test_ca18_live_gemini_security_auditor_owasp_suite() -> None:
+async def test_ca18_live_gemini_security_auditor_owasp_suite(
+    live_gemini_rpm_pacer: Any,
+) -> None:
     """Live Gemini verification across 4 labeled Python/TSX vulnerabilities + 2 safe controls."""
     parsed_diff, review_context = _build_owasp_fixture_bundle()
     cfg = Settings()
     factory = LLMFactory(settings=cfg)
 
-    final_state = await run_pr_review_graph(
-        parsed_diff=parsed_diff,
-        llm_factory=factory,
-        review_context=review_context,
-        pr_id="Tieens-04/CodeSight-AI#live-ca18",
-        head_sha="liveca18",
-    )
+    await live_gemini_rpm_pacer.wait_for_slot(estimated_calls=3)
+    recorded_calls = 3
+    try:
+        final_state = await run_pr_review_graph(
+            parsed_diff=parsed_diff,
+            llm_factory=factory,
+            review_context=review_context,
+            pr_id="Tieens-04/CodeSight-AI#live-ca18",
+            head_sha="liveca18",
+        )
+        recorded_calls = len(final_state.llm_metrics) or 3
+    finally:
+        live_gemini_rpm_pacer.record_calls(recorded_calls)
 
     assert final_state.status == "completed"
     assert len(final_state.llm_metrics) == 3

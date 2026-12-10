@@ -92,6 +92,11 @@ def _build_category_map() -> dict[str, GoldenKPICategory]:
             "signature_mismatch",
             "breaking_change",
             "logic",
+            "signature_change",
+            "api_breaking_change",
+            "contract_mismatch",
+            "broken_caller_contract",
+            "interface_mismatch",
         ),
     }
     for bucket, keys in extra_buckets.items():
