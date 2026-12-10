@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 from pydantic import SecretStr
 
 from codesight.config_reader.repo_config import (
@@ -20,6 +21,7 @@ from codesight.config_reader.repo_config import (
 from codesight.core.config import Settings
 from codesight.core.errors import RateLimitTaskError, RetryableTaskError
 from codesight.core.logging import configure_logging
+from codesight.core.yaml_loader import NoAliasSafeLoader
 from codesight.vcs.github_auth import GitHubAuthError, GitHubAuthProvider
 
 
@@ -318,3 +320,127 @@ def test_repo_config_source_globs_optional_and_hash_compatible() -> None:
     custom = parse_repo_config_yaml("source_globs:\n  - 'services/**'\n")
     assert custom.source_globs == ("services/**",)
     assert custom.config_hash != base_hash
+
+
+def test_yaml_depth_bomb_and_recursion_error_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Depth 33 exceeds MAX_YAML_DEPTH=32 and raises yaml.YAMLError (not RecursionError).
+    with pytest.raises(yaml.YAMLError):
+        yaml.load("[" * 33 + "]" * 33, Loader=NoAliasSafeLoader)
+
+    for payload in ("[" * 2000 + "]" * 2000, "{" * 2000 + "}" * 2000):
+        with pytest.raises(yaml.YAMLError):
+            yaml.load(payload, Loader=NoAliasSafeLoader)
+        assert parse_repo_config_yaml(payload, source=".codesight.yaml") == RepoConfig()
+
+    # Valid nesting at depth <= 32 still parses cleanly.
+    nested_ok = yaml.load("[" * 31 + "1" + "]" * 31, Loader=NoAliasSafeLoader)
+    assert isinstance(nested_ok, list)
+    assert parse_repo_config_yaml("min_debt_score: 77\n").min_debt_score == 77
+
+    # Defense-in-depth: an unexpected RecursionError still falls back cleanly to RepoConfig().
+    def _raise_recursion(*_args: object, **_kwargs: object) -> object:
+        raise RecursionError("simulated stack exhaustion")
+
+    monkeypatch.setattr("codesight.config_reader.repo_config.yaml.load", _raise_recursion)
+    assert parse_repo_config_yaml("min_debt_score: 77\n") == RepoConfig()
+
+
+@pytest.mark.asyncio
+async def test_loader_refreshes_stale_401_token_once_and_stops_on_unchanged_pat() -> None:
+    cfg_b64 = base64.b64encode(b"min_debt_score: 88\n").decode("ascii")
+
+    class _RotatingAuth:
+        def __init__(self, tokens: list[str]) -> None:
+            self._tokens = list(tokens)
+            self.invalidated_ids: list[int] = []
+            self.invalidated_repos: list[str] = []
+
+        async def get_auth_headers(
+            self,
+            *,
+            installation_id: int | None = None,
+            repo_full_name: str | None = None,
+        ) -> dict[str, str]:
+            del installation_id, repo_full_name
+            tok = self._tokens.pop(0) if len(self._tokens) > 1 else self._tokens[0]
+            return {"Authorization": f"Bearer {tok}"}
+
+        async def invalidate_installation_token(self, installation_id: int) -> None:
+            self.invalidated_ids.append(installation_id)
+
+        async def invalidate_repo_installation_token(self, repo_full_name: str) -> None:
+            self.invalidated_repos.append(repo_full_name)
+
+    # 1. installation_id provided: 401 -> invalidate + refresh -> 200
+    calls_1: list[str] = []
+
+    def _handler_1(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.codesight.yaml"):
+            calls_1.append(request.headers["Authorization"])
+        if request.headers["Authorization"] == "Bearer stale_1":
+            return httpx.Response(401, json={"message": "Bad credentials"})
+        return httpx.Response(
+            200,
+            json={"type": "file", "size": 24, "encoding": "base64", "content": cfg_b64},
+        )
+
+    auth_1 = _RotatingAuth(["stale_1", "fresh_1"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_1)) as http:
+        loader_1 = RepoConfigLoader(auth_1, http_client=http)  # type: ignore[arg-type]
+        cfg_1 = await loader_1.load("org/repo-one", installation_id=42)
+    assert cfg_1.min_debt_score == 88
+    assert auth_1.invalidated_ids == [42]
+    assert calls_1 == ["Bearer stale_1", "Bearer fresh_1"]
+
+    # 2. installation_id is None: 401 -> invalidate_repo_installation_token + refresh -> 200
+    calls_2: list[str] = []
+
+    def _handler_2(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.codesight.yaml"):
+            calls_2.append(request.headers["Authorization"])
+        if request.headers["Authorization"] == "Bearer stale_2":
+            return httpx.Response(401, json={"message": "Bad credentials"})
+        return httpx.Response(
+            200,
+            json={"type": "file", "size": 24, "encoding": "base64", "content": cfg_b64},
+        )
+
+    auth_2 = _RotatingAuth(["stale_2", "fresh_2"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_2)) as http:
+        loader_2 = RepoConfigLoader(auth_2, http_client=http)  # type: ignore[arg-type]
+        cfg_2 = await loader_2.load("org/repo-two", installation_id=None)
+    assert cfg_2.min_debt_score == 88
+    assert auth_2.invalidated_repos == ["org/repo-two"]
+    assert calls_2 == ["Bearer stale_2", "Bearer fresh_2"]
+
+    # 3. 401 -> refresh -> 401 raises GitHubAuthError after 2 attempts
+    calls_3: list[str] = []
+
+    def _handler_3(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.codesight.yaml"):
+            calls_3.append(request.headers["Authorization"])
+        return httpx.Response(401, json={"message": "Still unauthorized"})
+
+    auth_3 = _RotatingAuth(["stale_3", "fresh_3"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_3)) as http:
+        loader_3 = RepoConfigLoader(auth_3, http_client=http)  # type: ignore[arg-type]
+        with pytest.raises(GitHubAuthError) as exc_3:
+            await loader_3.load("org/repo-three", installation_id=77)
+    assert exc_3.value.status_code == 401
+    assert calls_3 == ["Bearer stale_3", "Bearer fresh_3"]
+
+    # 4. Static PAT (unchanged token on refresh) does NOT retry HTTP unnecessarily
+    pat_calls: list[str] = []
+
+    def _pat_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/.codesight.yaml"):
+            pat_calls.append(request.headers["Authorization"])
+        return httpx.Response(401, json={"message": "Bad credentials"})
+
+    pat_auth = _RotatingAuth(["ghp_static_pat_only"])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_pat_handler)) as http:
+        loader_pat = RepoConfigLoader(pat_auth, http_client=http)  # type: ignore[arg-type]
+        with pytest.raises(GitHubAuthError) as exc_pat:
+            await loader_pat.load("org/repo-pat", installation_id=None)
+    assert exc_pat.value.status_code == 401
+    assert pat_calls == ["Bearer ghp_static_pat_only"]

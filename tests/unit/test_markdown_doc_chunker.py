@@ -237,3 +237,22 @@ def test_markdown_doc_chunker_f05_punctuation_heading_and_horizontal_rules() -> 
     assert "title: ADR 0009" not in bom_sections[0].transient_excerpt
     assert bom_sections[0].start_line == 5
     assert bom_sections[0].end_line == 6
+
+
+def test_markdown_doc_chunker_handles_deep_yaml_frontmatter_and_recursion_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunker = MarkdownDocChunker()
+    deep_doc = "---\nkey: " + ("[" * 2000 + "]" * 2000) + "\n---\n# Architecture\nBody line.\n"
+    sections = chunker.chunk_markdown(deep_doc, file_path="ARCHITECTURE.md")
+    assert len(sections) >= 1
+    assert any(sec.section_title == "Architecture" for sec in sections)
+
+    def _raise_recursion(*_args: object, **_kwargs: object) -> object:
+        raise RecursionError("simulated yaml recursion")
+
+    monkeypatch.setattr("codesight.rag.doc_chunker.yaml.load", _raise_recursion)
+    normal_doc = "---\ntitle: ADR\n---\n# Decision\nUse gRPC.\n"
+    fallback_sections = chunker.chunk_markdown(normal_doc, file_path="docs/adr/0001.md")
+    assert len(fallback_sections) >= 1
+    assert any(sec.section_title == "Decision" for sec in fallback_sections)
