@@ -5,10 +5,14 @@ from __future__ import annotations
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import redis.asyncio as redis_async
+import sqlalchemy.exc as sa_exc
 import structlog
-from fastapi import FastAPI, Response, status
+from fastapi import FastAPI, Request, Response, status
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -23,7 +27,12 @@ from codesight.api.routes.webhooks import (
     router as webhooks_router,
 )
 from codesight.core.config import Settings, get_settings
-from codesight.core.logging import bind_trace_id, clear_trace_context, configure_logging
+from codesight.core.logging import (
+    bind_trace_id,
+    clear_trace_context,
+    configure_logging,
+    get_trace_id,
+)
 from codesight.db.session import create_db_engine, create_session_factory
 from codesight.worker.celery_app import create_celery_app
 
@@ -32,6 +41,7 @@ _TRACE_HEADER_PRIORITY: tuple[bytes, ...] = (
     b"x-request-id",
     b"x-github-delivery",
 )
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 logger = structlog.get_logger("codesight.api")
 
@@ -61,11 +71,13 @@ class TraceIdMiddleware:
 
         trace_id = bind_trace_id(candidate)
         response_status = status.HTTP_500_INTERNAL_SERVER_ERROR
+        response_started = False
         started = time.perf_counter()
 
         async def send_with_trace_id(message: Message) -> None:
-            nonlocal response_status
+            nonlocal response_status, response_started
             if message["type"] == "http.response.start":
+                response_started = True
                 response_status = int(message["status"])
                 raw_headers = [
                     (k, v) for k, v in message.get("headers", ()) if k.lower() != b"x-trace-id"
@@ -76,6 +88,20 @@ class TraceIdMiddleware:
 
         try:
             await self.app(scope, receive, send_with_trace_id)
+        except Exception as exc:
+            logger.error(
+                "http_request_unhandled_error",
+                method=scope.get("method", ""),
+                path=scope.get("path", ""),
+                error_type=type(exc).__name__,
+            )
+            if response_started:
+                raise
+            error_response = JSONResponse(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                content={"detail": "Internal server error.", "trace_id": trace_id},
+            )
+            await error_response(scope, receive, send_with_trace_id)
         finally:
             duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
             logger.info(
@@ -146,6 +172,24 @@ def create_app(
         webhook_dispatcher if webhook_dispatcher is not None else CeleryWebhookDispatcher()
     )
     application.add_middleware(TraceIdMiddleware)
+
+    @application.exception_handler(sa_exc.SQLAlchemyError)
+    async def _handle_sqlalchemy_error(request: Request, exc: Exception) -> JSONResponse:
+        logger.error(
+            "database_request_failed",
+            method=request.method,
+            path=request.url.path,
+            error_type=type(exc).__name__,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "detail": "Database service temporarily unavailable.",
+                "trace_id": get_trace_id() or "-",
+            },
+        )
+
+    application.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
     application.include_router(webhooks_router)
     application.include_router(radar_router)
 

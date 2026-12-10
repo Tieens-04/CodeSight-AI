@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import base64
+import binascii
 import time
 import uuid
 from collections.abc import Coroutine, Sequence
@@ -28,6 +30,7 @@ from codesight.agents.llm_factory import (
     LLMFactory,
     LLMStructuredOutputError,
 )
+from codesight.cli._console import build_cli_console, ensure_stream_safe_errors
 from codesight.config_reader.repo_config import (
     CONFIG_FILENAMES,
     RepoConfig,
@@ -451,6 +454,12 @@ async def fetch_pull_request_dry_run(
             (meta_resp.status_code in {401, 403} and not is_rate_limited_403(meta_resp.headers))
             or (diff_res.status_code in {401, 403} and not is_rate_limited_403(diff_res.headers))
         ):
+            initial_auth_status = (
+                meta_resp.status_code
+                if meta_resp.status_code in {401, 403}
+                and not is_rate_limited_403(meta_resp.headers)
+                else diff_res.status_code
+            )
             json_headers = _public_headers()
             diff_headers = {**json_headers, "Accept": GITHUB_DIFF_ACCEPT_HEADER}
             meta_resp, diff_res = await _gather_pair_or_cancel(
@@ -463,6 +472,17 @@ async def fetch_pull_request_dry_run(
                     max_bytes=MAX_DIFF_BYTES,
                 ),
             )
+            if (
+                meta_resp.status_code in {401, 404}
+                or (meta_resp.status_code == 403 and not is_rate_limited_403(meta_resp.headers))
+                or diff_res.status_code in {401, 404}
+                or (diff_res.status_code == 403 and not is_rate_limited_403(diff_res.headers))
+            ):
+                raise CLIReviewError(
+                    f"GitHub API authentication/permission failure (HTTP {initial_auth_status}) "
+                    f"for Pull Request {slug}#{pr_ref.pull_number}. "
+                    "Verify GITHUB_TOKEN or GitHub App credentials and repository permissions."
+                )
 
         _raise_for_github_status(
             meta_resp.status_code,
@@ -558,6 +578,7 @@ async def fetch_pull_request_dry_run(
 
 def render_dry_run_report(console: Console, bundle: PRDryRunBundle) -> None:
     """Render Rich summary panel, kept-file hunk coordinates, and skipped token savings."""
+    ensure_stream_safe_errors(console.file)
     m = bundle.parsed_diff.metrics
     short_sha = bundle.head_sha[:12] if bundle.head_sha else "unknown"
     summary_lines = [
@@ -745,16 +766,26 @@ async def run_cli_ai_review(
                 if await candidate_store.client.collection_exists(
                     active_settings.qdrant_collection_name
                 ):
-                    owned_qdrant = candidate_store
-                    active_qdrant = candidate_store
                     if active_embedder is None and active_settings.has_gemini_api_key:
                         owned_embedder = GeminiEmbedder(settings=active_settings)
                         active_embedder = owned_embedder
+                    owned_qdrant = candidate_store
+                    active_qdrant = candidate_store
                 else:
                     await candidate_store.aclose()
             except Exception as exc:
                 cli_rag_degraded = True
-                if candidate_store is not None and owned_qdrant is None:
+                active_qdrant = None
+                owned_qdrant = None
+                if embedder is None:
+                    active_embedder = None
+                if owned_embedder is not None:
+                    try:
+                        await owned_embedder.aclose()
+                    except Exception:
+                        pass
+                    owned_embedder = None
+                if candidate_store is not None:
                     try:
                         await candidate_store.aclose()
                     except Exception:
@@ -929,6 +960,7 @@ async def run_cli_ai_review(
 
 def render_ai_review_report(console: Console, bundle: CLIAIReviewBundle) -> None:
     """Render Rich Debt Score, Smart Gate, findings table, and Markdown summary."""
+    ensure_stream_safe_errors(console.file)
     pr = bundle.pr_bundle
     res = bundle.ai_result
     b = res.breakdown
@@ -995,7 +1027,7 @@ def review_command(
     ),
 ) -> None:
     """Inspect a GitHub Pull Request diff (--dry-run) or run full AI PR review."""
-    err_console = Console(file=sys.stderr, soft_wrap=True)
+    err_console = build_cli_console(stderr=True, soft_wrap=True)
 
     try:
         pr_ref = parse_github_pr_url(pr_url)
@@ -1011,7 +1043,7 @@ def review_command(
             err_console.print(f"[red]GitHub fetch failed:[/red] {escape(str(exc))}")
             raise typer.Exit(code=1) from exc
 
-        out_console = Console(file=sys.stdout)
+        out_console = build_cli_console()
         render_dry_run_report(out_console, dry_bundle)
 
         m = dry_bundle.parsed_diff.metrics
@@ -1061,7 +1093,7 @@ def review_command(
         err_console.print(f"[red]PR review failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
-    out_console = Console(file=sys.stdout)
+    out_console = build_cli_console()
     render_ai_review_report(out_console, ai_bundle)
     logger.debug(
         "cli_review_completed",

@@ -18,3 +18,6 @@ docs
 .agents
 .ai-workflow
 .superpowers
+graphify-out
+evals/cassettes
+evals/dataset

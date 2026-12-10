@@ -7,6 +7,7 @@ import json
 import os
 import stat
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -94,33 +95,40 @@ async def test_async_ephemeral_workspace_and_path_traversal_guards(tmp_path: Pat
 
 
 def test_rmtree_onexc_grants_dir_exec_bit_and_skips_chmod_on_symlinks(tmp_path: Path) -> None:
-    from unittest.mock import MagicMock
-
-    from codesight.core.ephemeral import _on_rmtree_error
+    from codesight.core.ephemeral import _make_rmtree_error_handler, _on_rmtree_error
 
     ro_dir = tmp_path / "ro_subdir"
     ro_dir.mkdir()
     chmod_calls: list[tuple[str, int]] = []
-    retry_fn = MagicMock()
+    rmdir_calls: list[str] = []
+    unlink_calls: list[str] = []
 
-    with patch(
-        "codesight.core.ephemeral.os.chmod",
-        side_effect=lambda p, m: chmod_calls.append((str(p), m)),
+    with (
+        patch(
+            "codesight.core.ephemeral.os.chmod",
+            side_effect=lambda p, m: chmod_calls.append((str(p), m)),
+        ),
+        patch(
+            "codesight.core.ephemeral.os.rmdir",
+            side_effect=lambda p: rmdir_calls.append(str(p)),
+        ),
+        patch(
+            "codesight.core.ephemeral.os.unlink",
+            side_effect=lambda p: unlink_calls.append(str(p)),
+        ),
     ):
-        _on_rmtree_error(retry_fn, str(ro_dir), PermissionError("denied"))
+        _on_rmtree_error(os.rmdir, str(ro_dir), PermissionError("denied"))
         assert chmod_calls == [(str(ro_dir), stat.S_IRWXU)]
-        retry_fn.assert_called_once_with(str(ro_dir))
+        assert rmdir_calls == [str(ro_dir)]
 
         chmod_calls.clear()
-        retry_fn.reset_mock()
+        unlink_calls.clear()
         with patch("codesight.core.ephemeral.os.path.islink", return_value=True):
-            _on_rmtree_error(retry_fn, str(tmp_path / "sym"), PermissionError("denied"))
+            _on_rmtree_error(os.unlink, str(tmp_path / "sym"), PermissionError("denied"))
         assert chmod_calls == []
-        retry_fn.assert_called_once_with(str(tmp_path / "sym"))
+        assert unlink_calls == [str(tmp_path / "sym")]
 
         # Handler bound to ws_root also restores read-only parent directory inside ws_root
-        from codesight.core.ephemeral import _make_rmtree_error_handler
-
         ws_root = tmp_path / "ws_bound"
         inner_dir = ws_root / "locked_parent"
         inner_file = inner_dir / "child.txt"
@@ -128,14 +136,71 @@ def test_rmtree_onexc_grants_dir_exec_bit_and_skips_chmod_on_symlinks(tmp_path: 
         inner_file.write_text("x", encoding="utf-8")
 
         chmod_calls.clear()
-        retry_fn.reset_mock()
+        unlink_calls.clear()
         bound_handler = _make_rmtree_error_handler(ws_root)
         fake_stat = os.stat_result((stat.S_IFDIR | 0o500, 0, 0, 1, 0, 0, 0, 0, 0, 0))
         with patch("codesight.core.ephemeral.os.lstat", return_value=fake_stat):
-            bound_handler(retry_fn, str(inner_file), PermissionError("denied"))
+            bound_handler(os.unlink, str(inner_file), PermissionError("denied"))
         assert chmod_calls[0] == (str(inner_dir), stat.S_IRWXU)
         assert chmod_calls[1][0] == str(inner_file)
-        retry_fn.assert_called_once_with(str(inner_file))
+        assert unlink_calls == [str(inner_file)]
+
+
+def test_on_rmtree_error_skips_non_delete_funcs_and_cleans_untraversable_tree(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    from codesight.core.ephemeral import _on_rmtree_error
+
+    ro_dir = tmp_path / "locked_dir"
+    ro_dir.mkdir()
+    open_calls: list[tuple[Any, ...]] = []
+    scandir_calls: list[tuple[Any, ...]] = []
+
+    def _spy_open(*args: Any, **kwargs: Any) -> int:
+        open_calls.append(args)
+        raise AssertionError("os.open must not be invoked with 1 arg")
+
+    def _spy_scandir(*args: Any, **kwargs: Any) -> Any:
+        scandir_calls.append(args)
+        raise AssertionError("os.scandir must not be invoked inside _on_rmtree_error")
+
+    with (
+        patch("codesight.core.ephemeral.os.open", _spy_open),
+        patch("codesight.core.ephemeral.os.scandir", _spy_scandir),
+    ):
+        _on_rmtree_error(_spy_open, str(ro_dir), PermissionError("denied"))
+        _on_rmtree_error(_spy_scandir, str(ro_dir), PermissionError("denied"))
+    assert open_calls == []
+    assert scandir_calls == []
+
+    # Simulate Linux _rmtree_safe_fd failing with (os.open, locked_dir) on first pass,
+    # followed by retry after _chmod_tree_writable.
+    real_rmtree = shutil.rmtree
+    rmtree_attempts = 0
+    captured_ws: Path | None = None
+
+    def _simulated_safe_fd_rmtree(path: Path, onexc: Any = None) -> None:
+        nonlocal rmtree_attempts
+        rmtree_attempts += 1
+        if rmtree_attempts == 1 and onexc is not None:
+            locked = Path(path) / "locked"
+            onexc(_spy_open, str(locked), PermissionError("denied"))
+            raise OSError("directory not empty")
+        real_rmtree(path, onexc=onexc)
+
+    with patch("codesight.core.ephemeral.shutil.rmtree", side_effect=_simulated_safe_fd_rmtree):
+        with ephemeral_workspace(base_dir=tmp_path) as ws:
+            captured_ws = ws
+            locked = resolve_safe_subpath(ws, "locked/nested/file.py")
+            locked.parent.mkdir(parents=True, exist_ok=True)
+            locked.write_text("secret = 'x'\n", encoding="utf-8")
+            os.chmod(locked, stat.S_IREAD)
+            os.chmod(locked.parent, 0o555 if os.name != "nt" else stat.S_IREAD)
+
+    assert rmtree_attempts == 2
+    assert captured_ws is not None and not captured_ws.exists()
 
 
 def test_parse_retry_after_clamps_delta_http_date_and_ratelimit_reset() -> None:

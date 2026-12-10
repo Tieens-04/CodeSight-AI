@@ -4081,3 +4081,137 @@ async def test_github_index_client_401_retry_and_blob_bool_size_type_guards() ->
             await client.fetch_blob_bytes("acme/app", "b" * 40, installation_id=77, headers=None)
             is None
         )
+
+
+@pytest.mark.asyncio
+async def test_indexer_skips_github_403_422_too_large_blobs_in_fetch_and_sync_push(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[A01-07] fetch_blob_bytes returns None on 403/422 too_large so sync_push advances cursor."""
+    from codesight.rag import indexer as indexer_mod
+
+    ok_src = b"def kept_fn() -> int:\n    return 42\n"
+    sha_403_large = "1" * 40
+    sha_422_large = "2" * 40
+    sha_403_denied = "3" * 40
+    sha_ok = "4" * 40
+    base_sha = "0" * 40
+    after_sha = "a" * 40
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/repos/acme/big/git/blobs/{sha_403_large}":
+            return httpx.Response(
+                403,
+                headers={"X-RateLimit-Remaining": "4999"},
+                json={
+                    "message": "This API returns blobs up to 1 MB in size.",
+                    "errors": [{"resource": "Blob", "field": "data", "code": "too_large"}],
+                },
+            )
+        if path == f"/repos/acme/big/git/blobs/{sha_422_large}":
+            return httpx.Response(
+                422,
+                json={"message": "Git Data blobs up to 1 MB only."},
+            )
+        if path == f"/repos/acme/big/git/blobs/{sha_403_denied}":
+            return httpx.Response(
+                403,
+                headers={"X-RateLimit-Remaining": "4999"},
+                json={"message": "Resource not accessible by integration"},
+            )
+        if path == f"/repos/acme/big/git/blobs/{sha_ok}":
+            return httpx.Response(
+                200,
+                json={
+                    "sha": sha_ok,
+                    "size": len(ok_src),
+                    "encoding": "base64",
+                    "content": _b64(ok_src),
+                },
+            )
+        if path == f"/repos/acme/big/compare/{base_sha}...{after_sha}":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ahead",
+                    "total_commits": 1,
+                    "files": [
+                        {"filename": "src/huge.py", "status": "added", "sha": sha_403_large},
+                        {"filename": "src/ok.py", "status": "added", "sha": sha_ok},
+                    ],
+                },
+            )
+        if path.startswith("/repos/acme/big/contents/.codesight."):
+            return httpx.Response(404)
+        return httpx.Response(404)
+
+    persisted_shas: list[str | None] = []
+
+    async def _fake_upsert_repository_state(
+        _session_factory: Any,
+        *,
+        last_indexed_sha: str | None = None,
+        **_kwargs: Any,
+    ) -> tuple[str, bool]:
+        persisted_shas.append(last_indexed_sha)
+        return "repo-big-1", True
+
+    async def _fake_read_sync_state(*_args: Any, **_kwargs: Any) -> Any:
+        return indexer_mod._RepositorySyncState(
+            repo_id="repo-big-1",
+            last_indexed_sha=base_sha,
+            default_branch="main",
+            installation_id=1,
+            is_stale_conflict=False,
+        )
+
+    monkeypatch.setattr(indexer_mod, "upsert_repository_state", _fake_upsert_repository_state)
+    monkeypatch.setattr(indexer_mod, "_read_repository_sync_state", _fake_read_sync_state)
+
+    settings = _make_settings()
+    fake_genai = _FakeGenAIClient()
+    store = _InMemoryZeroCodeStore()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        auth = GitHubAuthProvider(settings, http_client=http)
+        repo_client = GitHubRepoIndexClient(auth, http_client=http)
+
+        # Direct fetch_blob_bytes checks
+        assert (
+            await repo_client.fetch_blob_bytes("acme/big", sha_403_large, installation_id=1) is None
+        )
+        assert (
+            await repo_client.fetch_blob_bytes("acme/big", sha_422_large, installation_id=1) is None
+        )
+        with pytest.raises(GitHubAuthError):
+            await repo_client.fetch_blob_bytes("acme/big", sha_403_denied, installation_id=1)
+
+        embedder = GeminiEmbedder(client=fake_genai)  # type: ignore[arg-type]
+        indexer = InitialRepoIndexer(
+            auth_provider=auth,
+            embedder=embedder,
+            store=store,  # type: ignore[arg-type]
+            repo_client=repo_client,
+            http_client=http,
+            embed_code_chunks=True,
+        )
+        syncer = IncrementalBranchSyncer(
+            initial_indexer=indexer,
+            repo_client=repo_client,
+            embedder=embedder,
+            store=store,  # type: ignore[arg-type]
+            session_factory=object(),  # type: ignore[arg-type]
+        )
+        sync_rep = await syncer.sync_push(
+            repo_full_name="acme/big",
+            after_sha=after_sha,
+            last_indexed_sha=base_sha,
+            repo_id="repo-big-1",
+            installation_id=1,
+        )
+
+    assert sync_rep.mode == "incremental_compare"
+    assert sync_rep.indexed_files == 1
+    assert sync_rep.persisted_cursor is True
+    assert persisted_shas == [after_sha]
+    assert {p["symbol_name"] for p in store.points.values()} == {"kept_fn"}

@@ -132,7 +132,7 @@ jobs:
         env:
           CODESIGHT_QDRANT_CONTAINER: ${{ job.services.qdrant.id }}
         run: >-
-          uv run pytest -k "not live_gemini and not opt_in_live and not ca26_live"
+          uv run pytest -m "not live"
           --cov=src --cov-report=term-missing --cov-report=json:.coverage.json
           --cov-fail-under=80
 
@@ -182,3 +182,8 @@ jobs:
 
       - name: Smoke-test CLI entrypoint inside runtime container
         run: docker run --rm codesight-ai:local codesight version
+
+      - name: Smoke-test benchmark overlay inside runtime container
+        run: >-
+          docker run --rm codesight-ai:local python -c
+          "from codesight.api.routes.radar import load_benchmark_overlay; from codesight.core.config import Settings; overlay = load_benchmark_overlay(Settings().benchmark_report_path); assert overlay is not None and overlay.golden_pr_count >= 24"

@@ -862,6 +862,7 @@ async def test_ca26_malformed_yaml_and_nfr3_zero_secret_logs_and_zero_temp_files
     assert RepoConfig().config_hash in published_reviews[0]["body"]
 
 
+@pytest.mark.live
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.skipif(

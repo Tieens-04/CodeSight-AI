@@ -67,14 +67,16 @@ SECRET_STRING_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     (re.compile(r"(Basic\s+)[A-Za-z0-9+/]{8,}={0,2}", re.IGNORECASE), rf"\1{_REDACTED_MARKER}"),
     (
         re.compile(
-            r"(postgres(?:ql)?(?:\+\w+)?|rediss?|https?)://([^:\s/@]*):([^@\s/]+)@",
+            r"(postgres(?:ql)?(?:\+\w+)?|rediss?|https?)://([^:\s/@]*):"
+            r"(?!(?:\[REDACTED\]|\*\*\*REDACTED\*\*\*)@)([^@\s/]+)@",
             re.IGNORECASE,
         ),
         rf"\1://\2:{_REDACTED_MARKER}@",
     ),
     (
         re.compile(
-            r"([?&](?:api_key|token|access_token|secret|password|key)=)([^&\s\"']+)",
+            r"([?&](?:api_key|token|access_token|secret|password|key)=)"
+            r"(?!(?:\[REDACTED\]|\*\*\*REDACTED\*\*\*)(?:[&\s\"']|$))([^&\s\"']+)",
             re.IGNORECASE,
         ),
         rf"\1{_REDACTED_MARKER}",

@@ -594,6 +594,122 @@ class VerifyWorkflowCliTests(unittest.TestCase):
             self.assertIn("AUDIT-02", written)
             self.assertEqual(written, verify.render_audit_board_markdown(board))
 
+    def test_build_pytest_and_kpi_gate_commands(self) -> None:
+        gate4_default, gate5_default = verify.build_pytest_gate_commands(
+            "uv", skip_integration=False, integration_targets=None
+        )
+        self.assertEqual(
+            gate4_default,
+            ["uv", "run", "pytest", "-m", "not live", "--cov=src", "--cov-fail-under=80"],
+        )
+        self.assertIsNone(gate5_default)
+
+        gate4_skip, gate5_skip = verify.build_pytest_gate_commands(
+            "uv", skip_integration=True, integration_targets=None
+        )
+        self.assertEqual(
+            gate4_skip,
+            [
+                "uv",
+                "run",
+                "pytest",
+                "-m",
+                "not integration and not live",
+                "--cov=src",
+                "--cov-fail-under=80",
+            ],
+        )
+        self.assertIsNone(gate5_skip)
+
+        gate4_all, gate5_all = verify.build_pytest_gate_commands(
+            "uv", skip_integration=False, integration_targets=["all"]
+        )
+        self.assertEqual(
+            gate4_all,
+            [
+                "uv",
+                "run",
+                "pytest",
+                "-m",
+                "not integration and not live",
+                "--cov=src",
+                "--cov-fail-under=80",
+            ],
+        )
+        self.assertEqual(
+            gate5_all,
+            ["uv", "run", "pytest", "-m", "integration and not live"],
+        )
+
+        _, gate5_targeted = verify.build_pytest_gate_commands(
+            "uv",
+            skip_integration=False,
+            integration_targets=["tests/integration/test_a.py"],
+        )
+        self.assertEqual(
+            gate5_targeted,
+            [
+                "uv",
+                "run",
+                "pytest",
+                "-m",
+                "integration and not live",
+                "tests/integration/test_a.py",
+            ],
+        )
+
+        with tempfile.TemporaryDirectory(prefix="ca-kpi-cmds-") as tmp:
+            root = Path(tmp)
+            self.assertEqual(verify.build_kpi_guard_commands(sys.executable, root), [])
+
+            kpi_script = (
+                root / ".agents" / "skills" / "codesight-kpi-benchmark" / "scripts" / "check_kpi_gates.py"
+            )
+            kpi_script.parent.mkdir(parents=True, exist_ok=True)
+            kpi_script.write_text("# stub\n", encoding="utf-8")
+
+            cmds_no_report = verify.build_kpi_guard_commands(sys.executable, root)
+            self.assertEqual(len(cmds_no_report), 1)
+            self.assertEqual(cmds_no_report[0][1], "check_kpi_gates.py --self-test")
+
+            report_file = root / "evals" / "results" / "latest_benchmark.json"
+            report_file.parent.mkdir(parents=True, exist_ok=True)
+            report_file.write_text("{}\n", encoding="utf-8")
+
+            cmds_with_report = verify.build_kpi_guard_commands(sys.executable, root)
+            self.assertEqual(len(cmds_with_report), 2)
+            self.assertEqual(
+                cmds_with_report[1][1],
+                "check_kpi_gates.py --report evals/results/latest_benchmark.json --require-live",
+            )
+            self.assertEqual(
+                cmds_with_report[1][2],
+                [sys.executable, str(kpi_script), "--report", str(report_file), "--require-live"],
+            )
+
+    def test_parse_git_name_status_ignores_crlf_warnings_and_handles_renames(self) -> None:
+        sample = "\n".join(
+            [
+                "M\tdocker-compose.yml",
+                "A\ttests/unit/new_test.py",
+                "D\tsrc/codesight/old_mod.py",
+                "R100\tdocs/old.md\tdocs/new.md",
+                (
+                    "warning: in the working copy of "
+                    "'.agents/skills/codesight-kpi-benchmark/scripts/check_kpi_gates.py', "
+                    "LF will be replaced by CRLF the next time Git touches it"
+                ),
+                "warning:\twith_tab_noise",
+                "M\t.ai-workflow/scripts/verify.py",
+            ]
+        )
+        modified, deleted = verify.parse_git_name_status(sample)
+        self.assertEqual(
+            modified,
+            ["docker-compose.yml", "tests/unit/new_test.py", "docs/new.md"],
+        )
+        self.assertEqual(deleted, ["src/codesight/old_mod.py"])
+
 
 if __name__ == "__main__":
     unittest.main()

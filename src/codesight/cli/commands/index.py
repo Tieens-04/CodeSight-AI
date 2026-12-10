@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 from typing import Final
 from urllib.parse import urlsplit
 
@@ -29,6 +28,7 @@ from rich.progress import (
 from rich.table import Table
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from codesight.cli._console import build_cli_console, ensure_stream_safe_errors
 from codesight.core.config import Settings, get_settings
 from codesight.core.errors import RateLimitTaskError, RetryableTaskError
 from codesight.db.session import create_db_engine, create_session_factory
@@ -220,6 +220,7 @@ async def run_cli_index(
 
 def render_index_report(console: Console, report: InitialIndexReport) -> None:
     """Render structured Zero-Code indexing summary Panel and metrics Table to stdout."""
+    ensure_stream_safe_errors(console.file)
     short_sha = report.commit_sha[:12]
     if report.persisted_cursor:
         cursor_label = f"[bold green]saved ({escape(short_sha)})[/bold green]"
@@ -289,7 +290,7 @@ def index_command(
     ),
 ) -> None:
     """Index a GitHub repository into Qdrant (Zero-Code) and save last_indexed_sha in Postgres."""
-    err_console = Console(file=sys.stderr, soft_wrap=True)
+    err_console = build_cli_console(stderr=True, soft_wrap=True)
 
     try:
         repo_slug = parse_github_repo_arg(repo)
@@ -369,7 +370,7 @@ def index_command(
             f"apply only to default branch '{escape(report.default_branch)}'."
         )
 
-    out_console = Console(file=sys.stdout)
+    out_console = build_cli_console()
     render_index_report(out_console, report)
     if report.truncated_tree:
         err_console.print(

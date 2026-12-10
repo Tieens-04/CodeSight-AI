@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import importlib
+import inspect
 import math
 import random
 import time
@@ -99,6 +100,14 @@ def bind_pr_sla_deadline(
         yield effective
     finally:
         _PR_SLA_DEADLINE_VAR.reset(token)
+
+
+def get_remaining_pr_sla_seconds(*, clock_fn: ClockFn = time.monotonic) -> float | None:
+    """Return remaining seconds on the active PR SLA deadline, or None if unbound."""
+    current = _PR_SLA_DEADLINE_VAR.get()
+    if current is None or current[1] is not clock_fn:
+        return None
+    return max(0.0, current[0] - clock_fn())
 
 
 class LLMConfigurationError(RuntimeError):
@@ -564,6 +573,29 @@ class LLMFactory:
             cached = self.build_chat_model(role)
             self._chat_model_cache[cache_key] = cached
         return cached
+
+    async def aclose(self) -> None:
+        """Close all cached LangChain chat models and clear the cache."""
+        models = list(self._chat_model_cache.values())
+        self._chat_model_cache.clear()
+        for model in models:
+            try:
+                aclose_fn = getattr(model, "aclose", None)
+                if callable(aclose_fn):
+                    res = aclose_fn()
+                    if inspect.isawaitable(res):
+                        await res
+                    continue
+                close_fn = getattr(model, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            except Exception as exc:
+                logger.warning(
+                    "llm_factory_model_close_failed",
+                    provider=self._provider,
+                    model_type=type(model).__name__,
+                    error_type=type(exc).__name__,
+                )
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         if self._explicit_semaphore is not None:

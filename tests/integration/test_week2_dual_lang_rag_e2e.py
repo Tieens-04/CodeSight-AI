@@ -1755,6 +1755,7 @@ def _load_curated_ground_truth() -> Any:
         "(set CODESIGHT_RUN_LIVE_M2_EVAL=1, GEMINI_API_KEY, and GITHUB_TOKEN in .env to run)."
     ),
 )
+@pytest.mark.live
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_week2_opt_in_live_github_and_gemini_rag_smoke(

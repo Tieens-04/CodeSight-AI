@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 import re
 import time
 from collections import defaultdict
@@ -31,6 +32,7 @@ from codesight.rag.token_packer import (
     PackedContextBundle,
     TokenBudgetPacker,
 )
+from codesight.vcs._http import is_full_blob_sha
 from codesight.vcs.blob_fetcher import (
     MAX_BLOB_FETCH_BYTES,
     BlobBatchFetchReport,
@@ -45,6 +47,7 @@ DEFAULT_DOC_SCORE_THRESHOLD: Final[float] = 0.65
 DEFAULT_CALLER_LIMIT: Final[int] = 20
 DEFAULT_CALLEE_LIMIT: Final[int] = 20
 DEFAULT_DOC_LIMIT: Final[int] = 6
+DEFAULT_QDRANT_RETRIEVE_TIMEOUT_SECONDS: Final[float] = 4.5
 MAX_QUERY_CHARS: Final[int] = 1200
 _MIN_SYMBOL_LEN: Final[int] = 3
 _ZERO_SHA: Final[str] = "0" * 40
@@ -275,6 +278,13 @@ def _safe_blob_sha(raw_sha: str | None) -> str | None:
         return validate_safe_blob_sha(cleaned)
     except ValueError:
         return None
+
+
+def _safe_full_blob_sha(raw_sha: str | None) -> str | None:
+    safe = _safe_blob_sha(raw_sha)
+    if safe is None or not is_full_blob_sha(safe):
+        return None
+    return safe
 
 
 def _tokenize_single_import(raw: str) -> set[str]:
@@ -568,6 +578,19 @@ def _score_code_affinity(
     return round(score, 4)
 
 
+def _validate_optional_timeout(value: float | None, *, name: str) -> float | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) <= 0.0
+    ):
+        raise ValueError(f"{name} must be a finite number > 0.")
+    return float(value)
+
+
 class HybridContextRetriever:
     """Runs parallel Callers, Callees, and Architecture Docs queries on Qdrant gRPC."""
 
@@ -581,6 +604,7 @@ class HybridContextRetriever:
         callee_limit: int = DEFAULT_CALLEE_LIMIT,
         doc_limit: int = DEFAULT_DOC_LIMIT,
         extra_noise_symbols: Sequence[str] = (),
+        qdrant_timeout_seconds: float | None = DEFAULT_QDRANT_RETRIEVE_TIMEOUT_SECONDS,
     ) -> None:
         if (
             isinstance(doc_score_threshold, bool)
@@ -597,7 +621,26 @@ class HybridContextRetriever:
         extra_clean = frozenset(sym.strip() for sym in extra_noise_symbols if sym.strip())
         self._noise_symbols = BUILTIN_NOISE_SYMBOLS | extra_clean
         self._ambiguous_symbols = AMBIGUOUS_METHOD_SYMBOLS - extra_clean
+        self._qdrant_timeout_seconds = _validate_optional_timeout(
+            qdrant_timeout_seconds,
+            name="qdrant_timeout_seconds",
+        )
         self._embedder_supports_fast_fail = self._detect_embedder_fast_fail(embedder)
+
+    def _resolve_qdrant_timeout(self, timeout_seconds: float | None) -> float | None:
+        from codesight.agents.llm_factory import get_remaining_pr_sla_seconds
+
+        cap = (
+            _validate_optional_timeout(timeout_seconds, name="qdrant_timeout_seconds")
+            if timeout_seconds is not None
+            else self._qdrant_timeout_seconds
+        )
+        remaining = get_remaining_pr_sla_seconds()
+        if remaining is not None:
+            if remaining <= 0.0:
+                return 0.0
+            cap = remaining if cap is None else min(cap, remaining)
+        return cap
 
     @staticmethod
     def _detect_embedder_fast_fail(embedder: GeminiEmbedder | None) -> bool:
@@ -687,6 +730,7 @@ class HybridContextRetriever:
         prefetched_docs_task: (
             asyncio.Task[tuple[tuple[QdrantStoredPoint, ...], bool]] | None
         ) = None,
+        qdrant_timeout_seconds: float | None = None,
     ) -> HybridRetrievalResult:
         """Run 3 parallel Qdrant lookups (Callers, Callees, Architecture Docs) in zero-code mode."""
         try:
@@ -697,6 +741,7 @@ class HybridContextRetriever:
                 parsed_diff=parsed_diff,
                 head_ref=head_ref,
                 prefetched_docs_task=prefetched_docs_task,
+                qdrant_timeout_seconds=qdrant_timeout_seconds,
             )
         except BaseException:
             if prefetched_docs_task is not None:
@@ -716,6 +761,7 @@ class HybridContextRetriever:
         prefetched_docs_task: (
             asyncio.Task[tuple[tuple[QdrantStoredPoint, ...], bool]] | None
         ) = None,
+        qdrant_timeout_seconds: float | None = None,
     ) -> HybridRetrievalResult:
         slug = validate_repo_full_name(repo_full_name)
         started = time.perf_counter()
@@ -792,7 +838,9 @@ class HybridContextRetriever:
                     if old_stem and old_stem not in _GENERIC_FILE_STEMS:
                         modified_stems.add(old_stem)
 
-            file_blob_sha = _safe_blob_sha(file_diff.blob_sha) if file_diff is not None else None
+            file_blob_sha = (
+                _safe_full_blob_sha(file_diff.blob_sha) if file_diff is not None else None
+            )
             changed_right = (
                 tuple(sorted(file_diff.changed_right_lines)) if file_diff is not None else ()
             )
@@ -1051,12 +1099,21 @@ class HybridContextRetriever:
             )
         )
 
+        effective_timeout = self._resolve_qdrant_timeout(qdrant_timeout_seconds)
         try:
-            raw_callers, raw_callees, (raw_docs, doc_degraded) = await asyncio.gather(
-                callers_task,
-                callees_task,
-                docs_task,
-            )
+            if effective_timeout is not None and effective_timeout <= 0.0:
+                raise TimeoutError("PR review SLA deadline exhausted before Qdrant retrieval.")
+            if effective_timeout is not None:
+                raw_callers, raw_callees, (raw_docs, doc_degraded) = await asyncio.wait_for(
+                    asyncio.gather(callers_task, callees_task, docs_task),
+                    timeout=effective_timeout,
+                )
+            else:
+                raw_callers, raw_callees, (raw_docs, doc_degraded) = await asyncio.gather(
+                    callers_task,
+                    callees_task,
+                    docs_task,
+                )
         except BaseException:
             for task in (callers_task, callees_task, docs_task):
                 if not task.done():
@@ -1468,6 +1525,7 @@ class HybridContextRetriever:
         prefetched_docs_task: (
             asyncio.Task[tuple[tuple[QdrantStoredPoint, ...], bool]] | None
         ) = None,
+        qdrant_timeout_seconds: float | None = None,
     ) -> AssembledPRContext:
         """Run retrieve -> concurrent RAM blob slice -> TokenBudgetPacker with split telemetry."""
         total_started = time.perf_counter()
@@ -1480,6 +1538,7 @@ class HybridContextRetriever:
             parsed_diff=parsed_diff,
             head_ref=head_ref,
             prefetched_docs_task=prefetched_docs_task,
+            qdrant_timeout_seconds=qdrant_timeout_seconds,
         )
 
         deleted_paths: set[str] = set()

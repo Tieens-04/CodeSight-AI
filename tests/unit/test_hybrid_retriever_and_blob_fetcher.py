@@ -1856,3 +1856,171 @@ async def test_blob_fetcher_preserves_trailing_blank_line_for_suggestion_splice(
     spliced = splice_source_lines(sl.content, 3, 3, "# trailing")
     assert spliced is not None
     assert spliced.decode("utf-8") == "def f() -> int:\n    return 1\n# trailing\n"
+
+
+@pytest.mark.asyncio
+async def test_retriever_ignores_short_7char_git_diff_blob_sha_and_falls_back_to_head_ref() -> None:
+    """[A01-06] Short 7-char blob_sha from git diff must not hit /git/blobs/{short_sha}."""
+    from codesight.ast_engine.registry import ASTParserRegistry
+    from codesight.diff.smart_diff_parser import SmartDiffParser
+    from codesight.rag.retriever import HybridContextRetriever
+
+    raw_diff = (
+        "diff --git a/db/queries.sql b/db/queries.sql\n"
+        "index 1111111..abcdef0 100644\n"
+        "--- a/db/queries.sql\n"
+        "+++ b/db/queries.sql\n"
+        "@@ -1,2 +1,3 @@\n"
+        " SELECT 1;\n"
+        "+SELECT 2;\n"
+    )
+    parsed_diff = SmartDiffParser().parse_diff(raw_diff)
+    assert parsed_diff.files[0].blob_sha == "abcdef0"
+
+    file_ctx = ASTParserRegistry().resolve_pr_file(parsed_diff.files[0])
+    sql_bytes = b"SELECT 1;\nSELECT 2;\n"
+    full_sha = _sha1_blob(sql_bytes)
+    requested_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        if request.url.path == "/repos/acme/app/contents/db/queries.sql":
+            assert request.url.params.get("ref") == "head-commit-sha"
+            return httpx.Response(
+                200,
+                json=_contents_json("db/queries.sql", sql_bytes, sha=full_sha),
+            )
+        if request.url.path == "/repos/acme/app/git/blobs/abcdef0":
+            return httpx.Response(
+                422,
+                json={"message": "No blob found for short SHA"},
+            )
+        return httpx.Response(404)
+
+    store = _StubQdrantStore()
+    retriever = HybridContextRetriever(store=store, embedder=_StubEmbedder())  # type: ignore[arg-type]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        fetcher = GitHubBlobFetcher(_make_auth(), http_client=client)
+        assembled = await retriever.retrieve_and_pack(
+            [file_ctx],
+            repo_full_name="acme/app",
+            blob_fetcher=fetcher,
+            parsed_diff=parsed_diff,
+            head_ref="head-commit-sha",
+        )
+
+    assert "/repos/acme/app/git/blobs/abcdef0" not in requested_paths
+    assert "/repos/acme/app/contents/db/queries.sql" in requested_paths
+    assert assembled.retrieval.doc_search_degraded is False
+    assert assembled.retrieval.enclosing[0].blob_sha is None
+    assert assembled.retrieval.enclosing[0].ref == "head-commit-sha"
+    assert "SELECT 2;" in assembled.packed_bundle.rendered_context
+
+    # Full 40-hex blob_sha in parsed_diff is still preserved
+    full_diff = SmartDiffParser().parse_diff(
+        raw_diff.replace("1111111..abcdef0", f"{'1' * 40}..{full_sha}")
+    )
+    assert full_diff.files[0].blob_sha == full_sha
+    ret_full = await retriever.retrieve(
+        [file_ctx],
+        repo_full_name="acme/app",
+        parsed_diff=full_diff,
+        head_ref="head-commit-sha",
+    )
+    assert ret_full.enclosing[0].blob_sha == full_sha
+
+
+@pytest.mark.asyncio
+async def test_retriever_enforces_qdrant_timeout_and_cancels_sibling_tasks() -> None:
+    """[A01-09] HybridContextRetriever fast-fails hanging Qdrant RPCs and cancels sibling tasks."""
+    import time
+
+    from codesight.agents.llm_factory import bind_pr_sla_deadline
+    from codesight.ast_engine.models import CodeSymbolChunk, ParsedASTFile, PRFileContext
+    from codesight.rag.retriever import HybridContextRetriever
+
+    cancelled_tasks: list[str] = []
+
+    class _HangingStore:
+        async def find_by_called_symbols(self, *_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+            try:
+                await asyncio.sleep(5.0)
+                return ()
+            except asyncio.CancelledError:
+                cancelled_tasks.append("callers")
+                raise
+
+        async def find_by_symbol_names(self, *_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+            try:
+                await asyncio.sleep(5.0)
+                return ()
+            except asyncio.CancelledError:
+                cancelled_tasks.append("callees")
+                raise
+
+        async def search_similar(self, *_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+            try:
+                await asyncio.sleep(5.0)
+                return ()
+            except asyncio.CancelledError:
+                cancelled_tasks.append("docs")
+                raise
+
+    chunk = CodeSymbolChunk(
+        file_path="src/svc.py",
+        language="python",
+        symbol_name="process",
+        qualified_name="process",
+        symbol_kind="function",
+        start_line=1,
+        end_line=5,
+        signature="def process() -> None",
+        called_symbols=("helper_fn",),
+    )
+    pr_ctx = PRFileContext(
+        file_path="src/svc.py",
+        mode="ast",
+        language="python",
+        parsed_file=ParsedASTFile(
+            file_path="src/svc.py",
+            language="python",
+            imports=(),
+            chunks=(chunk,),
+        ),
+        touched_chunks=(chunk,),
+    )
+
+    retriever = HybridContextRetriever(
+        store=_HangingStore(),  # type: ignore[arg-type]
+        embedder=_StubEmbedder(),  # type: ignore[arg-type]
+        qdrant_timeout_seconds=0.08,
+    )
+    prefetched = asyncio.create_task(
+        retriever._search_architecture_docs("src/svc.py", repo_full_name="acme/app", repo_id=None)
+    )
+
+    started = time.perf_counter()
+    with pytest.raises(TimeoutError):
+        await retriever.retrieve(
+            [pr_ctx],
+            repo_full_name="acme/app",
+            prefetched_docs_task=prefetched,
+        )
+    elapsed = time.perf_counter() - started
+    assert elapsed < 1.0
+    assert prefetched.done()
+    assert {"callers", "callees", "docs"} <= set(cancelled_tasks)
+
+    # Active SLA deadline tighter than qdrant_timeout_seconds caps Qdrant wait
+    cancelled_tasks.clear()
+    slow_retriever = HybridContextRetriever(
+        store=_HangingStore(),  # type: ignore[arg-type]
+        embedder=_StubEmbedder(),  # type: ignore[arg-type]
+        qdrant_timeout_seconds=4.5,
+    )
+    started_sla = time.perf_counter()
+    with bind_pr_sla_deadline(0.08):
+        with pytest.raises(TimeoutError):
+            await slow_retriever.retrieve([pr_ctx], repo_full_name="acme/app")
+    assert time.perf_counter() - started_sla < 1.0
+    assert {"callers", "callees", "docs"} <= set(cancelled_tasks)

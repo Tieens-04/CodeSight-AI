@@ -90,7 +90,7 @@ def _skip_yaml_frontmatter(lines: list[str]) -> int:
                 return idx + 1
             try:
                 parsed = yaml.load(inner, Loader=NoAliasSafeLoader)
-            except yaml.YAMLError:
+            except (yaml.YAMLError, RecursionError):
                 return 0
             if (
                 isinstance(parsed, dict)

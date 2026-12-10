@@ -103,11 +103,10 @@ async def _persist_webhook_event_status(
         return
     try:
         async with session_factory() as session:
-            await session.execute(
-                sa.update(WebhookEvent)
-                .where(WebhookEvent.delivery_id == delivery_id)
-                .values(status=webhook_status)
-            )
+            stmt = sa.update(WebhookEvent).where(WebhookEvent.delivery_id == delivery_id)
+            if webhook_status != "processed":
+                stmt = stmt.where(WebhookEvent.status != "processed")
+            await session.execute(stmt.values(status=webhook_status))
             await session.commit()
     except Exception as exc:
         logger.warning(

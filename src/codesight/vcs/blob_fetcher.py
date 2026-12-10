@@ -27,6 +27,7 @@ from codesight.vcs._http import (
     build_http2_client,
     public_github_headers,
     raise_for_github_status,
+    is_github_too_large_response,
     stream_same_origin_bounded,
     validate_positive_int,
 )
@@ -68,32 +69,6 @@ def validate_safe_blob_sha(raw_sha: str) -> str:
     if not _SAFE_BLOB_SHA_RE.fullmatch(cleaned):
         raise ValueError("blob_sha contains unsafe characters for GitHub API path.")
     return cleaned
-
-
-def _is_github_too_large_response(status_code: int, body_bytes: bytes | None) -> bool:
-    """Return True when GitHub Contents/Blobs API signals a >1 MiB 'too_large' error."""
-    if status_code not in {403, 422} or not body_bytes:
-        return False
-    try:
-        payload = json.loads(body_bytes)
-    except ValueError:
-        return False
-    if not isinstance(payload, dict):
-        return False
-    errors = payload.get("errors")
-    if isinstance(errors, list):
-        for item in errors:
-            if (
-                isinstance(item, dict)
-                and str(item.get("code") or "").strip().lower() == "too_large"
-            ):
-                return True
-    message = payload.get("message")
-    if isinstance(message, str):
-        lower_msg = message.lower()
-        if "too large" in lower_msg or "blobs up to 1 mb" in lower_msg:
-            return True
-    return False
 
 
 class GitHubBlobFetchError(RuntimeError):
@@ -527,7 +502,7 @@ class GitHubBlobFetcher:
                     False,
                     {},
                 )
-            if _is_github_too_large_response(status_code, stream_body):
+            if is_github_too_large_response(status_code, stream_body):
                 logger.warning(
                     "github_blob_fetcher_contents_too_large",
                     repo=slug,
