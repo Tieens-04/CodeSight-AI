@@ -11,13 +11,7 @@ from typing import TYPE_CHECKING, Final, Literal, Self
 import httpx
 import structlog
 
-from codesight import __version__
-from codesight.core.errors import (
-    RateLimitTaskError,
-    RetryableTaskError,
-    is_rate_limited_403,
-    parse_retry_after_header,
-)
+from codesight.core.errors import RateLimitTaskError, RetryableTaskError
 from codesight.diff.file_filter import FileFilter, normalize_diff_path
 from codesight.diff.models import ParsedPullRequestDiff, PatchFileEntry
 from codesight.diff.smart_diff_parser import SmartDiffParser
@@ -26,13 +20,13 @@ from codesight.vcs._http import (
     build_http2_client,
     origin_tuple,
     parse_github_files_page,
+    public_github_headers,
+    raise_for_github_status,
     resolve_same_origin_redirect,
     stream_same_origin_bounded,
     validate_positive_int,
 )
 from codesight.vcs.github_auth import (
-    GITHUB_ACCEPT_HEADER,
-    GITHUB_API_VERSION,
     GitHubAuthError,
     GitHubAuthProvider,
     validate_repo_full_name,
@@ -74,51 +68,8 @@ def _make_publish_error(message: str, status_code: int | None) -> GitHubPublishE
     return GitHubPublishError(message, status_code=status_code)
 
 
-def _raise_for_github_status(
-    status_code: int,
-    headers: httpx.Headers,
-    *,
-    slug: str,
-    context: str,
-) -> None:
-    if status_code == 200:
-        return
-    if status_code == 429 or (status_code == 403 and is_rate_limited_403(headers)):
-        delay = parse_retry_after_header(headers)
-        logger.warning(
-            "github_pr_client_rate_limited",
-            repo=slug,
-            status_code=status_code,
-            retry_after_seconds=delay,
-        )
-        raise RateLimitTaskError(
-            f"GitHub rate limit ({status_code}) while fetching {context}.",
-            retry_after_seconds=delay,
-        )
-    if status_code in {401, 403}:
-        logger.error("github_pr_client_auth_error", repo=slug, status_code=status_code)
-        raise GitHubAuthError(
-            f"GitHub API returned HTTP {status_code} while fetching {context}.",
-            status_code=status_code,
-        )
-    if 500 <= status_code < 600:
-        logger.warning("github_pr_client_server_error", repo=slug, status_code=status_code)
-        raise RetryableTaskError(
-            f"GitHub API returned HTTP {status_code} while fetching {context}."
-        )
-    logger.error("github_pr_client_http_error", repo=slug, status_code=status_code)
-    raise GitHubPublishError(
-        f"GitHub API rejected fetch for {context} with HTTP {status_code}.",
-        status_code=status_code,
-    )
-
-
-def _public_github_headers() -> dict[str, str]:
-    return {
-        "Accept": GITHUB_ACCEPT_HEADER,
-        "X-GitHub-Api-Version": GITHUB_API_VERSION,
-        "User-Agent": f"codesight-ai/{__version__}",
-    }
+def _make_auth_error(message: str, status_code: int | None) -> GitHubAuthError:
+    return GitHubAuthError(message, status_code=status_code)
 
 
 class GitHubPullRequestClient:
@@ -150,7 +101,7 @@ class GitHubPullRequestClient:
     ) -> tuple[dict[str, str], bool]:
         if self._auth is None:
             if self._allow_public_fallback:
-                return _public_github_headers(), True
+                return public_github_headers(), True
             raise GitHubAuthError("GitHub authentication provider is required.")
         try:
             headers = await self._auth.get_auth_headers(
@@ -160,7 +111,7 @@ class GitHubPullRequestClient:
             return headers, False
         except GitHubAuthError:
             if self._allow_public_fallback:
-                return _public_github_headers(), True
+                return public_github_headers(), True
             raise
 
     def _ensure_client(self) -> httpx.AsyncClient:
@@ -277,11 +228,16 @@ class GitHubPullRequestClient:
             break
 
         if stream_res.status_code != 200:
-            _raise_for_github_status(
+            raise_for_github_status(
                 stream_res.status_code,
                 stream_res.headers,
                 slug=slug,
                 context=f"PR {slug}#{pull_number} diff",
+                auth_error_factory=_make_auth_error,
+                http_error_factory=_make_publish_error,
+                log_prefix="github_pr_client",
+                logger_obj=logger,
+                http_error_action="fetch",
             )
 
         if stream_res.exceeded_limit or stream_res.body_bytes is None:
@@ -324,11 +280,16 @@ class GitHubPullRequestClient:
                     )
                     continue
             break
-        _raise_for_github_status(
+        raise_for_github_status(
             resp.status_code,
             resp.headers,
             slug=slug,
             context=f"PR {slug}#{pull_number} files",
+            auth_error_factory=_make_auth_error,
+            http_error_factory=_make_publish_error,
+            log_prefix="github_pr_client",
+            logger_obj=logger,
+            http_error_action="fetch",
         )
         try:
             items = resp.json()
@@ -490,7 +451,7 @@ class GitHubPullRequestClient:
         except GitHubAuthError:
             if not self._allow_public_fallback or used_public:
                 raise
-            return await _fetch_raw(_public_github_headers(), None)
+            return await _fetch_raw(public_github_headers(), None)
 
     @staticmethod
     def parse_raw_pull_request_diff(
@@ -564,7 +525,7 @@ class GitHubPullRequestClient:
             entries = await self._fetch_paginated_files(
                 slug=slug,
                 pull_number=valid_pr,
-                headers=_public_github_headers(),
+                headers=public_github_headers(),
                 installation_id=None,
             )
         sha_map: dict[str, str] = {}

@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from typing import Any, Final, NoReturn, Protocol, TypeVar, cast
 from weakref import WeakKeyDictionary
 
-import httpx
 import structlog
 from google.genai import errors as genai_errors
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -39,7 +38,12 @@ from codesight.core.config import (
     get_settings,
     is_openai_reasoning_model,
 )
-from codesight.core.errors import RateLimitTaskError, RetryableTaskError, parse_retry_after_header
+from codesight.core.errors import (
+    RateLimitTaskError,
+    RetryableTaskError,
+    is_transient_transport_error,
+    parse_retry_after_header,
+)
 from codesight.core.logging import get_trace_id
 from codesight.core.observability import estimate_model_cost_usd
 from codesight.rag.embedder import parse_gemini_retry_delay
@@ -182,20 +186,6 @@ def _extract_status_code(chain: Sequence[BaseException]) -> int | None:
     return None
 
 
-def _is_transient_transport_error(exc: BaseException) -> bool:
-    return isinstance(
-        exc,
-        (
-            httpx.TimeoutException,
-            httpx.NetworkError,
-            httpx.RemoteProtocolError,
-            httpx.ProxyError,
-            TimeoutError,
-            ConnectionError,
-        ),
-    )
-
-
 def classify_llm_exception(exc: BaseException) -> _ErrorClassification:
     """Classify an LLM exception into permanent vs retryable (429 rate-limit / 5xx / network)."""
     chain = _iter_exception_chain(exc)
@@ -243,7 +233,7 @@ def classify_llm_exception(exc: BaseException) -> _ErrorClassification:
     if (
         (status_code is not None and status_code in _RETRIABLE_HTTP_STATUS_CODES)
         or any(isinstance(item, (genai_errors.ServerError, GoogleAPIError)) for item in chain)
-        or any(_is_transient_transport_error(item) for item in chain)
+        or any(is_transient_transport_error(item) for item in chain)
     ):
         return _ErrorClassification(
             retryable=True,

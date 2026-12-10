@@ -17,6 +17,7 @@ from codesight.ast_engine.models import (
 from codesight.ast_engine.models import (
     build_deterministic_point_id as build_deterministic_point_id,
 )
+from codesight.core.errors import validate_positive_int as validate_positive_int
 from codesight.diff.file_filter import normalize_diff_path
 
 type ChunkType = Literal["code", "architecture_doc"]
@@ -156,15 +157,6 @@ class EmbeddingConfigError(RuntimeError):
 
 class QdrantSchemaMismatchError(RuntimeError):
     """Raised when an existing Qdrant collection does not match the required 768-dim Cosine spec."""
-
-
-def validate_positive_int(value: int, *, name: str, maximum: int | None = None) -> int:
-    """Validate that `value` is a positive int (not bool), optionally bounded by `maximum`."""
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{name} must be a positive integer.")
-    if maximum is not None and value > maximum:
-        raise ValueError(f"{name} must be <= {maximum}.")
-    return value
 
 
 def validate_uuid_point_id(point_id: str) -> str:

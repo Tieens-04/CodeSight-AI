@@ -24,12 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from codesight import __version__
 from codesight.ast_engine.registry import ASTParserRegistry
 from codesight.config_reader.repo_config import CONFIG_FILENAMES, RepoConfig, RepoConfigLoader
-from codesight.core.errors import (
-    RateLimitTaskError,
-    RetryableTaskError,
-    is_rate_limited_403,
-    parse_retry_after_header,
-)
+from codesight.core.errors import RetryableTaskError
 from codesight.db.models import Repository
 from codesight.db.repositories import _UNSET, upsert_repository_guarded
 from codesight.diff.file_filter import FileFilter, normalize_diff_path
@@ -50,13 +45,13 @@ from codesight.rag.qdrant_store import QdrantPointRef, QdrantZeroCodeStore
 from codesight.vcs._http import (
     REDIRECT_STATUSES,
     origin_tuple,
+    public_github_headers,
+    raise_for_github_status,
     resolve_same_origin_redirect,
     stream_same_origin_bounded,
 )
 from codesight.vcs.blob_fetcher import decode_github_base64_blob
 from codesight.vcs.github_auth import (
-    GITHUB_ACCEPT_HEADER,
-    GITHUB_API_VERSION,
     GitHubAuthError,
     GitHubAuthProvider,
     validate_repo_full_name,
@@ -218,51 +213,8 @@ def _make_index_error(message: str, status_code: int | None) -> RepoIndexError:
     return RepoIndexError(message, status_code=status_code)
 
 
-def _public_github_headers() -> dict[str, str]:
-    return {
-        "Accept": GITHUB_ACCEPT_HEADER,
-        "X-GitHub-Api-Version": GITHUB_API_VERSION,
-        "User-Agent": f"codesight-ai/{__version__}",
-    }
-
-
-def _raise_for_github_status(
-    status_code: int,
-    headers: httpx.Headers,
-    *,
-    slug: str,
-    context: str,
-) -> None:
-    if status_code == 200:
-        return
-    if status_code == 429 or (status_code == 403 and is_rate_limited_403(headers)):
-        delay = parse_retry_after_header(headers)
-        logger.warning(
-            "github_index_client_rate_limited",
-            repo=slug,
-            status_code=status_code,
-            retry_after_seconds=delay,
-        )
-        raise RateLimitTaskError(
-            f"GitHub rate limit ({status_code}) while fetching {context}.",
-            retry_after_seconds=delay,
-        )
-    if status_code in {401, 403}:
-        logger.error("github_index_client_auth_error", repo=slug, status_code=status_code)
-        raise GitHubAuthError(
-            f"GitHub API returned HTTP {status_code} while fetching {context}.",
-            status_code=status_code,
-        )
-    if 500 <= status_code < 600:
-        logger.warning("github_index_client_server_error", repo=slug, status_code=status_code)
-        raise RetryableTaskError(
-            f"GitHub API returned HTTP {status_code} while fetching {context}."
-        )
-    logger.error("github_index_client_http_error", repo=slug, status_code=status_code)
-    raise RepoIndexError(
-        f"GitHub API rejected request for {context} with HTTP {status_code}.",
-        status_code=status_code,
-    )
+def _make_auth_error(message: str, status_code: int | None) -> GitHubAuthError:
+    return GitHubAuthError(message, status_code=status_code)
 
 
 class GitHubRepoIndexClient:
@@ -317,7 +269,7 @@ class GitHubRepoIndexClient:
         """Resolve GitHub API authentication headers (App token, PAT, or public fallback)."""
         if self._auth is None:
             if self._allow_public_fallback:
-                return _public_github_headers()
+                return public_github_headers()
             raise GitHubAuthError("GitHub authentication provider is required.")
         try:
             headers = await self._auth.get_auth_headers(
@@ -327,7 +279,7 @@ class GitHubRepoIndexClient:
             return {**headers, "User-Agent": f"codesight-ai/{__version__}"}
         except GitHubAuthError:
             if self._allow_public_fallback:
-                return _public_github_headers()
+                return public_github_headers()
             raise
 
     async def _get_same_origin(
@@ -391,7 +343,16 @@ class GitHubRepoIndexClient:
             break
         if allow_404 and resp.status_code == 404:
             return None
-        _raise_for_github_status(resp.status_code, resp.headers, slug=slug, context=context)
+        raise_for_github_status(
+            resp.status_code,
+            resp.headers,
+            slug=slug,
+            context=context,
+            auth_error_factory=_make_auth_error,
+            http_error_factory=_make_index_error,
+            log_prefix="github_index_client",
+            logger_obj=logger,
+        )
         try:
             parsed = resp.json()
         except ValueError as exc:
@@ -714,11 +675,15 @@ class GitHubRepoIndexClient:
         if stream_res.status_code == 404:
             return None
         if stream_res.status_code != 200:
-            _raise_for_github_status(
+            raise_for_github_status(
                 stream_res.status_code,
                 stream_res.headers,
                 slug=slug,
                 context=f"blob {blob_sha[:12]} in '{slug}'",
+                auth_error_factory=_make_auth_error,
+                http_error_factory=_make_index_error,
+                log_prefix="github_index_client",
+                logger_obj=logger,
             )
         if stream_res.exceeded_limit or stream_res.body_bytes is None:
             return None

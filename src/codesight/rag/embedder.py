@@ -12,7 +12,6 @@ from collections.abc import Set as AbstractSet
 from types import TracebackType
 from typing import Any, Final, Literal, Self
 
-import httpx
 import structlog
 from google import genai
 from google.genai import errors, types
@@ -23,6 +22,7 @@ from codesight.core.config import Settings, get_settings
 from codesight.core.errors import (
     RateLimitTaskError,
     RetryableTaskError,
+    is_transient_transport_error,
     parse_retry_after_header,
 )
 from codesight.rag.models import (
@@ -53,9 +53,6 @@ DEFAULT_EMBED_MAX_RETRIES: Final[int] = DEFAULT_MAX_RETRIES
 DEFAULT_EMBED_RETRY_CAP_SECONDS: Final[float] = DEFAULT_RETRY_CAP_SECONDS
 DEFAULT_TPM_WINDOW_SECONDS: Final[float] = 60.0
 _RETRIABLE_CLIENT_STATUS_CODES: Final[frozenset[int]] = frozenset({408, 429})
-_TRANSIENT_HTTPX_CLASS_NAMES: Final[frozenset[str]] = frozenset(
-    {"TimeoutException", "NetworkError", "RemoteProtocolError", "ProxyError"}
-)
 _SYSTEM_RNG: Final[random.Random] = random.SystemRandom()
 
 logger = structlog.get_logger("codesight.rag")
@@ -178,25 +175,6 @@ class _AsyncTPMLimiter:
                 if elapsed < delay * 0.5:
                     # Support non-advancing sleep_fn test stubs without spinning.
                     self._virtual_offset += delay - elapsed
-
-
-def _is_transient_transport_error(exc: BaseException) -> bool:
-    if isinstance(
-        exc,
-        (
-            httpx.TimeoutException,
-            httpx.NetworkError,
-            httpx.RemoteProtocolError,
-            httpx.ProxyError,
-            TimeoutError,
-            ConnectionError,
-        ),
-    ):
-        return True
-    return any(
-        cls.__module__.startswith("httpx2") and cls.__name__ in _TRANSIENT_HTTPX_CLASS_NAMES
-        for cls in type(exc).__mro__
-    )
 
 
 class GeminiEmbedder:
@@ -546,7 +524,7 @@ class GeminiEmbedder:
                     )
                     await self._sleep_fn(delay)
                 except Exception as exc:
-                    if not _is_transient_transport_error(exc):
+                    if not is_transient_transport_error(exc):
                         raise
                     delay = _cap_delay(attempt)
                     if attempt >= effective_max_retries or delay is None:

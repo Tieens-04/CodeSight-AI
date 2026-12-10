@@ -9,8 +9,42 @@ from collections.abc import Mapping
 from datetime import UTC
 from typing import Final
 
+import httpx
+
 MIN_RETRY_AFTER_SECONDS: Final[float] = 1.0
 MAX_RETRY_AFTER_SECONDS: Final[float] = 60.0
+_TRANSIENT_HTTPX_CLASS_NAMES: Final[frozenset[str]] = frozenset(
+    {"TimeoutException", "NetworkError", "RemoteProtocolError", "ProxyError"}
+)
+
+
+def validate_positive_int(value: int, *, name: str, maximum: int | None = None) -> int:
+    """Validate that `value` is a positive int (not bool), optionally bounded by `maximum`."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}.")
+    return value
+
+
+def is_transient_transport_error(exc: BaseException) -> bool:
+    """Return True for transient httpx/stdlib socket, timeout, or connection transport failures."""
+    if isinstance(
+        exc,
+        (
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+            httpx.ProxyError,
+            TimeoutError,
+            ConnectionError,
+        ),
+    ):
+        return True
+    return any(
+        cls.__module__.startswith("httpx2") and cls.__name__ in _TRANSIENT_HTTPX_CLASS_NAMES
+        for cls in type(exc).__mro__
+    )
 
 
 class RetryableTaskError(RuntimeError):

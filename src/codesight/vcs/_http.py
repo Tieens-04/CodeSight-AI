@@ -4,13 +4,25 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Protocol
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from codesight import __version__
+from codesight.core.errors import (
+    RateLimitTaskError,
+    RetryableTaskError,
+    is_rate_limited_403,
+    parse_retry_after_header,
+)
+from codesight.core.errors import (
+    validate_positive_int as validate_positive_int,
+)
 from codesight.diff.models import PatchFileEntry
 
+GITHUB_API_VERSION: Final[str] = "2022-11-28"
+GITHUB_ACCEPT_HEADER: Final[str] = "application/vnd.github+json"
 REDIRECT_STATUSES: Final[frozenset[int]] = frozenset({301, 302, 303, 307, 308})
 METHOD_PRESERVING_REDIRECT_STATUSES: Final[frozenset[int]] = frozenset({307, 308})
 DEFAULT_HTTP_LIMITS: Final[httpx.Limits] = httpx.Limits(
@@ -29,11 +41,63 @@ def build_http2_client(*, timeout: float = 15.0) -> httpx.AsyncClient:
     )
 
 
-def validate_positive_int(value: int, *, name: str) -> int:
-    """Validate that value is a strict positive integer (rejecting booleans)."""
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{name} must be a positive integer.")
-    return value
+class _StatusLogger(Protocol):
+    def warning(self, event: str, **kw: Any) -> Any: ...
+    def error(self, event: str, **kw: Any) -> Any: ...
+
+
+def public_github_headers() -> dict[str, str]:
+    """Return unauthenticated GitHub REST API headers with pinned API version and User-Agent."""
+    return {
+        "Accept": GITHUB_ACCEPT_HEADER,
+        "X-GitHub-Api-Version": GITHUB_API_VERSION,
+        "User-Agent": f"codesight-ai/{__version__}",
+    }
+
+
+def raise_for_github_status(
+    status_code: int,
+    headers: httpx.Headers,
+    *,
+    slug: str,
+    context: str,
+    auth_error_factory: Callable[[str, int | None], Exception],
+    http_error_factory: Callable[[str, int | None], Exception],
+    log_prefix: str,
+    logger_obj: _StatusLogger,
+    http_error_action: str = "request",
+) -> None:
+    """Map non-200 GitHub REST status codes to rate-limit, auth, retryable, or HTTP errors."""
+    if status_code == 200:
+        return
+    if status_code == 429 or (status_code == 403 and is_rate_limited_403(headers)):
+        delay = parse_retry_after_header(headers)
+        logger_obj.warning(
+            f"{log_prefix}_rate_limited",
+            repo=slug,
+            status_code=status_code,
+            retry_after_seconds=delay,
+        )
+        raise RateLimitTaskError(
+            f"GitHub rate limit ({status_code}) while fetching {context}.",
+            retry_after_seconds=delay,
+        )
+    if status_code in {401, 403}:
+        logger_obj.error(f"{log_prefix}_auth_error", repo=slug, status_code=status_code)
+        raise auth_error_factory(
+            f"GitHub API returned HTTP {status_code} while fetching {context}.",
+            status_code,
+        )
+    if 500 <= status_code < 600:
+        logger_obj.warning(f"{log_prefix}_server_error", repo=slug, status_code=status_code)
+        raise RetryableTaskError(
+            f"GitHub API returned HTTP {status_code} while fetching {context}."
+        )
+    logger_obj.error(f"{log_prefix}_http_error", repo=slug, status_code=status_code)
+    raise http_error_factory(
+        f"GitHub API rejected {http_error_action} for {context} with HTTP {status_code}.",
+        status_code,
+    )
 
 
 def origin_tuple(url: str) -> tuple[str, str, int | None]:
