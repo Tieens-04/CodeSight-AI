@@ -12,6 +12,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 import codesight
@@ -232,7 +233,7 @@ def test_portfolio_readme_contract_and_kpi_parity() -> None:
         "curl -sf http://localhost:8082/health",
         "codesight index",
         "http://localhost:8082/radar",
-        "not ca26_live",
+        'uv run pytest -m "not live" --cov=src --cov-fail-under=80',
         "5433",
         "6381",
         "6333",
@@ -515,3 +516,67 @@ def test_preclose_audit_marker_filter_and_core_package_coverage(tmp_path: Path) 
     errors_fail, _ = mod.check_core_package_coverage(fail_path)
     assert len(errors_fail) == 1
     assert "src/codesight/rag" in errors_fail[0]
+
+
+def test_preclose_audit_check_git_detects_first_line_modified_env_renames_and_untracked_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify check_git preserves leading spaces on line 1, expands -uall, and inspects renames."""
+    script_path = (
+        REPO_ROOT
+        / ".agents"
+        / "skills"
+        / "codesight-jira-workflow"
+        / "scripts"
+        / "preclose_audit.py"
+    )
+    spec = importlib.util.spec_from_file_location("test_preclose_audit_git_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod: Any = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    rc_raw, out_raw = mod.run_cmd([sys.executable, "-c", "print(' M .env')"], tmp_path, strip=False)
+    assert rc_raw == 0
+    assert out_raw == " M .env"
+
+    rc_stripped, out_stripped = mod.run_cmd([sys.executable, "-c", "print(' M .env')"], tmp_path)
+    assert rc_stripped == 0
+    assert out_stripped == "M .env"
+
+    recorded_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run_cmd(cmd: list[str], cwd: Path, **kwargs: Any) -> tuple[int, str]:
+        assert cwd == tmp_path
+        recorded_calls.append((cmd, kwargs))
+        if cmd[:2] == ["git", "rev-parse"]:
+            return 0, "feat/ca-10-test"
+        if cmd[:2] == ["git", "status"]:
+            assert "-uall" in cmd
+            assert "--porcelain=v1" in cmd
+            assert kwargs.get("strip") is False
+            return (
+                0,
+                "\n".join(
+                    [
+                        " M .env",
+                        "?? secrets/app.pem",
+                        "R  old.txt -> .env.prod",
+                        '?? "certs/my key.key"',
+                        " M .env.example",
+                    ]
+                ),
+            )
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(mod, "run_cmd", fake_run_cmd)
+    errors = mod.check_git(tmp_path, ticket="CA-10")
+    assert len(recorded_calls) == 2
+    assert len(errors) == 4
+    joined = "\n".join(errors)
+    assert "'.env'" in joined
+    assert "'secrets/app.pem'" in joined
+    assert "'.env.prod'" in joined
+    assert "'certs/my key.key'" in joined
+    assert ".env.example" not in joined
