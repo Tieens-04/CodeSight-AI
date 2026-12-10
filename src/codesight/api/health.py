@@ -44,10 +44,17 @@ async def probe_postgres(settings: Settings) -> None:
         dsn=settings.postgres_dsn,
         timeout=settings.health_timeout_seconds,
     )
+    close_timeout = min(0.25, settings.health_timeout_seconds)
     try:
         await conn.fetchval("SELECT 1")
     finally:
-        await conn.close()
+        try:
+            await asyncio.wait_for(conn.close(timeout=close_timeout), timeout=close_timeout)
+        except asyncio.CancelledError:
+            conn.terminate()
+            raise
+        except (TimeoutError, OSError):
+            conn.terminate()
 
 
 async def probe_redis(settings: Settings) -> None:

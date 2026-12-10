@@ -3,23 +3,38 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 import pytest
 from pydantic import SecretStr
+from rich.console import Console
 from typer.testing import CliRunner
 
+from codesight.agents.schemas import VerifiedFinding
+from codesight.cli._console import build_cli_console
 from codesight.cli.commands.review import (
+    CLIAIReviewBundle,
     CLIReviewError,
+    PRDryRunBundle,
     fetch_pull_request_dry_run,
     format_line_ranges,
     parse_github_pr_url,
+    render_ai_review_report,
+    render_dry_run_report,
+    run_cli_ai_review,
 )
 from codesight.cli.main import app as cli_app
+from codesight.config_reader.repo_config import RepoConfig
 from codesight.core.config import Settings
+from codesight.diff.smart_diff_parser import SmartDiffParser
+from codesight.scoring.debt_scorer import DebtScoreBreakdown
+from codesight.scoring.report_composer import SmartGateDecision
+from codesight.worker.ai_review_pipeline import PRReviewExecutionResult
 
 
 def test_parse_github_pr_url_validation_and_ssrf_guard() -> None:
@@ -576,3 +591,326 @@ async def test_fetch_pull_request_dry_run_handles_gzip_responses_and_default_bra
         kept_fb = bundle_406.parsed_diff.get_file("src/service.py")
         assert kept_fb is not None
         assert kept_fb.blob_sha == "1111222233334444555566667777888899990000"
+
+
+def test_build_cli_console_and_render_reports_survive_cp1252_stdout() -> None:
+    cp1252_stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+    utf8_stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", errors="strict")
+
+    build_cli_console(cp1252_stream)
+    build_cli_console(utf8_stream)
+    assert cp1252_stream.errors == "replace"
+    assert utf8_stream.errors == "strict"
+
+    parsed_diff = SmartDiffParser().parse_diff(
+        "diff --git a/src/app.py b/src/app.py\n"
+        "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1,2 @@\n def ok():\n+    return 1\n"
+    )
+    pr_ref = parse_github_pr_url("https://github.com/acme/app/pull/7")
+    dry_bundle = PRDryRunBundle(
+        pr_ref=pr_ref,
+        title="PR — ⚡ ✅",
+        state="open",
+        base_ref="main",
+        head_ref="feat/unicode",
+        head_sha="abc123def456",
+        repo_config=RepoConfig(),
+        parsed_diff=parsed_diff,
+        diff_source="diff",
+        elapsed_ms=12.0,
+    )
+    finding = VerifiedFinding(
+        candidate_id="c1",
+        role="security_auditor",
+        batch_index=0,
+        file_path="src/app.py",
+        start_line=2,
+        end_line=2,
+        severity="WARNING",
+        category="input_validation",
+        title="Unsafe input — ΔCC ⚡",
+        evidence="return 1",
+        confidence=0.95,
+        rationale="Verified issue",
+    )
+    ai_result = PRReviewExecutionResult(
+        parsed_diff=parsed_diff,
+        verified_findings=(finding,),
+        inline_drafts=(),
+        info_findings=(),
+        breakdown=DebtScoreBreakdown(
+            score=90,
+            weighted_findings_penalty=9.5,
+            complexity_penalty=0.0,
+            untested_penalty=0.0,
+            critical_count=0,
+            warning_count=1,
+            info_count=0,
+        ),
+        gate=SmartGateDecision(
+            passed=True,
+            review_event="COMMENT",
+            check_conclusion="success",
+            reasons=(),
+            min_debt_score=70,
+            debt_score=90,
+            critical_count=0,
+        ),
+        summary_markdown="## Summary\nMetrics: ΔCC ⚡ 🤖 ✅ ⚠️ — done",
+        cache_hits=0,
+        cache_misses=1,
+        tokens_saved_pct=50.0,
+        latency_ms=120,
+        after_sources_by_file={},
+        llm_calls=2,
+        trace_id="cli-test",
+    )
+    ai_bundle = CLIAIReviewBundle(
+        pr_bundle=dry_bundle,
+        ai_result=ai_result,
+        warnings=("Warning — ⚠️ fallback",),
+        publish_skipped_reason="skipped (--no-publish)",
+    )
+
+    dry_buf = io.BytesIO()
+    dry_raw_stream = io.TextIOWrapper(dry_buf, encoding="cp1252", errors="strict")
+    render_dry_run_report(Console(file=dry_raw_stream, width=100), dry_bundle)
+    dry_raw_stream.flush()
+    assert "acme/app#7" in dry_buf.getvalue().decode("cp1252")
+
+    ai_buf = io.BytesIO()
+    ai_raw_stream = io.TextIOWrapper(ai_buf, encoding="cp1252", errors="strict")
+    render_ai_review_report(Console(file=ai_raw_stream, width=100), ai_bundle)
+    ai_raw_stream.flush()
+    rendered_ai = ai_buf.getvalue().decode("cp1252")
+    assert "acme/app#7" in rendered_ai
+    assert "Metrics:" in rendered_ai
+
+
+@pytest.mark.asyncio
+async def test_run_cli_ai_review_clears_qdrant_when_embedder_init_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pr_ref = parse_github_pr_url("https://github.com/acme/rag-fail/pull/15")
+    parsed_diff = SmartDiffParser().parse_diff(
+        "diff --git a/src/app.py b/src/app.py\n"
+        "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1,2 @@\n def ok():\n+    return 1\n"
+    )
+    fake_pr_bundle = PRDryRunBundle(
+        pr_ref=pr_ref,
+        title="Test RAG init failure",
+        state="open",
+        base_ref="main",
+        head_ref="feat/rag",
+        head_sha="a" * 40,
+        repo_config=RepoConfig(),
+        parsed_diff=parsed_diff,
+        diff_source="diff",
+        elapsed_ms=5.0,
+        base_sha="b" * 40,
+        github_repo_id=42,
+        default_branch="main",
+    )
+
+    async def _fake_fetch(*_args: Any, **_kwargs: Any) -> PRDryRunBundle:
+        return fake_pr_bundle
+
+    class _FakePRClient:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def enrich_missing_blob_shas(
+            self,
+            _slug: str,
+            _pr_number: int,
+            diff: Any,
+        ) -> Any:
+            return diff
+
+    class _FakeQdrantClient:
+        async def collection_exists(self, _name: str) -> bool:
+            return True
+
+    store_closed = False
+
+    class _FakeQdrantStore:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.client = _FakeQdrantClient()
+
+        async def aclose(self) -> None:
+            nonlocal store_closed
+            store_closed = True
+
+    def _failing_embedder(**_kwargs: Any) -> Any:
+        raise RuntimeError("embedder fail")
+
+    captured_execute_kwargs: dict[str, Any] = {}
+
+    async def _fake_execute_ai_pr_review(**kwargs: Any) -> PRReviewExecutionResult:
+        captured_execute_kwargs.update(kwargs)
+        return PRReviewExecutionResult(
+            parsed_diff=parsed_diff,
+            verified_findings=(),
+            inline_drafts=(),
+            info_findings=(),
+            breakdown=DebtScoreBreakdown(
+                score=100,
+                weighted_findings_penalty=0.0,
+                complexity_penalty=0.0,
+                untested_penalty=0.0,
+                critical_count=0,
+                warning_count=0,
+                info_count=0,
+            ),
+            gate=SmartGateDecision(
+                passed=True,
+                review_event="COMMENT",
+                check_conclusion="success",
+                reasons=(),
+                min_debt_score=70,
+                debt_score=100,
+                critical_count=0,
+            ),
+            summary_markdown="Clean",
+            cache_hits=0,
+            cache_misses=1,
+            tokens_saved_pct=50.0,
+            latency_ms=10,
+            after_sources_by_file={},
+            llm_calls=1,
+            trace_id="cli-test",
+        )
+
+    class _NoopRedis:
+        async def ping(self) -> bool:
+            return True
+
+        async def aclose(self) -> None:
+            return None
+
+    class _FakeSession:
+        async def __aenter__(self) -> _FakeSession:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+    async def _fake_upsert_repository(*_args: Any, **_kwargs: Any) -> Any:
+        return type("_RepoRow", (), {"id": uuid.uuid4()})()
+
+    async def _fake_persist_pr_review_result(*_args: Any, **_kwargs: Any) -> uuid.UUID:
+        return uuid.uuid4()
+
+    monkeypatch.setattr("codesight.cli.commands.review.fetch_pull_request_dry_run", _fake_fetch)
+    monkeypatch.setattr("codesight.cli.commands.review.GitHubPullRequestClient", _FakePRClient)
+    monkeypatch.setattr("codesight.cli.commands.review.QdrantZeroCodeStore", _FakeQdrantStore)
+    monkeypatch.setattr("codesight.cli.commands.review.GeminiEmbedder", _failing_embedder)
+    monkeypatch.setattr(
+        "codesight.cli.commands.review.execute_ai_pr_review",
+        _fake_execute_ai_pr_review,
+    )
+    monkeypatch.setattr("codesight.cli.commands.review.upsert_repository", _fake_upsert_repository)
+    monkeypatch.setattr(
+        "codesight.cli.commands.review.persist_pr_review_result",
+        _fake_persist_pr_review_result,
+    )
+
+    settings = Settings(
+        _env_file=None,
+        gemini_api_key=SecretStr("AIzaFakeKey1234567890"),
+        github_token=None,
+        github_app_id=None,
+        github_private_key=None,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200))
+    ) as c:
+        bundle = await run_cli_ai_review(
+            pr_ref,
+            settings=settings,
+            publish=False,
+            http_client=c,
+            redis_client=_NoopRedis(),  # type: ignore[arg-type]
+            session_factory=lambda: _FakeSession(),  # type: ignore[arg-type]
+        )
+
+    assert captured_execute_kwargs["qdrant_store"] is None
+    assert captured_execute_kwargs["embedder"] is None
+    assert captured_execute_kwargs["rag_degraded"] is True
+    assert store_closed is True
+    assert any("Qdrant RAG unavailable" in w for w in bundle.warnings)
+
+
+@pytest.mark.asyncio
+async def test_fetch_pull_request_dry_run_preserves_401_403_auth_error_on_private_repo() -> None:
+    pr_ref = parse_github_pr_url("https://github.com/acme/private-repo/pull/19")
+    pat_settings = Settings(
+        _env_file=None,
+        github_app_id=None,
+        github_private_key=None,
+        github_token=SecretStr("ghp_expired_token"),
+    )
+
+    def make_handler(auth_failure_status: int) -> Any:
+        def handler(request: httpx.Request) -> httpx.Response:
+            has_auth = "authorization" in request.headers
+            if request.url.path == "/repos/acme/private-repo/pulls/19":
+                if has_auth:
+                    return httpx.Response(auth_failure_status, json={"message": "Bad credentials"})
+                return httpx.Response(404, json={"message": "Not Found"})
+            return httpx.Response(404)
+
+        return handler
+
+    # 1. Private repo: 401 with token -> 404 without token must report HTTP 401 + GITHUB_TOKEN
+    async with httpx.AsyncClient(transport=httpx.MockTransport(make_handler(401))) as client:
+        with pytest.raises(CLIReviewError) as exc_401:
+            await fetch_pull_request_dry_run(pr_ref, settings=pat_settings, http_client=client)
+    msg_401 = str(exc_401.value)
+    assert "401" in msg_401
+    assert "GITHUB_TOKEN" in msg_401
+    assert "not found on GitHub (HTTP 404)" not in msg_401
+
+    # 2. Private repo: non-rate-limit 403 -> 404 without token must report HTTP 403
+    async with httpx.AsyncClient(transport=httpx.MockTransport(make_handler(403))) as client:
+        with pytest.raises(CLIReviewError) as exc_403:
+            await fetch_pull_request_dry_run(pr_ref, settings=pat_settings, http_client=client)
+    assert "403" in str(exc_403.value)
+    assert "GITHUB_TOKEN" in str(exc_403.value)
+
+    # 3. Public repo: 401 with stale token -> 200 without token still succeeds
+    def public_fallback_handler(request: httpx.Request) -> httpx.Response:
+        if "authorization" in request.headers:
+            return httpx.Response(401, json={"message": "Bad credentials"})
+        if request.url.path == "/repos/acme/private-repo/pulls/19":
+            if "vnd.github.diff" in request.headers.get("accept", ""):
+                return httpx.Response(
+                    200,
+                    text=(
+                        "diff --git a/src/a.py b/src/a.py\n"
+                        "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1,2 @@\n def ok():\n+    return 1\n"
+                    ),
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Public PR",
+                    "state": "open",
+                    "base": {"ref": "main"},
+                    "head": {"ref": "feat/pub", "sha": "1234567890ab"},
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(public_fallback_handler)) as client:
+        pub_bundle = await fetch_pull_request_dry_run(
+            pr_ref, settings=pat_settings, http_client=client
+        )
+    assert pub_bundle.title == "Public PR"
+    assert pub_bundle.parsed_diff.metrics.kept_files == 1

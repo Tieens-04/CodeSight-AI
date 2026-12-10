@@ -24,6 +24,21 @@ from codesight.db.models import PRReview, Repository, ReviewFinding
 
 _TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
 _BENCHMARK_CACHE: dict[str, tuple[int, RadarBenchmarkOverlay | None]] = {}
+_RADAR_SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self' https://cdn.jsdelivr.net; "
+        "style-src 'self'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+}
 
 logger = structlog.get_logger("codesight.api.radar")
 router = APIRouter(tags=["radar"])
@@ -526,4 +541,5 @@ async def get_radar_dashboard(
             "metrics": metrics,
             "initial_data": metrics.model_dump(mode="json"),
         },
+        headers=_RADAR_SECURITY_HEADERS,
     )
