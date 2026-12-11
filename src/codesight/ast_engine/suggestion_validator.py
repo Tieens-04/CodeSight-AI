@@ -41,6 +41,10 @@ class _InlineSuggestion:
 _LF_LINE_RE: Final[re.Pattern[str]] = re.compile(r"[^\n]*\n|[^\n]+")
 _FENCE_OPEN_RE: Final[re.Pattern[str]] = re.compile(r"^( {0,3})(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE: Final[re.Pattern[str]] = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+_NESTED_SUGGESTION_OPEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^([ \t]*(?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})(.*)$"
+)
+_NESTED_FENCE_CLOSE_RE: Final[re.Pattern[str]] = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
 _SUGGESTION_INFO_RE: Final[re.Pattern[str]] = re.compile(r"^suggestion(?:\s+.*)?$", re.IGNORECASE)
 _FALLBACK_STRIPPED_BODY: Final[str] = (
     "*(Code suggestion omitted because syntax or diff-hunk validation failed.)*"
@@ -67,6 +71,7 @@ class _FenceBlock:
     is_closed: bool
     is_suggestion: bool
     inner_code: str
+    is_nested: bool = False
 
 
 def _decode_source_text(source: str | bytes) -> str | None:
@@ -164,6 +169,18 @@ def _validate_hunk_coords(
     return None
 
 
+def _strip_bq_prefixes(line: str, count: int) -> str | None:
+    pos = 0
+    n = len(line)
+    for _ in range(count):
+        while pos < n and line[pos] in (" ", "\t"):
+            pos += 1
+        if pos >= n or line[pos] != ">":
+            return None
+        pos += 1
+    return line[pos:]
+
+
 def _scan_fenced_blocks(body: str) -> list[_FenceBlock]:
     lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     blocks: list[_FenceBlock] = []
@@ -171,12 +188,70 @@ def _scan_fenced_blocks(body: str) -> list[_FenceBlock]:
     open_char = ""
     open_len = 0
     open_is_suggestion = False
+    open_is_nested = False
+    open_bq_depth = 0
 
     for idx, line in enumerate(lines):
-        if open_idx is None:
-            match = _FENCE_OPEN_RE.match(line)
-            if match is None:
+        if open_idx is not None:
+            if not open_is_nested:
+                close_match = _FENCE_CLOSE_RE.match(line)
+                if (
+                    close_match is not None
+                    and close_match.group(1)[0] == open_char
+                    and len(close_match.group(1)) >= open_len
+                ):
+                    inner = "\n".join(lines[open_idx + 1 : idx])
+                    blocks.append(
+                        _FenceBlock(
+                            open_line_idx=open_idx,
+                            close_line_idx=idx,
+                            is_closed=True,
+                            is_suggestion=open_is_suggestion,
+                            inner_code=inner,
+                        )
+                    )
+                    open_idx = None
                 continue
+
+            remainder = _strip_bq_prefixes(line, open_bq_depth) if open_bq_depth > 0 else line
+            if remainder is None:
+                blocks.append(
+                    _FenceBlock(
+                        open_line_idx=open_idx,
+                        close_line_idx=idx - 1,
+                        is_closed=False,
+                        is_suggestion=True,
+                        inner_code="\n".join(lines[open_idx + 1 : idx]),
+                        is_nested=True,
+                    )
+                )
+                open_idx = None
+                open_is_nested = False
+                open_bq_depth = 0
+            else:
+                nested_close = _NESTED_FENCE_CLOSE_RE.match(remainder)
+                if (
+                    nested_close is not None
+                    and nested_close.group(1)[0] == open_char
+                    and len(nested_close.group(1)) >= open_len
+                ):
+                    blocks.append(
+                        _FenceBlock(
+                            open_line_idx=open_idx,
+                            close_line_idx=idx,
+                            is_closed=True,
+                            is_suggestion=True,
+                            inner_code="\n".join(lines[open_idx + 1 : idx]),
+                            is_nested=True,
+                        )
+                    )
+                    open_idx = None
+                    open_is_nested = False
+                    open_bq_depth = 0
+                continue
+
+        match = _FENCE_OPEN_RE.match(line)
+        if match is not None:
             marker = match.group(2)
             info = match.group(3).strip()
             # CommonMark §4.5: backtick info strings cannot contain backticks.
@@ -186,25 +261,25 @@ def _scan_fenced_blocks(body: str) -> list[_FenceBlock]:
             open_char = marker[0]
             open_len = len(marker)
             open_is_suggestion = bool(_SUGGESTION_INFO_RE.match(info))
+            open_is_nested = False
+            open_bq_depth = 0
             continue
 
-        close_match = _FENCE_CLOSE_RE.match(line)
-        if (
-            close_match is not None
-            and close_match.group(1)[0] == open_char
-            and len(close_match.group(1)) >= open_len
-        ):
-            inner = "\n".join(lines[open_idx + 1 : idx])
-            blocks.append(
-                _FenceBlock(
-                    open_line_idx=open_idx,
-                    close_line_idx=idx,
-                    is_closed=True,
-                    is_suggestion=open_is_suggestion,
-                    inner_code=inner,
-                )
-            )
-            open_idx = None
+        nested_match = _NESTED_SUGGESTION_OPEN_RE.match(line)
+        if nested_match is not None:
+            prefix = nested_match.group(1)
+            marker = nested_match.group(2)
+            info = nested_match.group(3).strip()
+            if marker[0] == "`" and "`" in info:
+                continue
+            if not _SUGGESTION_INFO_RE.match(info):
+                continue
+            open_idx = idx
+            open_char = marker[0]
+            open_len = len(marker)
+            open_is_suggestion = True
+            open_is_nested = True
+            open_bq_depth = prefix.count(">")
 
     if open_idx is not None and open_is_suggestion:
         blocks.append(
@@ -214,6 +289,7 @@ def _scan_fenced_blocks(body: str) -> list[_FenceBlock]:
                 is_closed=False,
                 is_suggestion=True,
                 inner_code="\n".join(lines[open_idx + 1 :]),
+                is_nested=open_is_nested,
             )
         )
     return blocks
@@ -433,6 +509,12 @@ class TreeSitterSuggestionValidator:
             )
 
         block = suggestion_blocks[0]
+        if block.is_nested:
+            return (
+                _strip_fence_blocks_from_body(body, [block]),
+                True,
+                "nested_suggestion_fence",
+            )
         if not block.is_closed:
             return (
                 _strip_fence_blocks_from_body(body, [block]),
