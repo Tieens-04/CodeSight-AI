@@ -59,6 +59,10 @@ class RateLimitTaskError(RetryableTaskError):
     """Raised on upstream HTTP 429 or secondary rate-limit responses."""
 
 
+class DatabaseUnavailableError(RuntimeError):
+    """Raised when a PostgreSQL connection or query fails at the transport layer."""
+
+
 def _clamp_delay(seconds: float) -> float:
     return min(MAX_RETRY_AFTER_SECONDS, max(MIN_RETRY_AFTER_SECONDS, seconds))
 

@@ -16,6 +16,16 @@ import structlog
 
 DEFAULT_EPHEMERAL_PREFIX: Final[str] = "codesight-ws-"
 _MAX_CLEANUP_ATTEMPTS: Final[int] = 3
+_WINDOWS_RESERVED_DEVICE_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 
 logger = structlog.get_logger("codesight.core.ephemeral")
 
@@ -120,17 +130,26 @@ def resolve_safe_subpath(workspace_root: Path, relative_path: str | Path) -> Pat
     raw = str(relative_path)
     if "\x00" in raw:
         raise ValueError("Workspace subpath must not contain null bytes.")
-    cleaned = raw.strip()
-    if not cleaned or cleaned.startswith(("/", "\\")):
+    if not raw.strip() or raw.startswith(("/", "\\")):
         raise ValueError("Workspace subpath must be a non-empty relative path.")
 
-    normalized = cleaned.replace("\\", "/")
-    win_probe = PureWindowsPath(cleaned)
+    normalized = raw.replace("\\", "/")
+    win_probe = PureWindowsPath(raw)
     posix_probe = PurePosixPath(normalized)
     if win_probe.is_absolute() or win_probe.drive or posix_probe.is_absolute():
         raise ValueError("Workspace subpath must not be absolute.")
     if ".." in posix_probe.parts or posix_probe.parts in {(), (".",)}:
         raise ValueError("Workspace subpath traversal ('..') is forbidden.")
+    for part in posix_probe.parts:
+        if ":" in part:
+            raise ValueError("Workspace subpath must not contain ':' (NTFS ADS).")
+        if any(ord(ch) < 0x20 for ch in part):
+            raise ValueError("Workspace subpath must not contain control characters.")
+        if part.endswith((".", " ")):
+            raise ValueError("Workspace subpath segments must not end with '.' or space.")
+        stem = part.split(".", 1)[0].upper()
+        if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+            raise ValueError(f"Workspace subpath uses reserved Windows device name '{stem}'.")
 
     root_resolved = workspace_root.resolve()
     candidate = (root_resolved / normalized).resolve()
