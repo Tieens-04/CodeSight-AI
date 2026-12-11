@@ -1253,3 +1253,170 @@ async def test_push_sync_persist_webhook_event_status_is_monotonic_against_proce
     assert "UPDATE webhook_events" in ok_sql
     assert "webhook_events.status !=" not in ok_sql
     assert "processed" in ok_params.values()
+
+
+def test_audit02_01_worker_runtime_resolves_cancelled_coro_and_soft_limit_without_3s_stall() -> (
+    None
+):
+    """[A02-01] Internal task cancel and SoftTimeLimitExceeded resolve result_future immediately."""
+    import asyncio
+    import threading
+    import time
+    from concurrent.futures import Future
+    from typing import Any
+    from unittest.mock import patch
+
+    from billiard.exceptions import SoftTimeLimitExceeded
+
+    from codesight.worker.celery_app import _WorkerAsyncRuntime
+
+    runtime = _WorkerAsyncRuntime()
+    try:
+
+        async def _self_cancelling_coro() -> None:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.sleep(0)
+
+        outcome: list[BaseException] = []
+
+        def _run_cancel() -> None:
+            try:
+                runtime.run_coro(_self_cancelling_coro())
+            except BaseException as exc:
+                outcome.append(exc)
+
+        worker = threading.Thread(target=_run_cancel, daemon=True)
+        t0 = time.perf_counter()
+        worker.start()
+        worker.join(timeout=1.5)
+        elapsed_cancel = time.perf_counter() - t0
+        assert not worker.is_alive(), "run_coro deadlocked on cancelled asyncio.Task"
+        assert elapsed_cancel < 1.0
+        assert len(outcome) == 1 and isinstance(outcome[0], asyncio.CancelledError)
+
+        started_evt = threading.Event()
+        cleaned_up_evt = threading.Event()
+
+        async def _wait_until_cancelled() -> None:
+            started_evt.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned_up_evt.set()
+
+        orig_result = Future.result
+
+        def _raise_soft_limit(self: Any, timeout: float | None = None) -> Any:
+            if started_evt.wait(timeout=2.0):
+                raise SoftTimeLimitExceeded()
+            return orig_result(self, timeout=timeout)
+
+        t1 = time.perf_counter()
+        with patch.object(Future, "result", _raise_soft_limit):
+            with pytest.raises(SoftTimeLimitExceeded):
+                runtime.run_coro(_wait_until_cancelled())
+        elapsed_soft = time.perf_counter() - t1
+
+        assert cleaned_up_evt.wait(timeout=1.0) is True
+        assert elapsed_soft < 1.0, f"SoftTimeLimitExceeded stalled for {elapsed_soft:.2f}s"
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_audit02_03_pr_merged_webhook_marks_failed_on_final_cancelled_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[A02-03] CancelledError in run_pr_merged_webhook_task marks failed only on final attempt."""
+    import asyncio
+    import uuid
+    from typing import Any, cast
+
+    from pydantic import SecretStr
+    from sqlalchemy.dialects import postgresql
+
+    from codesight.core.config import Settings
+    from codesight.worker.celery_app import run_pr_merged_webhook_task
+
+    pg_dialect = cast(Any, postgresql.dialect)()
+    executed_stmts: list[tuple[str, dict[str, Any]]] = []
+    webhook_rows: dict[str, str] = {}
+
+    class _FakeSession:
+        async def __aenter__(self) -> "_FakeSession":
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def execute(self, stmt: Any) -> None:
+            compiled = stmt.compile(dialect=pg_dialect)
+            params = dict(compiled.params)
+            executed_stmts.append((str(compiled), params))
+            target_id = params.get("delivery_id_1")
+            new_status = params.get("status")
+            if isinstance(target_id, str) and isinstance(new_status, str):
+                if webhook_rows.get(target_id) != "processed":
+                    webhook_rows[target_id] = new_status
+
+        async def commit(self) -> None:
+            return None
+
+    async def _cancelled_track(*_args: Any, **_kwargs: Any) -> Any:
+        raise asyncio.CancelledError("SoftTimeLimitExceeded")
+
+    monkeypatch.setattr(
+        "codesight.worker.celery_app.SuggestionAcceptanceTracker.track_merged_pr",
+        _cancelled_track,
+    )
+
+    test_settings = Settings(_env_file=None, github_token=SecretStr("ghp_test"))
+    repo_uuid = str(uuid.uuid4())
+    base_payload: dict[str, Any] = {
+        "repo_id": repo_uuid,
+        "repo_full_name": "acme/app",
+        "pr_number": 91,
+        "base_ref": "main",
+    }
+
+    # 1. Non-final attempt keeps 'queued' so Celery can retry
+    webhook_rows["deliv-retry"] = "queued"
+    with pytest.raises(asyncio.CancelledError):
+        await run_pr_merged_webhook_task(
+            {**base_payload, "delivery_id": "deliv-retry"},
+            settings=test_settings,
+            session_factory=lambda: _FakeSession(),  # type: ignore[arg-type]
+            is_final_attempt=False,
+        )
+    assert webhook_rows["deliv-retry"] == "queued"
+    assert executed_stmts == []
+
+    # 2. Final attempt transitions 'queued' -> 'failed'
+    webhook_rows["deliv-final"] = "queued"
+    with pytest.raises(asyncio.CancelledError):
+        await run_pr_merged_webhook_task(
+            {**base_payload, "delivery_id": "deliv-final"},
+            settings=test_settings,
+            session_factory=lambda: _FakeSession(),  # type: ignore[arg-type]
+            is_final_attempt=True,
+        )
+    assert webhook_rows["deliv-final"] == "failed"
+    assert len(executed_stmts) == 1
+    sql_text, params = executed_stmts[0]
+    assert "UPDATE webhook_events" in sql_text
+    assert "webhook_events.status !=" in sql_text
+    assert "processed" in params.values()
+    assert "failed" in params.values()
+
+    # 3. Final attempt never downgrades an already 'processed' delivery
+    webhook_rows["deliv-processed"] = "processed"
+    with pytest.raises(asyncio.CancelledError):
+        await run_pr_merged_webhook_task(
+            {**base_payload, "delivery_id": "deliv-processed"},
+            settings=test_settings,
+            session_factory=lambda: _FakeSession(),  # type: ignore[arg-type]
+            is_final_attempt=True,
+        )
+    assert webhook_rows["deliv-processed"] == "processed"

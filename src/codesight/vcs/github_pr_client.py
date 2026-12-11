@@ -29,6 +29,7 @@ from codesight.vcs._http import (
 from codesight.vcs.github_auth import (
     GitHubAuthError,
     GitHubAuthProvider,
+    refresh_auth_headers_on_401,
     validate_repo_full_name,
 )
 from codesight.vcs.github_publisher import GitHubPublishError
@@ -213,16 +214,17 @@ class GitHubPullRequestClient:
 
             if (
                 stream_res.status_code == 401
-                and installation_id is not None
                 and self._auth is not None
                 and "Authorization" in active_headers
             ):
-                await self._auth.invalidate_installation_token(installation_id)
-                if attempt == 0:
-                    refreshed_headers, _ = await self._resolve_headers(
-                        slug=slug,
-                        installation_id=installation_id,
-                    )
+                refreshed_headers = await refresh_auth_headers_on_401(
+                    self._auth,
+                    installation_id=installation_id,
+                    repo_full_name=slug,
+                    failed_headers=active_headers,
+                    allow_refresh=(attempt == 0),
+                )
+                if attempt == 0 and refreshed_headers is not None:
                     active_headers = {**refreshed_headers, "Accept": diff_accept}
                     continue
             break
@@ -261,23 +263,50 @@ class GitHubPullRequestClient:
         page: int,
         headers: dict[str, str],
         installation_id: int | None = None,
+        header_slot: list[dict[str, str]] | None = None,
+        refresh_lock: asyncio.Lock | None = None,
     ) -> tuple[list[object], int | None, dict[str, str]]:
         url = f"{self._base_url}/repos/{slug}/pulls/{pull_number}/files?per_page=100&page={page}"
-        active_headers = headers
+        active_headers = header_slot[0] if header_slot is not None else headers
         for attempt in range(2):
             resp = await self._get_same_origin(url, slug=slug, headers=active_headers)
             if (
                 resp.status_code == 401
-                and installation_id is not None
                 and self._auth is not None
                 and "Authorization" in active_headers
             ):
-                await self._auth.invalidate_installation_token(installation_id)
-                if attempt == 0:
-                    active_headers, _ = await self._resolve_headers(
-                        slug=slug,
+                failed_auth = active_headers.get("Authorization")
+                refreshed_headers: dict[str, str] | None = None
+                if refresh_lock is not None and header_slot is not None:
+                    async with refresh_lock:
+                        latest_headers = header_slot[0]
+                        if (
+                            latest_headers.get("Authorization") != failed_auth
+                            and "Authorization" in latest_headers
+                        ):
+                            refreshed_headers = latest_headers
+                        else:
+                            refreshed_headers = await refresh_auth_headers_on_401(
+                                self._auth,
+                                installation_id=installation_id,
+                                repo_full_name=slug,
+                                failed_headers=active_headers,
+                                allow_refresh=(attempt == 0),
+                            )
+                            if refreshed_headers is not None:
+                                header_slot[0] = refreshed_headers
+                else:
+                    refreshed_headers = await refresh_auth_headers_on_401(
+                        self._auth,
                         installation_id=installation_id,
+                        repo_full_name=slug,
+                        failed_headers=active_headers,
+                        allow_refresh=(attempt == 0),
                     )
+                    if refreshed_headers is not None and header_slot is not None:
+                        header_slot[0] = refreshed_headers
+                if attempt == 0 and refreshed_headers is not None:
+                    active_headers = refreshed_headers
                     continue
             break
         raise_for_github_status(
@@ -324,13 +353,16 @@ class GitHubPullRequestClient:
         installation_id: int | None = None,
     ) -> list[PatchFileEntry]:
         entries: list[PatchFileEntry] = []
-        active_headers = headers
+        header_slot: list[dict[str, str]] = [headers]
+        refresh_lock = asyncio.Lock()
         first_items, known_last_page, active_headers = await self._fetch_files_page_items(
             slug=slug,
             pull_number=pull_number,
             page=1,
-            headers=active_headers,
+            headers=header_slot[0],
             installation_id=installation_id,
+            header_slot=header_slot,
+            refresh_lock=refresh_lock,
         )
         entries.extend(parse_github_files_page(first_items))
         if len(first_items) < 100 or known_last_page == 1:
@@ -351,8 +383,10 @@ class GitHubPullRequestClient:
                             slug=slug,
                             pull_number=pull_number,
                             page=page_num,
-                            headers=active_headers,
+                            headers=header_slot[0],
                             installation_id=installation_id,
+                            header_slot=header_slot,
+                            refresh_lock=refresh_lock,
                         )
                     )
                     for page_num in pages
@@ -381,8 +415,10 @@ class GitHubPullRequestClient:
                     slug=slug,
                     pull_number=pull_number,
                     page=page,
-                    headers=active_headers,
+                    headers=header_slot[0],
                     installation_id=installation_id,
+                    header_slot=header_slot,
+                    refresh_lock=refresh_lock,
                 )
                 entries.extend(parse_github_files_page(items))
                 if len(items) < 100:

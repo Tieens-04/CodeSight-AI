@@ -2024,3 +2024,104 @@ async def test_retriever_enforces_qdrant_timeout_and_cancels_sibling_tasks() -> 
             await slow_retriever.retrieve([pr_ctx], repo_full_name="acme/app")
     assert time.perf_counter() - started_sla < 1.0
     assert {"callers", "callees", "docs"} <= set(cancelled_tasks)
+
+
+@pytest.mark.asyncio
+async def test_audit02_04_blob_fetcher_401_without_installation_id_static_pat_and_concurrent() -> (
+    None
+):
+    """[A02-04] Blob fetcher refreshes repo-scoped App token on 401 and avoids static-PAT retry."""
+    blobs = {f"src/p{i}.py": f"val_{i} = {i}\n".encode() for i in range(6)}
+    shas = {path: _sha1_blob(content) for path, content in blobs.items()}
+    by_sha = {shas[path]: content for path, content in blobs.items()}
+
+    class _RepoScopedAuth(GitHubAuthProvider):
+        def __init__(self, *, rotate: bool) -> None:
+            super().__init__(Settings(_env_file=None, github_token=SecretStr("tok-init")))
+            self._version = 1
+            self._rotate = rotate
+            self.repo_invalidations: list[str] = []
+            self.auth_calls = 0
+
+        async def get_auth_headers(
+            self,
+            *,
+            installation_id: int | None = None,
+            repo_full_name: str | None = None,
+        ) -> dict[str, str]:
+            del installation_id, repo_full_name
+            self.auth_calls += 1
+            return {"Authorization": f"Bearer tok-{self._version}"}
+
+        async def invalidate_repo_installation_token(self, repo_full_name: str) -> None:
+            self.repo_invalidations.append(repo_full_name)
+            if self._rotate:
+                self._version += 1
+
+    # 1. installation_id=None + allow_public_fallback=True must refresh App token (never public)
+    seen_headers: list[tuple[str | None, str | None]] = []
+
+    def handler_private(request: httpx.Request) -> httpx.Response:
+        auth_hdr = request.headers.get("authorization")
+        ua_hdr = request.headers.get("user-agent")
+        seen_headers.append((auth_hdr, ua_hdr))
+        if auth_hdr == "Bearer tok-1":
+            return httpx.Response(401)
+        if auth_hdr != "Bearer tok-2":
+            return httpx.Response(404)
+        sha = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(200, json=_blob_json(by_sha[sha], sha=sha))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_private)) as client:
+        auth1 = _RepoScopedAuth(rotate=True)
+        fetcher1 = GitHubBlobFetcher(auth1, http_client=client, allow_public_fallback=True)
+        rep1 = await fetcher1.fetch_slices(
+            [BlobSliceRequest("acme/private", "src/p0.py", 1, 1, blob_sha=shas["src/p0.py"])],
+            installation_id=None,
+        )
+    assert rep1.slices[0].status == "ok"
+    assert auth1.repo_invalidations == ["acme/private"]
+    assert len(seen_headers) == 2
+    assert seen_headers[1][0] == "Bearer tok-2"
+    assert seen_headers[1][1] and seen_headers[1][1].startswith("codesight-ai/")
+
+    # 2. Static PAT (unchanged token) sends ONLY 1 request on 401 when allow_public_fallback=False
+    pat_calls = 0
+
+    def handler_static_pat(_request: httpx.Request) -> httpx.Response:
+        nonlocal pat_calls
+        pat_calls += 1
+        return httpx.Response(401)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_static_pat)) as client:
+        auth2 = _RepoScopedAuth(rotate=False)
+        fetcher2 = GitHubBlobFetcher(auth2, http_client=client, allow_public_fallback=False)
+        with pytest.raises(GitHubAuthError):
+            await fetcher2.fetch_slices(
+                [BlobSliceRequest("acme/private", "src/p0.py", 1, 1, blob_sha=shas["src/p0.py"])],
+                installation_id=None,
+            )
+    assert pat_calls == 1
+    assert auth2.repo_invalidations == ["acme/private"]
+
+    # 3. Six concurrent 401 responses with installation_id=None invalidate & refresh strictly ONCE
+    async def handler_concurrent(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.015)
+        if request.headers.get("authorization") == "Bearer tok-1":
+            return httpx.Response(401)
+        sha = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(200, json=_blob_json(by_sha[sha], sha=sha))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_concurrent)) as client:
+        auth3 = _RepoScopedAuth(rotate=True)
+        fetcher3 = GitHubBlobFetcher(auth3, http_client=client, allow_public_fallback=True)
+        rep3 = await fetcher3.fetch_slices(
+            [
+                BlobSliceRequest("acme/private", path, 1, 1, blob_sha=sha)
+                for path, sha in shas.items()
+            ],
+            installation_id=None,
+        )
+    assert all(s.status == "ok" for s in rep3.slices)
+    assert auth3.repo_invalidations == ["acme/private"]
+    assert auth3.auth_calls == 2

@@ -454,8 +454,10 @@ class _WorkerAsyncRuntime:
             task_holder.append(task)
 
             def _on_done(done_task: asyncio.Task[T]) -> None:
+                if result_future.done():
+                    return
                 if done_task.cancelled():
-                    result_future.cancel()
+                    result_future.set_exception(asyncio.CancelledError())
                     return
                 exc = done_task.exception()
                 if exc is not None:
@@ -1143,29 +1145,34 @@ async def run_pr_merged_webhook_task(
         parsed.delivery_id.strip() if parsed.delivery_id and parsed.delivery_id.strip() else None
     )
 
+    async def _mark_webhook_failed(sf: async_sessionmaker[AsyncSession]) -> None:
+        if not delivery_id:
+            return
+        try:
+            async with sf() as fail_session:
+                await fail_session.execute(
+                    sa.update(WebhookEvent)
+                    .where(
+                        WebhookEvent.delivery_id == delivery_id,
+                        WebhookEvent.status != "processed",
+                    )
+                    .values(status="failed")
+                )
+                await fail_session.commit()
+        except Exception:
+            logger.warning(
+                "pr_merged_mark_failed_error",
+                trace_id=trace_id,
+                delivery_id=delivery_id,
+            )
+
     if (
         active_settings.app_env == "production"
         and auth_provider is None
         and not has_github_credentials(active_settings)
     ):
-        if session_factory is not None and delivery_id:
-            try:
-                async with session_factory() as fail_session:
-                    await fail_session.execute(
-                        sa.update(WebhookEvent)
-                        .where(
-                            WebhookEvent.delivery_id == delivery_id,
-                            WebhookEvent.status != "processed",
-                        )
-                        .values(status="failed")
-                    )
-                    await fail_session.commit()
-            except Exception:
-                logger.warning(
-                    "pr_merged_mark_failed_error",
-                    trace_id=trace_id,
-                    delivery_id=delivery_id,
-                )
+        if session_factory is not None:
+            await _mark_webhook_failed(session_factory)
         raise GitHubAuthConfigError(
             "GitHub App credentials are required in production worker mode."
         )
@@ -1212,26 +1219,14 @@ async def run_pr_merged_webhook_task(
                 in_memory_sources=in_memory_sources,
                 head_in_memory_sources=head_in_memory_sources,
             )
+        except asyncio.CancelledError:
+            if is_final_attempt:
+                await _mark_webhook_failed(active_session_factory)
+            raise
         except Exception as exc:
             retryable, _ = classify_retryable_exception(exc)
-            if delivery_id and (is_final_attempt or not retryable):
-                try:
-                    async with active_session_factory() as fail_session:
-                        await fail_session.execute(
-                            sa.update(WebhookEvent)
-                            .where(
-                                WebhookEvent.delivery_id == delivery_id,
-                                WebhookEvent.status != "processed",
-                            )
-                            .values(status="failed")
-                        )
-                        await fail_session.commit()
-                except Exception:
-                    logger.warning(
-                        "pr_merged_mark_failed_error",
-                        trace_id=trace_id,
-                        delivery_id=delivery_id,
-                    )
+            if is_final_attempt or not retryable:
+                await _mark_webhook_failed(active_session_factory)
             raise
         return {
             "status": summary.status,

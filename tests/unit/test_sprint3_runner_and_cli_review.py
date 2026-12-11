@@ -2209,3 +2209,216 @@ async def test_audit02_10_persist_pr_review_omits_info_suggestion_and_syncs_line
     assert by_path["src/crit.py"].suggestion_code is None
     assert by_path["src/crit.py"].start_line == 30
     assert by_path["src/crit.py"].end_line == 32
+async def test_audit02_02_persist_and_sprint3_runner_do_not_downgrade_newer_completed_review(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[A02-02] Out-of-order audit records superseded SHA_1 without downgrading SHA_2."""
+    from codesight.agents.schemas import VerifiedFinding
+    from codesight.diff.smart_diff_parser import SmartDiffParser
+    from codesight.scoring.debt_scorer import TechnicalDebtScorer
+    from codesight.scoring.report_composer import SmartGateDecision
+    from codesight.worker.ai_review_pipeline import PRReviewExecutionResult
+    from codesight.worker.supersede_lock import pr_active_sha_key
+
+    repo_uuid = uuid.uuid4()
+    sha1 = "1" * 40
+    sha2 = "2" * 40
+    raw_diff = (
+        "diff --git a/src/auth.py b/src/auth.py\n"
+        f"index {'0' * 40}..{sha1} 100644\n"
+        "--- a/src/auth.py\n"
+        "+++ b/src/auth.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def auth(user_input):\n"
+        "-    return user_input\n"
+        "+    return os.system(user_input)\n"
+    )
+    parsed_diff = SmartDiffParser().parse_diff(raw_diff)
+
+    # 1. Direct persist_pr_review_result with is_superseded_fn returning (True, sha2)
+    direct_factory = _FakeSessionFactory(repo_uuid)
+    finding = VerifiedFinding(
+        candidate_id="b000-sec-000",
+        role="security_auditor",
+        file_path="src/auth.py",
+        start_line=2,
+        end_line=2,
+        severity="CRITICAL",
+        category="hardcoded_secret",
+        title="Command injection risk",
+        rationale="User input passed to shell.",
+        evidence="os.system called with user_input on L2",
+        confidence=0.95,
+    )
+    breakdown = TechnicalDebtScorer().score([finding])
+    gate = SmartGateDecision(
+        passed=False,
+        review_event="REQUEST_CHANGES",
+        check_conclusion="failure",
+        reasons=("critical finding",),
+        min_debt_score=70,
+        debt_score=breakdown.score,
+        critical_count=1,
+    )
+    fake_result = PRReviewExecutionResult(
+        parsed_diff=parsed_diff,
+        verified_findings=(finding,),
+        inline_drafts=(),
+        info_findings=(),
+        breakdown=breakdown,
+        gate=gate,
+        summary_markdown="Summary",
+        cache_hits=0,
+        cache_misses=1,
+        tokens_saved_pct=45.0,
+        latency_ms=12,
+        after_sources_by_file={},
+        llm_calls=1,
+        trace_id="t-direct-sup",
+    )
+
+    async def _superseded_true() -> tuple[bool, str | None]:
+        return True, sha2
+
+    await pipeline_mod.persist_pr_review_result(
+        direct_factory,  # type: ignore[arg-type]
+        repo_full_name="acme/app",
+        pr_number=33,
+        head_sha=sha1,
+        result=fake_result,
+        repo_id=str(repo_uuid),
+        review_status="completed",
+        is_superseded_fn=_superseded_true,
+    )
+    direct_sqls = [str(stmt) for stmt in direct_factory.session.executed]
+    assert not any("UPDATE pr_reviews" in sql for sql in direct_sqls)
+    added_reviews = [obj for obj in direct_factory.session.added if isinstance(obj, PRReview)]
+    added_findings = [obj for obj in direct_factory.session.added if isinstance(obj, ReviewFinding)]
+    assert len(added_reviews) == 1
+    assert added_reviews[0].status == "superseded"
+    assert len(added_findings) == 1
+
+    # 2. Sprint3PRReviewRunner race: SHA_2 commits completed before SHA_1 post-publish audit
+    reviews_by_sha: dict[str, PRReview] = {}
+    findings_rows: list[ReviewFinding] = []
+    review_updates: list[str] = []
+
+    class _RaceSession:
+        async def __aenter__(self) -> _RaceSession:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def execute(self, stmt: Any) -> _ScalarResult:
+            sql_text = str(stmt)
+            if "UPDATE pr_reviews" in sql_text:
+                review_updates.append(sql_text)
+                for row in reviews_by_sha.values():
+                    if row.status == "completed":
+                        row.status = "superseded"
+            return _ScalarResult([])
+
+        async def scalar(self, stmt: Any) -> Any:
+            sql_text = str(stmt)
+            if "webhook_events" in sql_text:
+                return "queued"
+            return repo_uuid
+
+        def add(self, obj: Any) -> None:
+            if isinstance(obj, PRReview):
+                if obj.id is None:
+                    obj.id = uuid.uuid4()
+                reviews_by_sha[obj.head_sha] = obj
+            elif isinstance(obj, ReviewFinding):
+                findings_rows.append(obj)
+
+        async def flush(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+    race_redis = _FakeAsyncRedis()
+    race_redis.store[pr_active_sha_key(str(repo_uuid), 33)] = (sha1, 3600)
+    settings = Settings(
+        _env_file=None,
+        github_token=SecretStr("ghp_test"),
+        gemini_api_key=SecretStr("fake-gemini"),
+    )
+
+    async def _fake_exec_ai(**_kwargs: Any) -> PRReviewExecutionResult:
+        return PRReviewExecutionResult(
+            parsed_diff=parsed_diff,
+            verified_findings=(finding,),
+            inline_drafts=(),
+            info_findings=(),
+            breakdown=breakdown,
+            gate=gate,
+            summary_markdown="Summary",
+            cache_hits=0,
+            cache_misses=1,
+            tokens_saved_pct=45.0,
+            latency_ms=12,
+            after_sources_by_file={
+                "src/auth.py": "def auth(user_input):\n    return os.system(user_input)\n"
+            },
+            llm_calls=1,
+            trace_id="t-race-sha1",
+        )
+
+    monkeypatch.setattr("codesight.worker.pr_review_runner.execute_ai_pr_review", _fake_exec_ai)
+
+    def _race_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith((".codesight.yaml", ".codesight.yml")):
+            return httpx.Response(404)
+        if path == "/repos/acme/app/check-runs" and request.method == "POST":
+            return httpx.Response(201, json={"id": 101, "status": "in_progress"})
+        if path == "/repos/acme/app/pulls/33" and request.method == "GET":
+            return httpx.Response(200, text=raw_diff)
+        if path == "/repos/acme/app/pulls/33/reviews" and request.method == "POST":
+            # SHA_2 arrives, finishes fast, and commits completed while SHA_1 is calling GitHub
+            race_redis.store[pr_active_sha_key(str(repo_uuid), 33)] = (sha2, 3600)
+            reviews_by_sha[sha2] = PRReview(
+                id=uuid.uuid4(),
+                repo_id=repo_uuid,
+                pr_number=33,
+                head_sha=sha2,
+                debt_score=0,
+                critical_count=0,
+                warning_count=0,
+                info_count=0,
+                latency_ms=5,
+                status="completed",
+            )
+            return httpx.Response(200, json={"id": 901, "state": "COMMENTED"})
+        if path == "/repos/acme/app/check-runs/101" and request.method == "PATCH":
+            return httpx.Response(200, json={"id": 101, "status": "completed"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_race_handler)) as client:
+        runner = Sprint3PRReviewRunner(
+            settings=settings,
+            http_client=client,
+            redis_client=race_redis,  # type: ignore[arg-type]
+            session_factory=lambda: _RaceSession(),  # type: ignore[arg-type]
+            llm_factory=_StubLLMFactory(settings, emit_critical=False),
+        )
+        res = await runner.execute(
+            {
+                "delivery_id": "deliv-race-sha1",
+                "repo_id": str(repo_uuid),
+                "repo_full_name": "acme/app",
+                "pr_number": 33,
+                "head_sha": sha1,
+                "base_sha": "main",
+                "default_branch": "main",
+            }
+        )
+
+    assert res["status"] == "completed"
+    assert reviews_by_sha[sha2].status == "completed"
+    assert reviews_by_sha[sha1].status == "superseded"
+    assert review_updates == []
+    assert len(findings_rows) == 1

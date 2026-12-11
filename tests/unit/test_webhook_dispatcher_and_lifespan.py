@@ -292,3 +292,104 @@ async def test_create_app_lifespan_wires_default_dispatcher_and_returns_503_with
             },
         )
     assert r_uninit.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_audit02_07_webhook_maps_db_connect_errors_to_503_with_trace_id() -> None:
+    """[A02-07] Closed port and asyncpg connect errors on POST /webhooks/github return 503."""
+    import socket
+
+    import asyncpg
+
+    from codesight.db.session import create_db_engine, create_session_factory
+
+    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe_sock.bind(("127.0.0.1", 0))
+    closed_port = int(probe_sock.getsockname()[1])
+    probe_sock.close()
+
+    closed_settings = Settings(
+        _env_file=None,
+        github_webhook_secret=SecretStr(TEST_WEBHOOK_SECRET),
+        postgres_host="127.0.0.1",
+        postgres_port=closed_port,
+    )
+    closed_engine = create_db_engine(closed_settings)
+    pr_raw = json.dumps(_pr_payload()).encode("utf-8")
+    ping_raw = json.dumps({"zen": "Keep it logically awesome."}).encode("utf-8")
+
+    try:
+        closed_app = create_app(
+            settings=closed_settings,
+            session_factory=create_session_factory(closed_engine),
+            webhook_dispatcher=_SpyDispatcher(),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=closed_app),
+            base_url="http://test",
+        ) as client:
+            r_pr = await client.post(
+                "/api/v1/webhooks/github",
+                content=pr_raw,
+                headers={
+                    "X-GitHub-Event": "pull_request",
+                    "X-GitHub-Delivery": "deliv-closed-pr",
+                    "X-Hub-Signature-256": _sign_body(pr_raw),
+                },
+            )
+            r_ping = await client.post(
+                "/api/v1/webhooks/github",
+                content=ping_raw,
+                headers={
+                    "X-GitHub-Event": "ping",
+                    "X-GitHub-Delivery": "deliv-closed-ping",
+                    "X-Hub-Signature-256": _sign_body(ping_raw),
+                },
+            )
+        assert r_pr.status_code == 503
+        assert r_pr.headers["x-trace-id"] == "deliv-closed-pr"
+        assert r_pr.json()["detail"] == "Database service temporarily unavailable."
+        assert r_ping.status_code == 503
+        assert r_ping.headers["x-trace-id"] == "deliv-closed-ping"
+    finally:
+        await closed_engine.dispose()
+
+    for exc_to_raise in (
+        asyncpg.InvalidPasswordError("password authentication failed"),
+        asyncpg.InterfaceError("connection is closed"),
+    ):
+
+        class _RaisingSession:
+            def __init__(self, err: BaseException) -> None:
+                self._err = err
+
+            async def __aenter__(self) -> _RaisingSession:
+                raise self._err
+
+            async def __aexit__(self, *_: object) -> None:
+                return None
+
+        err_app = create_app(
+            settings=Settings(
+                _env_file=None,
+                github_webhook_secret=SecretStr(TEST_WEBHOOK_SECRET),
+            ),
+            session_factory=lambda e=exc_to_raise: _RaisingSession(e),  # type: ignore[arg-type]
+            webhook_dispatcher=_SpyDispatcher(),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=err_app),
+            base_url="http://test",
+        ) as client:
+            r_err = await client.post(
+                "/api/v1/webhooks/github",
+                content=pr_raw,
+                headers={
+                    "X-GitHub-Event": "pull_request",
+                    "X-GitHub-Delivery": "deliv-asyncpg-503",
+                    "X-Hub-Signature-256": _sign_body(pr_raw),
+                },
+            )
+        assert r_err.status_code == 503
+        assert r_err.headers["x-trace-id"] == "deliv-asyncpg-503"
+        assert r_err.json()["detail"] == "Database service temporarily unavailable."

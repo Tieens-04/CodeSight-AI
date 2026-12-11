@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -709,6 +710,265 @@ class VerifyWorkflowCliTests(unittest.TestCase):
             ["docker-compose.yml", "tests/unit/new_test.py", "docs/new.md"],
         )
         self.assertEqual(deleted, ["src/codesight/old_mod.py"])
+
+    def test_check_security_baselines_enforces_per_service_docker_hardening_and_final_stage_user(
+        self,
+    ) -> None:
+        base_gitignore = (
+            ".ai-workflow/BOARD.md\n.ai-workflow/tasks/*\n"
+            ".ai-workflow/AUDIT_BOARD.md\n.ai-workflow/audit/runs/*\n"
+        )
+        base_env = (
+            "API_PORT=8082\nPOSTGRES_PORT=5433\nREDIS_PORT=6381\n"
+            "QDRANT_HTTP_PORT=6333\nQDRANT_GRPC_PORT=6334\n"
+        )
+        good_compose = "\n".join(
+            [
+                "services:",
+                "  codesight-postgres:",
+                "    image: postgres:16-alpine",
+                "    ports:",
+                '      - "127.0.0.1:5433:5432"',
+                "  codesight-api:",
+                "    build:",
+                "      context: .",
+                "    ports:",
+                '      - "127.0.0.1:${API_PORT:-8082}:8000"',
+                "    read_only: true",
+                "    security_opt:",
+                "      - no-new-privileges:true",
+                "    tmpfs:",
+                "      - /tmp:size=128m,mode=1777",
+                "  codesight-worker:",
+                "    build:",
+                "      context: .",
+                "    read_only: true",
+                "    security_opt:",
+                "      - no-new-privileges:true",
+                "    tmpfs:",
+                "      - /tmp:size=128m,mode=1777",
+            ]
+        )
+        good_dockerfile = "\n".join(
+            [
+                "FROM python:3.12-slim AS builder",
+                "RUN echo build",
+                "FROM python:3.12-slim AS runtime",
+                "USER codesight",
+                'CMD ["uvicorn"]',
+            ]
+        )
+
+        def run_case(compose_txt: str, dockerfile_txt: str) -> Any:
+            with tempfile.TemporaryDirectory(prefix="ca-docker-hardening-") as tmp:
+                root = Path(tmp)
+                (root / ".gitignore").write_text(base_gitignore, encoding="utf-8")
+                (root / ".env.example").write_text(base_env, encoding="utf-8")
+                (root / "docker-compose.yml").write_text(compose_txt, encoding="utf-8")
+                (root / "Dockerfile").write_text(dockerfile_txt, encoding="utf-8")
+                return verify.check_security_baselines(
+                    root,
+                    tracked_files=[".gitignore", ".env.example", "docker-compose.yml", "Dockerfile"],
+                )
+
+        ok_res = run_case(good_compose, good_dockerfile)
+        self.assertTrue(ok_res.ok, f"Expected multi-service + multi-stage case to pass: {ok_res.issues}")
+
+        missing_worker_hardening = "\n".join(
+            [
+                "services:",
+                "  codesight-postgres:",
+                "    image: postgres:16-alpine",
+                "    ports:",
+                '      - "127.0.0.1:5433:5432"',
+                "  codesight-api:",
+                "    build: .",
+                "    ports:",
+                '      - "127.0.0.1:${API_PORT:-8082}:8000"',
+                "    read_only: true",
+                "    security_opt:",
+                "      - no-new-privileges:true",
+                "    tmpfs:",
+                "      - /tmp:size=128m,mode=1777",
+                "  codesight-worker:",
+                "    build: .",
+                "    security_opt:",
+                "      - no-new-privileges:true",
+            ]
+        )
+        worker_res = run_case(missing_worker_hardening, good_dockerfile)
+        self.assertFalse(worker_res.ok)
+        worker_issues = "\n".join(worker_res.issues)
+        self.assertIn("codesight-worker", worker_issues)
+        self.assertIn("read_only", worker_issues)
+        self.assertIn("/tmp", worker_issues)
+
+        public_port_compose = good_compose.replace(
+            '"127.0.0.1:${API_PORT:-8082}:8000"',
+            '"${API_PORT:-8082}:8000"',
+        )
+        port_res = run_case(public_port_compose, good_dockerfile)
+        self.assertFalse(port_res.ok)
+        self.assertIn("127.0.0.1:", "\n".join(port_res.issues))
+
+        builder_user_only_dockerfile = "\n".join(
+            [
+                "FROM python:3.12-slim AS builder",
+                "USER codesight",
+                "FROM python:3.12-slim AS runtime",
+                'CMD ["uvicorn"]',
+            ]
+        )
+        no_final_user_res = run_case(good_compose, builder_user_only_dockerfile)
+        self.assertFalse(no_final_user_res.ok)
+        self.assertIn("USER", "\n".join(no_final_user_res.issues))
+
+        for bad_user in ("USER root", "USER root:root", "USER 0:0"):
+            reverted_root_dockerfile = "\n".join(
+                [
+                    "FROM python:3.12-slim AS builder",
+                    "USER codesight",
+                    "FROM python:3.12-slim AS runtime",
+                    "USER codesight",
+                    bad_user,
+                ]
+            )
+            root_res = run_case(good_compose, reverted_root_dockerfile)
+            self.assertFalse(root_res.ok, f"Expected {bad_user} in final stage to fail")
+            self.assertIn("USER", "\n".join(root_res.issues))
+
+    def test_gate4_5_parity_and_core_package_coverage_enforcement(self) -> None:
+        cov_json = Path("/tmp/cov.json")
+        gate4_cov, gate5_cov = verify.build_pytest_gate_commands(
+            "uv",
+            skip_integration=True,
+            integration_targets=None,
+            cov_json_path=cov_json,
+        )
+        self.assertEqual(
+            gate4_cov,
+            [
+                "uv",
+                "run",
+                "pytest",
+                "-m",
+                "not integration and not live",
+                "--cov=src",
+                "--cov-fail-under=80",
+                f"--cov-report=json:{cov_json}",
+            ],
+        )
+        self.assertIsNone(gate5_cov)
+
+        gate5_pass = verify.resolve_implicit_integration_gate(
+            gate4_marker="not live",
+            gate4_passed=True,
+            needs_integration=True,
+            skip_integration=False,
+        )
+        self.assertEqual(gate5_pass.status, "PASS")
+        self.assertIn('Covered by Gate 4 (-m "not live")', gate5_pass.detail)
+
+        gate5_fail = verify.resolve_implicit_integration_gate(
+            gate4_marker="not live",
+            gate4_passed=False,
+            needs_integration=True,
+            skip_integration=False,
+        )
+        self.assertEqual(gate5_fail.status, "FAIL")
+
+        gate5_skipped = verify.resolve_implicit_integration_gate(
+            gate4_marker="not integration and not live",
+            gate4_passed=True,
+            needs_integration=True,
+            skip_integration=True,
+        )
+        self.assertEqual(gate5_skipped.status, "SKIPPED")
+
+        gate5_na = verify.resolve_implicit_integration_gate(
+            gate4_marker="not integration and not live",
+            gate4_passed=True,
+            needs_integration=False,
+            skip_integration=True,
+        )
+        self.assertEqual(gate5_na.status, "N/A")
+
+        with tempfile.TemporaryDirectory(prefix="ca-verify-core-cov-") as tmp:
+            root = Path(tmp)
+            missing_ok, missing_detail, missing_errs = verify.check_core_package_coverage(
+                root / "does_not_exist.json"
+            )
+            self.assertFalse(missing_ok)
+            self.assertIn("missing", missing_detail.lower())
+            self.assertTrue(missing_errs)
+
+            pass_payload = {
+                "files": {
+                    "src\\codesight\\diff\\parser.py": {
+                        "summary": {
+                            "covered_lines": 80,
+                            "num_statements": 90,
+                            "covered_branches": 10,
+                            "num_branches": 10,
+                        }
+                    },
+                    "src/codesight/ast_engine/registry.py": {
+                        "summary": {
+                            "covered_lines": 40,
+                            "num_statements": 45,
+                            "covered_branches": 5,
+                            "num_branches": 5,
+                        }
+                    },
+                    "src/codesight/rag/retriever.py": {
+                        "summary": {
+                            "covered_lines": 40,
+                            "num_statements": 45,
+                            "covered_branches": 5,
+                            "num_branches": 5,
+                        }
+                    },
+                    "src/codesight/scoring/debt_scorer.py": {
+                        "summary": {
+                            "covered_lines": 40,
+                            "num_statements": 45,
+                            "covered_branches": 5,
+                            "num_branches": 5,
+                        }
+                    },
+                }
+            }
+            pass_path = root / "cov_pass.json"
+            pass_path.write_text(json.dumps(pass_payload), encoding="utf-8")
+            ok, detail, errs = verify.check_core_package_coverage(pass_path)
+            self.assertTrue(ok, f"Expected pass, got {detail} / {errs}")
+            self.assertEqual(errs, [])
+            self.assertIn("diff", detail)
+            self.assertIn("ast_engine", detail)
+            self.assertIn("rag", detail)
+            self.assertIn("scoring", detail)
+
+            low_payload = json.loads(json.dumps(pass_payload))
+            low_payload["files"]["src/codesight/rag/retriever.py"]["summary"] = {
+                "covered_lines": 60,
+                "num_statements": 80,
+                "covered_branches": 10,
+                "num_branches": 20,
+            }
+            low_path = root / "cov_low.json"
+            low_path.write_text(json.dumps(low_payload), encoding="utf-8")
+            low_ok, low_detail, low_errs = verify.check_core_package_coverage(low_path)
+            self.assertFalse(low_ok)
+            self.assertIn("src/codesight/rag", "\n".join(low_errs))
+            self.assertIn("70.0%", low_detail)
+
+            missing_pkg_payload = json.loads(json.dumps(pass_payload))
+            del missing_pkg_payload["files"]["src/codesight/scoring/debt_scorer.py"]
+            missing_pkg_path = root / "cov_missing_pkg.json"
+            missing_pkg_path.write_text(json.dumps(missing_pkg_payload), encoding="utf-8")
+            mp_ok, _, mp_errs = verify.check_core_package_coverage(missing_pkg_path)
+            self.assertFalse(mp_ok)
+            self.assertIn("src/codesight/scoring", "\n".join(mp_errs))
 
 
 if __name__ == "__main__":

@@ -230,3 +230,37 @@ def test_parse_retry_after_clamps_delta_http_date_and_ratelimit_reset() -> None:
     err = RateLimitTaskError("429 hit", retry_after_seconds=8.5)
     assert isinstance(err, RetryableTaskError)
     assert err.retry_after_seconds == 8.5
+
+
+def test_audit02_09_resolve_safe_subpath_blocks_ntfs_ads_control_trailing_and_reserved_names(
+    tmp_path: Path,
+) -> None:
+    """[A02-09] Reject NTFS ADS, control chars, trailing dot/space, and Windows device names."""
+    with ephemeral_workspace(base_dir=tmp_path) as ws:
+        rejected_paths = (
+            ":stream",
+            "foo.txt:stream",
+            "sub/..:x",
+            "NUL",
+            "CON.txt",
+            "sub/com1.py",
+            "sub/Lpt9.tar.gz",
+            "foo.",
+            "bar ",
+            "sub/bar /x.py",
+            "a\x07b",
+            "a\x1fb",
+            "C:relative.py",
+        )
+        for bad in rejected_paths:
+            with pytest.raises(ValueError):
+                resolve_safe_subpath(ws, bad)
+
+        for ok in (
+            "src/app.py",
+            ".github/workflows/ci.yml",
+            ".env.example",
+            "a\\b/c.ts",
+        ):
+            resolved = resolve_safe_subpath(ws, ok)
+            assert resolved.is_relative_to(ws.resolve())

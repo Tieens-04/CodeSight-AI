@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from codesight.core.config import Settings, get_settings
+from codesight.core.errors import DatabaseUnavailableError
 from codesight.db.models import Repository, WebhookEvent
 from codesight.db.repositories import upsert_repository
 from codesight.vcs.github_auth import GitHubAuthConfigError, validate_repo_full_name
@@ -685,20 +686,82 @@ async def receive_github_webhook(
     session_factory = _get_session_factory(request)
 
     if isinstance(classified, _IgnoredWebhook):
+        try:
+            async with session_factory() as session:
+                insert_stmt = (
+                    pg_insert(WebhookEvent)
+                    .values(
+                        delivery_id=delivery_id,
+                        event_type=event_type,
+                        action=classified.action,
+                        status="ignored",
+                    )
+                    .on_conflict_do_nothing(index_elements=[WebhookEvent.delivery_id])
+                    .returning(WebhookEvent.delivery_id)
+                )
+                inserted_delivery_id = (await session.execute(insert_stmt)).scalar_one_or_none()
+                if inserted_delivery_id is None:
+                    await session.rollback()
+                    response.status_code = status.HTTP_200_OK
+                    logger.info(
+                        "webhook_duplicate_ignored",
+                        delivery_id=delivery_id,
+                        github_event=event_type,
+                    )
+                    return WebhookAckResponse(
+                        status="duplicate",
+                        delivery_id=delivery_id,
+                        event=event_type,
+                    )
+
+                await session.commit()
+                response.status_code = status.HTTP_200_OK
+                logger.info(
+                    "webhook_event_ignored",
+                    delivery_id=delivery_id,
+                    github_event=event_type,
+                    action=classified.action,
+                )
+                return WebhookAckResponse(
+                    status=classified.ack_status,
+                    delivery_id=delivery_id,
+                    event=event_type,
+                )
+        except (ConnectionError, TimeoutError, OSError) as exc:
+            raise DatabaseUnavailableError("PostgreSQL connection failed.") from exc
+
+    # Phase 1: Claim delivery ('received', reclaim 'failed' or stale 'received') + commit Repo
+    stale_cutoff = func.now() - timedelta(seconds=STALE_RECEIVED_SECONDS)
+    try:
         async with session_factory() as session:
-            insert_stmt = (
+            claim_stmt = (
                 pg_insert(WebhookEvent)
                 .values(
                     delivery_id=delivery_id,
                     event_type=event_type,
                     action=classified.action,
-                    status="ignored",
+                    status="received",
                 )
-                .on_conflict_do_nothing(index_elements=[WebhookEvent.delivery_id])
+                .on_conflict_do_update(
+                    index_elements=[WebhookEvent.delivery_id],
+                    set_={
+                        "status": "received",
+                        "event_type": event_type,
+                        "action": classified.action,
+                        "received_at": func.now(),
+                    },
+                    where=or_(
+                        WebhookEvent.status == "failed",
+                        and_(
+                            WebhookEvent.status == "received",
+                            WebhookEvent.received_at < stale_cutoff,
+                        ),
+                    ),
+                )
                 .returning(WebhookEvent.delivery_id)
             )
-            inserted_delivery_id = (await session.execute(insert_stmt)).scalar_one_or_none()
-            if inserted_delivery_id is None:
+            claimed_id = (await session.execute(claim_stmt)).scalar_one_or_none()
+            if claimed_id is None:
                 await session.rollback()
                 response.status_code = status.HTTP_200_OK
                 logger.info(
@@ -712,77 +775,21 @@ async def receive_github_webhook(
                     event=event_type,
                 )
 
+            repo = await _upsert_repository(
+                session,
+                github_repo_id=classified.github_repo_id,
+                full_name=classified.repo_full_name,
+                default_branch=classified.default_branch,
+                installation_id=classified.installation_id,
+            )
+            repo_id_str = str(repo.id)
+            repo_gh_id = repo.github_repo_id
+            repo_full_name = repo.full_name
+            repo_default_branch = repo.default_branch
+            repo_inst_id = repo.installation_id
             await session.commit()
-            response.status_code = status.HTTP_200_OK
-            logger.info(
-                "webhook_event_ignored",
-                delivery_id=delivery_id,
-                github_event=event_type,
-                action=classified.action,
-            )
-            return WebhookAckResponse(
-                status=classified.ack_status,
-                delivery_id=delivery_id,
-                event=event_type,
-            )
-
-    # Phase 1: Claim delivery ('received', reclaim 'failed' or stale 'received') + commit Repo
-    stale_cutoff = func.now() - timedelta(seconds=STALE_RECEIVED_SECONDS)
-    async with session_factory() as session:
-        claim_stmt = (
-            pg_insert(WebhookEvent)
-            .values(
-                delivery_id=delivery_id,
-                event_type=event_type,
-                action=classified.action,
-                status="received",
-            )
-            .on_conflict_do_update(
-                index_elements=[WebhookEvent.delivery_id],
-                set_={
-                    "status": "received",
-                    "event_type": event_type,
-                    "action": classified.action,
-                    "received_at": func.now(),
-                },
-                where=or_(
-                    WebhookEvent.status == "failed",
-                    and_(
-                        WebhookEvent.status == "received",
-                        WebhookEvent.received_at < stale_cutoff,
-                    ),
-                ),
-            )
-            .returning(WebhookEvent.delivery_id)
-        )
-        claimed_id = (await session.execute(claim_stmt)).scalar_one_or_none()
-        if claimed_id is None:
-            await session.rollback()
-            response.status_code = status.HTTP_200_OK
-            logger.info(
-                "webhook_duplicate_ignored",
-                delivery_id=delivery_id,
-                github_event=event_type,
-            )
-            return WebhookAckResponse(
-                status="duplicate",
-                delivery_id=delivery_id,
-                event=event_type,
-            )
-
-        repo = await _upsert_repository(
-            session,
-            github_repo_id=classified.github_repo_id,
-            full_name=classified.repo_full_name,
-            default_branch=classified.default_branch,
-            installation_id=classified.installation_id,
-        )
-        repo_id_str = str(repo.id)
-        repo_gh_id = repo.github_repo_id
-        repo_full_name = repo.full_name
-        repo_default_branch = repo.default_branch
-        repo_inst_id = repo.installation_id
-        await session.commit()
+    except (ConnectionError, TimeoutError, OSError) as exc:
+        raise DatabaseUnavailableError("PostgreSQL connection failed.") from exc
 
     # Phase 2: Dispatch to Celery outside the DB transaction so workers see committed state
     dispatcher = _get_dispatcher(request)

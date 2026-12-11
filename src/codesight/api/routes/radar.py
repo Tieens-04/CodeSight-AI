@@ -19,6 +19,7 @@ from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from codesight.core.config import Settings, get_settings
+from codesight.core.errors import DatabaseUnavailableError
 from codesight.core.observability import build_langfuse_trace_url
 from codesight.db.models import PRReview, Repository, ReviewFinding
 
@@ -219,155 +220,55 @@ async def _query_radar_metrics(
         completed_filters.append(PRReview.created_at >= cutoff)
         acceptance_filters.append(PRReview.created_at >= cutoff)
 
-    async with session_factory() as session:
-        repo_rows = (
-            (await session.execute(sa.select(Repository.full_name).order_by(Repository.full_name)))
-            .scalars()
-            .all()
-        )
-        available_repos = list(repo_rows)
-
-        kpi_row = (
-            await session.execute(
-                sa.select(
-                    sa.func.count(PRReview.id),
-                    sa.func.avg(PRReview.debt_score),
-                    sa.func.avg(PRReview.latency_ms),
-                    sa.func.avg(PRReview.tokens_saved_pct),
+    try:
+        async with session_factory() as session:
+            repo_rows = (
+                (
+                    await session.execute(
+                        sa.select(Repository.full_name).order_by(Repository.full_name)
+                    )
                 )
-                .select_from(PRReview)
-                .join(Repository, PRReview.repo_id == Repository.id)
-                .where(*completed_filters)
+                .scalars()
+                .all()
             )
-        ).one()
+            available_repos = list(repo_rows)
 
-        deduped_acceptance = (
-            sa.select(
-                Repository.full_name.label("repo_full_name"),
-                ReviewFinding.file_path.label("file_path"),
-                sa.func.bool_or(ReviewFinding.accepted_on_merge).label("accepted"),
-            )
-            .select_from(ReviewFinding)
-            .join(PRReview, ReviewFinding.pr_review_id == PRReview.id)
-            .join(Repository, PRReview.repo_id == Repository.id)
-            .where(*acceptance_filters)
-            .group_by(
-                PRReview.repo_id,
-                Repository.full_name,
-                PRReview.pr_number,
-                ReviewFinding.file_path,
-                sa.func.md5(ReviewFinding.suggestion_code),
-            )
-        ).subquery()
-
-        acc_row = (
-            await session.execute(
-                sa.select(
-                    sa.func.count(),
-                    sa.func.coalesce(
-                        sa.func.sum(sa.case((deduped_acceptance.c.accepted.is_(True), 1), else_=0)),
-                        0,
-                    ),
-                ).select_from(deduped_acceptance)
-            )
-        ).one()
-
-        review_rows = (
-            await session.execute(
-                sa.select(
-                    PRReview.id,
-                    Repository.full_name,
-                    PRReview.pr_number,
-                    PRReview.head_sha,
-                    PRReview.debt_score,
-                    PRReview.critical_count,
-                    PRReview.warning_count,
-                    PRReview.info_count,
-                    PRReview.tokens_saved_pct,
-                    PRReview.latency_ms,
-                    PRReview.trace_id,
-                    PRReview.created_at,
+            kpi_row = (
+                await session.execute(
+                    sa.select(
+                        sa.func.count(PRReview.id),
+                        sa.func.avg(PRReview.debt_score),
+                        sa.func.avg(PRReview.latency_ms),
+                        sa.func.avg(PRReview.tokens_saved_pct),
+                    )
+                    .select_from(PRReview)
+                    .join(Repository, PRReview.repo_id == Repository.id)
+                    .where(*completed_filters)
                 )
-                .select_from(PRReview)
-                .join(Repository, PRReview.repo_id == Repository.id)
-                .where(*completed_filters)
-                .order_by(PRReview.created_at.desc())
-                .limit(50)
-            )
-        ).all()
+            ).one()
 
-        hotspot_agg_rows = (
-            await session.execute(
+            deduped_acceptance = (
                 sa.select(
                     Repository.full_name.label("repo_full_name"),
-                    ReviewFinding.file_path,
-                    sa.func.count(ReviewFinding.id).label("finding_count"),
-                    sa.func.coalesce(
-                        sa.func.sum(sa.case((ReviewFinding.severity == "CRITICAL", 1), else_=0)),
-                        0,
-                    ).label("critical_count"),
-                    sa.func.coalesce(
-                        sa.func.sum(sa.case((ReviewFinding.severity == "WARNING", 1), else_=0)),
-                        0,
-                    ).label("warning_count"),
-                    sa.func.coalesce(
-                        sa.func.sum(sa.case((ReviewFinding.severity == "INFO", 1), else_=0)),
-                        0,
-                    ).label("info_count"),
+                    ReviewFinding.file_path.label("file_path"),
+                    sa.func.bool_or(ReviewFinding.accepted_on_merge).label("accepted"),
                 )
                 .select_from(ReviewFinding)
                 .join(PRReview, ReviewFinding.pr_review_id == PRReview.id)
                 .join(Repository, PRReview.repo_id == Repository.id)
-                .where(*completed_filters)
-                .group_by(Repository.full_name, ReviewFinding.file_path)
-                .order_by(
-                    sa.desc("finding_count"),
-                    sa.desc("critical_count"),
-                    Repository.full_name.asc(),
-                    ReviewFinding.file_path.asc(),
+                .where(*acceptance_filters)
+                .group_by(
+                    PRReview.repo_id,
+                    Repository.full_name,
+                    PRReview.pr_number,
+                    ReviewFinding.file_path,
+                    sa.func.md5(ReviewFinding.suggestion_code),
                 )
-                .limit(5)
-            )
-        ).all()
+            ).subquery()
 
-        latest_links_by_key: dict[tuple[str, str], tuple[str, str | None]] = {}
-        hotspot_acc_by_key: dict[tuple[str, str], tuple[int, int]] = {}
-        top_keys = [(str(row.repo_full_name), str(row.file_path)) for row in hotspot_agg_rows]
-        if top_keys:
-            latest_rows = (
+            acc_row = (
                 await session.execute(
                     sa.select(
-                        Repository.full_name,
-                        ReviewFinding.file_path,
-                        PRReview.pr_number,
-                        PRReview.trace_id,
-                    )
-                    .ext(distinct_on(Repository.full_name, ReviewFinding.file_path))
-                    .select_from(ReviewFinding)
-                    .join(PRReview, ReviewFinding.pr_review_id == PRReview.id)
-                    .join(Repository, PRReview.repo_id == Repository.id)
-                    .where(
-                        *completed_filters,
-                        sa.tuple_(Repository.full_name, ReviewFinding.file_path).in_(top_keys),
-                    )
-                    .order_by(
-                        Repository.full_name.asc(),
-                        ReviewFinding.file_path.asc(),
-                        PRReview.created_at.desc(),
-                    )
-                )
-            ).all()
-            for r_name, f_path, pr_num, tr_id in latest_rows:
-                latest_links_by_key[(str(r_name), str(f_path))] = (
-                    _build_pr_url(str(r_name), int(pr_num)),
-                    build_langfuse_trace_url(tr_id, settings),
-                )
-
-            hotspot_acc_rows = (
-                await session.execute(
-                    sa.select(
-                        deduped_acceptance.c.repo_full_name,
-                        deduped_acceptance.c.file_path,
                         sa.func.count(),
                         sa.func.coalesce(
                             sa.func.sum(
@@ -375,25 +276,136 @@ async def _query_radar_metrics(
                             ),
                             0,
                         ),
+                    ).select_from(deduped_acceptance)
+                )
+            ).one()
+
+            review_rows = (
+                await session.execute(
+                    sa.select(
+                        PRReview.id,
+                        Repository.full_name,
+                        PRReview.pr_number,
+                        PRReview.head_sha,
+                        PRReview.debt_score,
+                        PRReview.critical_count,
+                        PRReview.warning_count,
+                        PRReview.info_count,
+                        PRReview.tokens_saved_pct,
+                        PRReview.latency_ms,
+                        PRReview.trace_id,
+                        PRReview.created_at,
                     )
-                    .select_from(deduped_acceptance)
-                    .where(
-                        sa.tuple_(
-                            deduped_acceptance.c.repo_full_name,
-                            deduped_acceptance.c.file_path,
-                        ).in_(top_keys)
-                    )
-                    .group_by(
-                        deduped_acceptance.c.repo_full_name,
-                        deduped_acceptance.c.file_path,
-                    )
+                    .select_from(PRReview)
+                    .join(Repository, PRReview.repo_id == Repository.id)
+                    .where(*completed_filters)
+                    .order_by(PRReview.created_at.desc())
+                    .limit(50)
                 )
             ).all()
-            for r_name, f_path, eval_cnt, acc_cnt in hotspot_acc_rows:
-                hotspot_acc_by_key[(str(r_name), str(f_path))] = (
-                    int(acc_cnt or 0),
-                    int(eval_cnt or 0),
+
+            hotspot_agg_rows = (
+                await session.execute(
+                    sa.select(
+                        Repository.full_name.label("repo_full_name"),
+                        ReviewFinding.file_path,
+                        sa.func.count(ReviewFinding.id).label("finding_count"),
+                        sa.func.coalesce(
+                            sa.func.sum(
+                                sa.case((ReviewFinding.severity == "CRITICAL", 1), else_=0)
+                            ),
+                            0,
+                        ).label("critical_count"),
+                        sa.func.coalesce(
+                            sa.func.sum(sa.case((ReviewFinding.severity == "WARNING", 1), else_=0)),
+                            0,
+                        ).label("warning_count"),
+                        sa.func.coalesce(
+                            sa.func.sum(sa.case((ReviewFinding.severity == "INFO", 1), else_=0)),
+                            0,
+                        ).label("info_count"),
+                    )
+                    .select_from(ReviewFinding)
+                    .join(PRReview, ReviewFinding.pr_review_id == PRReview.id)
+                    .join(Repository, PRReview.repo_id == Repository.id)
+                    .where(*completed_filters)
+                    .group_by(Repository.full_name, ReviewFinding.file_path)
+                    .order_by(
+                        sa.desc("finding_count"),
+                        sa.desc("critical_count"),
+                        Repository.full_name.asc(),
+                        ReviewFinding.file_path.asc(),
+                    )
+                    .limit(5)
                 )
+            ).all()
+
+            latest_links_by_key: dict[tuple[str, str], tuple[str, str | None]] = {}
+            hotspot_acc_by_key: dict[tuple[str, str], tuple[int, int]] = {}
+            top_keys = [(str(row.repo_full_name), str(row.file_path)) for row in hotspot_agg_rows]
+            if top_keys:
+                latest_rows = (
+                    await session.execute(
+                        sa.select(
+                            Repository.full_name,
+                            ReviewFinding.file_path,
+                            PRReview.pr_number,
+                            PRReview.trace_id,
+                        )
+                        .ext(distinct_on(Repository.full_name, ReviewFinding.file_path))
+                        .select_from(ReviewFinding)
+                        .join(PRReview, ReviewFinding.pr_review_id == PRReview.id)
+                        .join(Repository, PRReview.repo_id == Repository.id)
+                        .where(
+                            *completed_filters,
+                            sa.tuple_(Repository.full_name, ReviewFinding.file_path).in_(top_keys),
+                        )
+                        .order_by(
+                            Repository.full_name.asc(),
+                            ReviewFinding.file_path.asc(),
+                            PRReview.created_at.desc(),
+                        )
+                    )
+                ).all()
+                for r_name, f_path, pr_num, tr_id in latest_rows:
+                    latest_links_by_key[(str(r_name), str(f_path))] = (
+                        _build_pr_url(str(r_name), int(pr_num)),
+                        build_langfuse_trace_url(tr_id, settings),
+                    )
+
+                hotspot_acc_rows = (
+                    await session.execute(
+                        sa.select(
+                            deduped_acceptance.c.repo_full_name,
+                            deduped_acceptance.c.file_path,
+                            sa.func.count(),
+                            sa.func.coalesce(
+                                sa.func.sum(
+                                    sa.case((deduped_acceptance.c.accepted.is_(True), 1), else_=0)
+                                ),
+                                0,
+                            ),
+                        )
+                        .select_from(deduped_acceptance)
+                        .where(
+                            sa.tuple_(
+                                deduped_acceptance.c.repo_full_name,
+                                deduped_acceptance.c.file_path,
+                            ).in_(top_keys)
+                        )
+                        .group_by(
+                            deduped_acceptance.c.repo_full_name,
+                            deduped_acceptance.c.file_path,
+                        )
+                    )
+                ).all()
+                for r_name, f_path, eval_cnt, acc_cnt in hotspot_acc_rows:
+                    hotspot_acc_by_key[(str(r_name), str(f_path))] = (
+                        int(acc_cnt or 0),
+                        int(eval_cnt or 0),
+                    )
+    except (ConnectionError, TimeoutError, OSError) as exc:
+        raise DatabaseUnavailableError("PostgreSQL connection failed.") from exc
 
     total_reviews = int(kpi_row[0] or 0)
     evaluated_suggestions = int(acc_row[0] or 0)

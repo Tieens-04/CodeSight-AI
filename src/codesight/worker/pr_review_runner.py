@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -44,11 +44,11 @@ from codesight.vcs.github_publisher import (
 )
 from codesight.worker.ai_review_pipeline import (
     PRReviewExecutionResult,
-    acquire_pr_review_xact_lock,
     build_webhook_status_update_stmt,
     execute_ai_pr_review,
     parse_uuid,
     persist_pr_review_result,
+    resolve_post_publish_review_status,
 )
 from codesight.worker.lifecycle import (
     PRReviewLifecycleContext,
@@ -647,6 +647,22 @@ class _BasePRReviewRunner:
                     clear_trace_context()
 
 
+def _make_superseded_checker(
+    supersede_lock: AsyncSupersedeLock | None,
+    *,
+    repo_id: str,
+    pr_number: int,
+    head_sha: str,
+) -> Callable[[], Awaitable[tuple[bool, str | None]]] | None:
+    if supersede_lock is None:
+        return None
+
+    async def _check() -> tuple[bool, str | None]:
+        return await supersede_lock.check_superseded(repo_id, pr_number, head_sha)
+
+    return _check
+
+
 class Week1PRReviewRunner(_BasePRReviewRunner):
     """Coordinates GitHub Checks, RAM diff filtering, Zero-422 publishing, and DB audit."""
 
@@ -663,6 +679,7 @@ class Week1PRReviewRunner(_BasePRReviewRunner):
         tokens_saved_pct: float | None,
         latency_ms: int,
         trace_id: str,
+        is_superseded_fn: Callable[[], Awaitable[tuple[bool, str | None]]] | None = None,
     ) -> None:
         if self._session_factory is None:
             return
@@ -679,21 +696,13 @@ class Week1PRReviewRunner(_BasePRReviewRunner):
                         sa.select(Repository.id).where(Repository.id == repo_uuid)
                     )
                     if repo_exists is not None:
-                        if review_status == "completed":
-                            await acquire_pr_review_xact_lock(
-                                session,
-                                repo_id=repo_uuid,
-                                pr_number=pr_number,
-                            )
-                            await session.execute(
-                                sa.update(PRReview)
-                                .where(
-                                    PRReview.repo_id == repo_uuid,
-                                    PRReview.pr_number == pr_number,
-                                    PRReview.status == "completed",
-                                )
-                                .values(status="superseded")
-                            )
+                        effective_review_status = await resolve_post_publish_review_status(
+                            session,
+                            repo_id=repo_uuid,
+                            pr_number=pr_number,
+                            review_status=review_status,
+                            is_superseded_fn=is_superseded_fn,
+                        )
                         session.add(
                             PRReview(
                                 repo_id=repo_uuid,
@@ -705,7 +714,7 @@ class Week1PRReviewRunner(_BasePRReviewRunner):
                                 info_count=info_count,
                                 tokens_saved_pct=tokens_saved_pct,
                                 latency_ms=max(0, latency_ms),
-                                status=review_status,
+                                status=effective_review_status,
                                 trace_id=trace_id[:128] if trace_id else None,
                             )
                         )
@@ -865,6 +874,12 @@ class Week1PRReviewRunner(_BasePRReviewRunner):
                 tokens_saved_pct=fetched_diff.parsed_diff.metrics.tokens_saved_pct,
                 latency_ms=latency_ms,
                 trace_id=ctx.trace_id,
+                is_superseded_fn=_make_superseded_checker(
+                    ctx.supersede_lock,
+                    repo_id=repo_id,
+                    pr_number=pr_number,
+                    head_sha=head_sha,
+                ),
             )
             state.audit_recorded = True
             logger.info(
@@ -962,6 +977,7 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
         tokens_saved_pct: float | None,
         latency_ms: int,
         trace_id: str,
+        is_superseded_fn: Callable[[], Awaitable[tuple[bool, str | None]]] | None = None,
     ) -> None:
         if self._session_factory is None:
             return
@@ -981,6 +997,7 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
                 tokens_saved_pct=tokens_saved_pct,
                 latency_ms=latency_ms,
                 trace_id=trace_id,
+                is_superseded_fn=is_superseded_fn,
             )
         except Exception as exc:
             logger.warning(
@@ -1300,6 +1317,12 @@ class Sprint3PRReviewRunner(_BasePRReviewRunner):
                     tokens_saved_pct=ai_result.tokens_saved_pct,
                     latency_ms=latency_ms,
                     trace_id=ctx.trace_id,
+                    is_superseded_fn=_make_superseded_checker(
+                        ctx.supersede_lock,
+                        repo_id=repo_id,
+                        pr_number=pr_number,
+                        head_sha=head_sha,
+                    ),
                 )
                 if self._session_factory is not None:
                     state.audit_recorded = True

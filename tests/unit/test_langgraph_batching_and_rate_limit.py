@@ -8,6 +8,7 @@ import random
 import threading
 import time
 import uuid
+import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any, cast
@@ -282,6 +283,7 @@ class TestConfigAndModelSelection:
             "LLM_PROVIDER",
             "AUDITOR_MODEL",
             "CRITIC_MODEL",
+            "GEMINI_THINKING_LEVEL",
             "LLM_MAX_CONCURRENCY",
             "LANGFUSE_TRACING_ENABLED",
             "LANGFUSE_PUBLIC_KEY",
@@ -293,8 +295,9 @@ class TestConfigAndModelSelection:
     def test_settings_defaults_and_critic_model_variants(self) -> None:
         default_cfg = Settings(_env_file=None)
         assert default_cfg.llm_provider == "gemini"
-        assert default_cfg.auditor_model == "gemini-2.5-flash"
-        assert default_cfg.critic_model == "gemini-2.5-flash"
+        assert default_cfg.auditor_model == "gemini-3.5-flash-lite"
+        assert default_cfg.critic_model == "gemini-4-hydrogen"
+        assert default_cfg.gemini_thinking_level == "low"
         assert default_cfg.llm_max_concurrency == 3
         assert default_cfg.gemini_embed_concurrency == 2
         assert default_cfg.has_langfuse_credentials is False
@@ -308,9 +311,14 @@ class TestConfigAndModelSelection:
             Settings(_env_file=None, auditor_model="gemini-invalid-99")
 
     def test_llm_factory_selects_models_and_disables_sdk_retries(self) -> None:
+        default_settings = Settings(
+            _env_file=None,
+            gemini_api_key=SecretStr("fake-gemini-key"),
+        )
         flash_settings = Settings(
             _env_file=None,
             gemini_api_key=SecretStr("fake-gemini-key"),
+            auditor_model="gemini-2.5-flash",
             critic_model="gemini-2.5-flash",
         )
         pro_settings = Settings(
@@ -319,10 +327,16 @@ class TestConfigAndModelSelection:
             critic_model="gemini-2.5-pro",
         )
 
+        default_factory = LLMFactory(settings=default_settings)
         flash_factory = LLMFactory(settings=flash_settings)
         pro_factory = LLMFactory(settings=pro_settings)
         custom_out_factory = LLMFactory(settings=pro_settings, max_output_tokens=2048)
 
+        assert default_factory.resolve_model_name("security_auditor") == "gemini-3.5-flash-lite"
+        assert default_factory.resolve_model_name("logic_performance_auditor") == (
+            "gemini-3.5-flash-lite"
+        )
+        assert default_factory.resolve_model_name("critic") == "gemini-4-hydrogen"
         assert flash_factory.resolve_model_name("security_auditor") == "gemini-2.5-flash"
         assert flash_factory.resolve_model_name("logic_performance_auditor") == "gemini-2.5-flash"
         assert flash_factory.resolve_model_name("critic") == "gemini-2.5-flash"
@@ -333,12 +347,35 @@ class TestConfigAndModelSelection:
             pro_factory.build_chat_model("critic")
             kwargs = mock_chat_cls.call_args.kwargs
             assert kwargs["model"] == "gemini-2.5-pro"
+            assert kwargs["temperature"] == 0.0
+            assert "thinking_level" not in kwargs
             # max_retries=1 sets google-genai HttpRetryOptions(attempts=1) -> zero SDK retries
             assert kwargs["max_retries"] == 1
             assert kwargs["max_output_tokens"] == 4096
 
+            default_factory.build_chat_model("security_auditor")
+            auditor_kwargs = mock_chat_cls.call_args.kwargs
+            assert auditor_kwargs["model"] == "gemini-3.5-flash-lite"
+            assert auditor_kwargs["thinking_level"] == "low"
+            assert "temperature" not in auditor_kwargs
+
+            default_factory.build_chat_model("critic")
+            critic_kwargs = mock_chat_cls.call_args.kwargs
+            assert critic_kwargs["model"] == "gemini-4-hydrogen"
+            assert critic_kwargs["thinking_level"] == "low"
+            assert "temperature" not in critic_kwargs
+
             custom_out_factory.build_chat_model("critic")
             assert mock_chat_cls.call_args.kwargs["max_output_tokens"] == 2048
+
+        # Real SDK instantiation sets ThinkingConfig(thinking_level=LOW) without sampling warnings.
+        with warnings.catch_warnings(record=True) as captured:
+            warnings.simplefilter("always")
+            real_auditor = default_factory.build_chat_model("security_auditor")
+            real_critic = default_factory.build_chat_model("critic")
+        assert getattr(real_auditor, "thinking_level", None) == "low"
+        assert getattr(real_critic, "thinking_level", None) == "low"
+        assert not [w for w in captured if "fixed sampling" in str(w.message)]
 
     def test_llm_factory_missing_api_key_and_unknown_provider_fail_fast(self) -> None:
         no_key = Settings(_env_file=None, gemini_api_key=None)
@@ -1003,7 +1040,11 @@ class TestLLMFactoryConcurrencyAndRetries:
             return _FakeStructuredChatModel(model_name=model_name, handler=_handler)
 
         factory = LLMFactory(
-            settings=Settings(_env_file=None, critic_model="gemini-2.5-pro"),
+            settings=Settings(
+                _env_file=None,
+                auditor_model="gemini-2.5-flash",
+                critic_model="gemini-2.5-pro",
+            ),
             chat_model_builder=_builder,
         )
         await factory.invoke_structured(role="security_auditor", schema=AuditorOutput, messages=[])
@@ -1966,7 +2007,7 @@ class TestLangfuseObservabilityAndNFR3:
             )
             attrs = dict(gen_span.attributes or {})
             assert attrs.get("langfuse.observation.model.name") in {
-                "gemini-2.5-flash",
+                "gemini-3.5-flash-lite",
                 "gemini-2.5-pro",
             }
             assert "langfuse.observation.usage_details" in attrs

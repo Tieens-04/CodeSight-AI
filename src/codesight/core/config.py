@@ -10,11 +10,37 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _OPENAI_REASONING_MODEL_RE: Final[re.Pattern[str]] = re.compile(r"^o[134](?:$|-)")
 _OPENAI_MODEL_FAMILY_RE: Final[re.Pattern[str]] = re.compile(r"^(?:gpt-|chatgpt-|o[134](?:$|-))")
+_GEMINI_THINKING_LEVEL_MODEL_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:models/)?gemini-(?:[3-9]|\d{2,})(?:$|[.-])"
+)
+_GEMINI_FIXED_SAMPLING_MODELS: Final[frozenset[str]] = frozenset(
+    {
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+    }
+)
 
 
 def is_openai_reasoning_model(model_name: str) -> bool:
     """Return True for OpenAI o-series reasoning models that reject `temperature`."""
     return bool(_OPENAI_REASONING_MODEL_RE.match(model_name.strip().lower()))
+
+
+def is_gemini_thinking_level_model(model_name: str) -> bool:
+    """Return True for Gemini 3+ models configured with `thinking_level` instead of budget."""
+    return bool(_GEMINI_THINKING_LEVEL_MODEL_RE.match(model_name.strip().lower()))
+
+
+def uses_fixed_gemini_sampling(model_name: str) -> bool:
+    """Return True for Gemini models using fixed sampling defaults that ignore `temperature`."""
+    cleaned = model_name.strip().lower()
+    if cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/") :]
+    cleaned = re.sub(r"-\d{3}$", "", cleaned)
+    return cleaned in _GEMINI_FIXED_SAMPLING_MODELS
 
 
 def detect_model_provider_family(
@@ -102,8 +128,9 @@ class Settings(BaseSettings):
 
     # Multi-agent LangGraph LLM orchestration (kept separate from embedding limits)
     llm_provider: Literal["gemini", "openai", "anthropic"] = "gemini"
-    auditor_model: str = "gemini-2.5-flash"
-    critic_model: str = "gemini-2.5-flash"
+    auditor_model: str = "gemini-3.5-flash-lite"
+    critic_model: str = "gemini-4-hydrogen"
+    gemini_thinking_level: Literal["minimal", "low", "medium", "high", "xhigh"] | None = "low"
     critic_min_confidence: float = Field(default=0.90, ge=0.75, le=1.0, allow_inf_nan=False)
     llm_max_concurrency: int = Field(default=3, ge=1, le=10)
     langfuse_tracing_enabled: bool = True

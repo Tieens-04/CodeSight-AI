@@ -34,6 +34,7 @@ from codesight.vcs._http import (
 from codesight.vcs.github_auth import (
     GitHubAuthError,
     GitHubAuthProvider,
+    refresh_auth_headers_on_401,
     validate_repo_full_name,
 )
 
@@ -450,27 +451,44 @@ class GitHubBlobFetcher:
                 stream_body = stream_res.body_bytes
                 stream_res = None
 
-                if status_code == 401 and installation_id is not None and self._auth is not None:
+                if (
+                    status_code == 401
+                    and self._auth is not None
+                    and "Authorization" in active_headers
+                ):
                     failed_auth = active_headers.get("Authorization")
+                    refreshed_headers: dict[str, str] | None = None
                     async with refresh_lock:
                         latest_headers = headers_by_slug.get(slug)
                         if (
                             latest_headers is not None
                             and latest_headers.get("Authorization") != failed_auth
                         ):
-                            active_headers = latest_headers
+                            if "Authorization" in latest_headers:
+                                refreshed_headers = latest_headers
                         else:
-                            await self._auth.invalidate_installation_token(installation_id)
-                            if attempt == 0:
-                                fresh_headers = await self._resolve_headers(
-                                    slug=slug,
+                            try:
+                                refreshed = await refresh_auth_headers_on_401(
+                                    self._auth,
                                     installation_id=installation_id,
+                                    repo_full_name=slug,
+                                    failed_headers=active_headers,
+                                    allow_refresh=(attempt == 0),
                                 )
-                                headers_by_slug[slug] = fresh_headers
-                                active_headers = fresh_headers
-                            else:
+                            except GitHubAuthError:
+                                if not self._allow_public_fallback or attempt > 0:
+                                    raise
+                                refreshed = None
+                            if refreshed is not None:
+                                refreshed_headers = {
+                                    **refreshed,
+                                    "User-Agent": f"codesight-ai/{__version__}",
+                                }
+                                headers_by_slug[slug] = refreshed_headers
+                            elif attempt > 0:
                                 headers_by_slug.pop(slug, None)
-                    if attempt == 0:
+                    if attempt == 0 and refreshed_headers is not None:
+                        active_headers = refreshed_headers
                         stream_body = None
                         continue
                 if (

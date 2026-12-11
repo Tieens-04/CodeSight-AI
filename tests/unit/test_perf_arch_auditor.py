@@ -111,6 +111,7 @@ def _clear_llm_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "LLM_PROVIDER",
         "AUDITOR_MODEL",
         "CRITIC_MODEL",
+        "GEMINI_THINKING_LEVEL",
         "LLM_MAX_CONCURRENCY",
         "LANGFUSE_TRACING_ENABLED",
         "LANGFUSE_PUBLIC_KEY",
@@ -140,8 +141,9 @@ class TestPerfArchPromptAndConfig:
 
     def test_settings_allows_gemini_3_5_flash_lite_and_prices_it(self) -> None:
         default_cfg = Settings(_env_file=None)
-        assert default_cfg.auditor_model == "gemini-2.5-flash"
-        assert default_cfg.critic_model == "gemini-2.5-flash"
+        assert default_cfg.auditor_model == "gemini-3.5-flash-lite"
+        assert default_cfg.critic_model == "gemini-4-hydrogen"
+        assert default_cfg.gemini_thinking_level == "low"
 
         lite_cfg = Settings(
             _env_file=None,
