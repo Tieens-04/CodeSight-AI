@@ -15,6 +15,8 @@ import redis.asyncio as redis_async
 import redis.exceptions
 import structlog
 import typer
+from google.genai import errors as genai_errors
+from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
@@ -35,6 +37,7 @@ from codesight.config_reader.repo_config import (
 )
 from codesight.core.config import Settings, get_settings
 from codesight.core.errors import RateLimitTaskError, RetryableTaskError, is_rate_limited_403
+from codesight.core.logging import redact_sensitive_text
 from codesight.db.repositories import upsert_repository
 from codesight.db.session import create_db_engine, create_session_factory
 from codesight.diff.file_filter import FileFilter
@@ -1007,6 +1010,26 @@ def render_ai_review_report(console: Console, bundle: CLIAIReviewBundle) -> None
     console.print(res.summary_markdown, markup=False)
 
 
+_LLM_PROVIDER_ERROR_MODULES: Final[tuple[str, ...]] = (
+    "openai",
+    "anthropic",
+    "langchain_google_genai",
+    "google.genai",
+)
+
+
+def _is_llm_provider_error(exc: BaseException) -> bool:
+    if isinstance(exc, (ChatGoogleGenerativeAIError, genai_errors.APIError)):
+        return True
+    for cls in type(exc).__mro__:
+        mod = getattr(cls, "__module__", "") or ""
+        if any(
+            mod == prefix or mod.startswith(f"{prefix}.") for prefix in _LLM_PROVIDER_ERROR_MODULES
+        ):
+            return True
+    return False
+
+
 def review_command(
     pr_url: str = typer.Argument(
         ...,
@@ -1077,18 +1100,25 @@ def review_command(
                 publish=publish,
             )
         )
-    except (
-        CLIReviewError,
-        GitHubAuthError,
-        GitHubBlobFetchError,
-        GitHubPublishError,
-        LLMConfigurationError,
-        LLMStructuredOutputError,
-        RateLimitTaskError,
-        RetryableTaskError,
-    ) as exc:
-        err_console.print(f"[red]PR review failed:[/red] {escape(str(exc))}")
-        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        if isinstance(
+            exc,
+            (
+                CLIReviewError,
+                GitHubAuthError,
+                GitHubBlobFetchError,
+                GitHubPublishError,
+                LLMConfigurationError,
+                LLMStructuredOutputError,
+                RateLimitTaskError,
+                RetryableTaskError,
+            ),
+        ) or _is_llm_provider_error(exc):
+            err_console.print(
+                f"[red]PR review failed:[/red] {escape(redact_sensitive_text(str(exc)))}"
+            )
+            raise typer.Exit(code=1) from exc
+        raise
 
     out_console = build_cli_console()
     render_ai_review_report(out_console, ai_bundle)

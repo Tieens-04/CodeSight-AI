@@ -6,9 +6,9 @@ import asyncio
 from typing import Final
 from urllib.parse import urlsplit
 
+import asyncpg
 import httpx
 import redis.asyncio as redis_async
-import redis.exceptions
 import sqlalchemy.exc as sa_exc
 import structlog
 import typer
@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from codesight.cli._console import build_cli_console, ensure_stream_safe_errors
 from codesight.core.config import Settings, get_settings
 from codesight.core.errors import RateLimitTaskError, RetryableTaskError
+from codesight.core.logging import redact_sensitive_text
 from codesight.db.session import create_db_engine, create_session_factory
 from codesight.rag.embedder import GeminiEmbedder
 from codesight.rag.indexer import (
@@ -204,18 +205,30 @@ async def run_cli_index(
             await indexer.aclose()
     finally:
         if owned_embedder is not None:
-            await owned_embedder.aclose()
+            try:
+                await owned_embedder.aclose()
+            except Exception:
+                pass
         if owned_store is not None:
-            await owned_store.aclose()
+            try:
+                await owned_store.aclose()
+            except Exception:
+                pass
         if owned_redis is not None:
             try:
                 await owned_redis.aclose()
-            except (redis.exceptions.RedisError, OSError):
+            except Exception:
                 pass
         if owned_http is not None:
-            await owned_http.aclose()
+            try:
+                await owned_http.aclose()
+            except Exception:
+                pass
         if owned_engine is not None:
-            await owned_engine.dispose()
+            try:
+                await owned_engine.dispose()
+            except Exception:
+                pass
 
 
 def render_index_report(console: Console, report: InitialIndexReport) -> None:
@@ -344,7 +357,9 @@ def index_command(
             )
         except Exception as exc:
             if isinstance(exc, (EmbeddingConfigError, GitHubAuthConfigError, ValueError)):
-                err_console.print(f"[red]Configuration error:[/red] {escape(str(exc))}")
+                err_console.print(
+                    f"[red]Configuration error:[/red] {escape(redact_sensitive_text(str(exc)))}"
+                )
                 raise typer.Exit(code=2) from exc
             if isinstance(
                 exc,
@@ -356,10 +371,14 @@ def index_command(
                     QdrantSchemaMismatchError,
                     ApiException,
                     sa_exc.SQLAlchemyError,
+                    asyncpg.PostgresError,
+                    asyncpg.InterfaceError,
                     OSError,
                 ),
             ) or any(cls.__module__.startswith("grpc") for cls in type(exc).__mro__):
-                err_console.print(f"[red]Indexing failed:[/red] {escape(str(exc))}")
+                err_console.print(
+                    f"[red]Indexing failed:[/red] {escape(redact_sensitive_text(str(exc)))}"
+                )
                 raise typer.Exit(code=1) from exc
             raise
 
