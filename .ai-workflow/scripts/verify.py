@@ -17,10 +17,12 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,6 +64,14 @@ CANONICAL_HOST_PORT_ENV_KEYS: frozenset[str] = frozenset(
         "QDRANT_GRPC_PORT",
     }
 )
+
+CORE_COVERAGE_PACKAGES: tuple[str, ...] = (
+    "src/codesight/diff",
+    "src/codesight/ast_engine",
+    "src/codesight/rag",
+    "src/codesight/scoring",
+)
+CORE_COVERAGE_MIN_PCT: float = 80.0
 
 AUDIT_SCOPES: frozenset[str] = frozenset(
     {
@@ -526,6 +536,74 @@ def _is_synthetic_eval_fixture(file_path: str) -> bool:
     return norm.startswith(("evals/dataset/", "evals/cassettes/", "evals/results/"))
 
 
+def _extract_compose_service_blocks(compose_content: str) -> dict[str, str]:
+    blocks: dict[str, list[str]] = {}
+    in_services = False
+    service_indent: int | None = None
+    current_service: str | None = None
+
+    for line in (compose_content or "").splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+
+        if not in_services:
+            if indent == 0 and re.match(r"^services\s*:\s*(?:#.*)?$", line):
+                in_services = True
+            continue
+
+        if indent == 0:
+            break
+
+        if service_indent is None:
+            service_indent = indent
+
+        if indent == service_indent:
+            svc_match = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*:\s*(?:#.*)?$", line)
+            if svc_match:
+                current_service = svc_match.group(1)
+                blocks.setdefault(current_service, [])
+            else:
+                current_service = None
+            continue
+
+        if current_service is not None and indent > service_indent:
+            blocks[current_service].append(line)
+
+    return {name: "\n".join(lines) for name, lines in blocks.items()}
+
+
+def _check_dockerfile_final_stage_user(dockerfile_content: str) -> str | None:
+    stages: list[list[str]] = []
+    for line in (dockerfile_content or "").splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if re.match(r"^\s*FROM\b", line, re.IGNORECASE):
+            stages.append([])
+        elif stages:
+            stages[-1].append(line)
+
+    if not stages:
+        return "Dockerfile missing FROM stage"
+
+    final_stage = stages[-1]
+    last_user: str | None = None
+    for line in final_stage:
+        user_match = re.match(r"^\s*USER\s+(\S+)", line, re.IGNORECASE)
+        if user_match:
+            last_user = user_match.group(1).split("#", 1)[0].strip().strip("'\"")
+
+    if last_user is None:
+        return "Dockerfile final stage missing non-root USER"
+
+    user_part = last_user.split(":", 1)[0].strip().lower()
+    if user_part in {"", "root", "0"}:
+        return f"Dockerfile final stage runs as root USER ({last_user})"
+    return None
+
+
 def extract_host_ports_from_compose(compose_content: str) -> list[tuple[int, int, str]]:
     host_ports: list[tuple[int, int, str]] = []
     lines = (compose_content or "").splitlines()
@@ -607,6 +685,7 @@ def check_security_baselines(
 
     port_collisions: list[str] = []
     compose_ports_count = 0
+    compose_ports: list[tuple[int, int, str]] = []
     compose_path = repo_root / "docker-compose.yml"
     compose_content = _read_optional_utf8(compose_path)
     if compose_content:
@@ -651,18 +730,38 @@ def check_security_baselines(
     if compose_content or dockerfile_content:
         hardening_gaps: list[str] = []
         if compose_content:
-            if not re.search(r"^\s*read_only\s*:\s*true\b", compose_content, re.MULTILINE):
-                hardening_gaps.append("missing read_only: true")
-            if not re.search(r"no-new-privileges\s*:\s*true", compose_content):
-                hardening_gaps.append("missing no-new-privileges:true")
-            if "127.0.0.1:" not in compose_content:
+            if compose_ports:
+                for line_no, _port, raw in compose_ports:
+                    if not raw.strip().startswith("127.0.0.1:"):
+                        hardening_gaps.append(
+                            f"docker-compose.yml:{line_no}: port '{raw}' missing 127.0.0.1: host bind"
+                        )
+            elif "127.0.0.1:" not in compose_content:
                 hardening_gaps.append("missing 127.0.0.1: host bind")
-            if "/tmp:" not in compose_content:
-                hardening_gaps.append("missing /tmp tmpfs mount")
+
+            service_blocks = _extract_compose_service_blocks(compose_content)
+            build_services = {
+                name: blk
+                for name, blk in service_blocks.items()
+                if re.search(r"^\s*build\s*:", blk, re.MULTILINE)
+            }
+            target_services = build_services if build_services else service_blocks
+            if not target_services:
+                hardening_gaps.append("missing services section")
+            else:
+                for svc_name, blk in target_services.items():
+                    if not re.search(r"^\s*read_only\s*:\s*true\b", blk, re.MULTILINE):
+                        hardening_gaps.append(f"service '{svc_name}' missing read_only: true")
+                    if not re.search(r"no-new-privileges\s*:\s*true\b", blk):
+                        hardening_gaps.append(
+                            f"service '{svc_name}' missing no-new-privileges:true"
+                        )
+                    if not (re.search(r"^\s*tmpfs\s*:", blk, re.MULTILINE) and "/tmp:" in blk):
+                        hardening_gaps.append(f"service '{svc_name}' missing /tmp: tmpfs mount")
         if dockerfile_content:
-            user_match = re.search(r"^\s*USER\s+(\S+)", dockerfile_content, re.MULTILINE)
-            if not user_match or user_match.group(1).lower() == "root":
-                hardening_gaps.append("Dockerfile missing non-root USER")
+            dockerfile_err = _check_dockerfile_final_stage_user(dockerfile_content)
+            if dockerfile_err:
+                hardening_gaps.append(dockerfile_err)
         checks.append(
             SecurityBaselineCheck(
                 name="Docker hardening (read_only, non-root, loopback)",
@@ -2080,6 +2179,7 @@ def build_pytest_gate_commands(
     *,
     skip_integration: bool,
     integration_targets: list[str] | None,
+    cov_json_path: Path | None = None,
 ) -> tuple[list[str], list[str] | None]:
     """Build Gate 4 (`not live` / `not integration`) and Gate 5 (`integration and not live`) cmds."""
     gate4_marker = (
@@ -2088,6 +2188,8 @@ def build_pytest_gate_commands(
         else "not live"
     )
     gate4_cmd = [uv_bin, "run", "pytest", "-m", gate4_marker, "--cov=src", "--cov-fail-under=80"]
+    if cov_json_path is not None:
+        gate4_cmd.append(f"--cov-report=json:{cov_json_path}")
     if integration_targets is None:
         return gate4_cmd, None
     targets = (
@@ -2097,6 +2199,88 @@ def build_pytest_gate_commands(
     )
     gate5_cmd = [uv_bin, "run", "pytest", "-m", "integration and not live", *targets]
     return gate4_cmd, gate5_cmd
+
+
+def check_core_package_coverage(
+    coverage_json_path: Path,
+    *,
+    min_pct: float = CORE_COVERAGE_MIN_PCT,
+) -> tuple[bool, str, list[str]]:
+    """Enforce >= 80% branch coverage per core package (diff, ast_engine, rag, scoring)."""
+    if not coverage_json_path.is_file():
+        msg = f"Coverage JSON report missing at {coverage_json_path}"
+        return False, msg, [msg]
+
+    data = json.loads(coverage_json_path.read_text(encoding="utf-8"))
+    files = {
+        normalize_slashes(k): v["summary"]
+        for k, v in (data.get("files") or {}).items()
+        if isinstance(v, dict) and isinstance(v.get("summary"), dict)
+    }
+    errors: list[str] = []
+    parts: list[str] = []
+    for pkg in CORE_COVERAGE_PACKAGES:
+        pkg_short = pkg.rsplit("/", 1)[-1]
+        matched = [
+            s
+            for path, s in files.items()
+            if path.startswith(pkg + "/") or f"/{pkg}/" in path
+        ]
+        if not matched:
+            errors.append(f"{pkg}: no coverage entries found")
+            parts.append(f"{pkg_short}: missing")
+            continue
+        covered = sum(
+            int(s.get("covered_lines", 0)) + int(s.get("covered_branches", 0))
+            for s in matched
+        )
+        total = sum(
+            int(s.get("num_statements", 0)) + int(s.get("num_branches", 0))
+            for s in matched
+        )
+        pct = (covered / total * 100.0) if total else 100.0
+        parts.append(f"{pkg_short}: {pct:.1f}%")
+        if pct < min_pct:
+            errors.append(f"{pkg}: {pct:.2f}% < {min_pct:.2f}%")
+    return len(errors) == 0, ", ".join(parts), errors
+
+
+def resolve_implicit_integration_gate(
+    *,
+    gate4_marker: str,
+    gate4_passed: bool,
+    needs_integration: bool,
+    skip_integration: bool,
+) -> GateRecord:
+    """Resolve Gate 5 status when `--integration` targets were not explicitly passed."""
+    if gate4_marker == "not live":
+        return GateRecord(
+            name="Live Integration Tests",
+            command='uv run pytest -m "not live"',
+            status="PASS" if gate4_passed else "FAIL",
+            detail=(
+                'Covered by Gate 4 (-m "not live")'
+                if gate4_passed
+                else 'Gate 4 (-m "not live") failed'
+            ),
+        )
+    if needs_integration:
+        return GateRecord(
+            name="Live Integration Tests",
+            command="pass --integration all or --integration <files>",
+            status="SKIPPED" if skip_integration else "REQUIRED",
+            detail=(
+                "Explicitly skipped via --skip-integration"
+                if skip_integration
+                else "DB/Redis/Qdrant/Worker scope changed — pass --integration"
+            ),
+        )
+    return GateRecord(
+        name="Live Integration Tests",
+        command="N/A",
+        status="N/A",
+        detail="Infra/DB/Qdrant scopes untouched",
+    )
 
 
 def build_kpi_guard_commands(python_bin: str, repo_root: Path) -> list[tuple[str, str, list[str]]]:
@@ -2343,25 +2527,55 @@ def main(argv: list[str] | None = None) -> int:
     if rc_mypy != 0:
         failures.append(("Mypy Strict", out_mypy))
 
-    # 4. Pytest + Branch Coverage >= 80%
-    pytest_cmd, int_cmd = build_pytest_gate_commands(
-        uv_bin,
-        skip_integration=args.skip_integration,
-        integration_targets=args.integration,
-    )
-    gate4_display = f'uv run pytest -m "{pytest_cmd[4]}" --cov=src --cov-fail-under=80'
-    rc_cov, out_cov, sec_cov = _run_proc(pytest_cmd, repo_root)
-    cov_tail = summarize_pytest_output(out_cov)
-    gates.append(
-        GateRecord(
-            name="Pytest + Coverage (>=80%)",
-            command=gate4_display,
-            status="PASS" if rc_cov == 0 else "FAIL",
-            detail=f"{sec_cov:.1f}s ({cov_tail})",
+    # 4. Pytest + Branch Coverage >= 80% (global & per core package)
+    with tempfile.TemporaryDirectory(prefix="codesight-verify-cov-") as cov_tmp_dir:
+        cov_json_path = Path(cov_tmp_dir) / "coverage.json"
+        pytest_cmd, int_cmd = build_pytest_gate_commands(
+            uv_bin,
+            skip_integration=args.skip_integration,
+            integration_targets=args.integration,
+            cov_json_path=cov_json_path,
         )
-    )
-    if rc_cov != 0:
-        failures.append(("Pytest + Coverage (>=80%)", out_cov))
+        gate4_marker = pytest_cmd[4]
+        gate4_display = f'uv run pytest -m "{gate4_marker}" --cov=src --cov-fail-under=80'
+        rc_cov, out_cov, sec_cov = _run_proc(pytest_cmd, repo_root)
+        cov_tail = summarize_pytest_output(out_cov)
+        gates.append(
+            GateRecord(
+                name="Pytest + Coverage (>=80%)",
+                command=gate4_display,
+                status="PASS" if rc_cov == 0 else "FAIL",
+                detail=f"{sec_cov:.1f}s ({cov_tail})",
+            )
+        )
+        if rc_cov != 0:
+            failures.append(("Pytest + Coverage (>=80%)", out_cov))
+
+        if cov_json_path.is_file():
+            core_ok, core_detail, core_errors = check_core_package_coverage(cov_json_path)
+            gates.append(
+                GateRecord(
+                    name="Core Package Coverage (>=80%)",
+                    command="diff, ast_engine, rag, scoring >= 80%",
+                    status="PASS" if core_ok else "FAIL",
+                    detail=core_detail,
+                )
+            )
+            if not core_ok:
+                failures.append(("Core Package Coverage (>=80%)", "\n".join(core_errors)))
+        else:
+            gates.append(
+                GateRecord(
+                    name="Core Package Coverage (>=80%)",
+                    command="diff, ast_engine, rag, scoring >= 80%",
+                    status="FAIL",
+                    detail="Coverage JSON not generated by Gate 4",
+                )
+            )
+            if rc_cov == 0:
+                failures.append(
+                    ("Core Package Coverage (>=80%)", "Coverage JSON not generated by Gate 4")
+                )
 
     # 5. Live Integration Tests (`-m "integration and not live"`)
     needs_integration = (
@@ -2383,26 +2597,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         if rc_int != 0:
             failures.append(("Live Integration Tests", out_int))
-    elif needs_integration:
-        gates.append(
-            GateRecord(
-                name="Live Integration Tests",
-                command="pass --integration all or --integration <files>",
-                status="SKIPPED" if args.skip_integration else "REQUIRED",
-                detail=(
-                    "Explicitly skipped via --skip-integration"
-                    if args.skip_integration
-                    else "DB/Redis/Qdrant/Worker scope changed — pass --integration"
-                ),
-            )
-        )
     else:
         gates.append(
-            GateRecord(
-                name="Live Integration Tests",
-                command="N/A",
-                status="N/A",
-                detail="Infra/DB/Qdrant scopes untouched",
+            resolve_implicit_integration_gate(
+                gate4_marker=gate4_marker,
+                gate4_passed=(rc_cov == 0),
+                needs_integration=needs_integration,
+                skip_integration=args.skip_integration,
             )
         )
 
