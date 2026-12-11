@@ -119,6 +119,11 @@ def _redact_string(value: str, env_literals: list[str]) -> str:
     return redacted
 
 
+def redact_sensitive_text(value: str) -> str:
+    """Scrub credential patterns, DSN passwords, and active env secret literals from text."""
+    return _redact_string(value, _active_env_secret_literals())
+
+
 def _redact_value(value: Any, env_literals: list[str], seen: set[int]) -> Any:
     if value is None or isinstance(value, (bool, int, float)):
         return value

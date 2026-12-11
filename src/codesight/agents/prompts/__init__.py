@@ -3,7 +3,6 @@
 from codesight.agents.prompts.critic_prompt import (
     CRITIC_PROMPT_VERSION,
     CRITIC_SYSTEM_PROMPT,
-    get_critic_system_prompt,
 )
 from codesight.agents.prompts.perf_arch_prompt import (
     PERF_ARCH_AUDITOR_SYSTEM_PROMPT,
@@ -27,7 +26,6 @@ __all__ = [
     "PERF_ARCH_PROMPT_VERSION",
     "SECURITY_AUDITOR_SYSTEM_PROMPT",
     "SECURITY_PROMPT_VERSION",
-    "get_critic_system_prompt",
     "get_perf_arch_system_prompt",
     "get_security_system_prompt",
 ]

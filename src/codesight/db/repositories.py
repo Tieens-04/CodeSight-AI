@@ -154,29 +154,6 @@ async def _apply_repo_upsert_guarded(
     return None, False
 
 
-async def apply_repo_upsert(
-    session: AsyncSession,
-    *,
-    github_repo_id: int | None,
-    full_name: str,
-    default_branch: str,
-    installation_id: int | None,
-    last_indexed_sha: str | None = None,
-    expected_previous_sha: str | object | None = _UNSET,
-) -> Repository | None:
-    """Resolve and update an existing Repository row, disambiguating stale slug collisions."""
-    row, _ = await _apply_repo_upsert_guarded(
-        session,
-        github_repo_id=github_repo_id,
-        full_name=full_name,
-        default_branch=default_branch,
-        installation_id=installation_id,
-        last_indexed_sha=last_indexed_sha,
-        expected_previous_sha=expected_previous_sha,
-    )
-    return row
-
-
 async def upsert_repository_guarded(
     session: AsyncSession,
     *,
