@@ -37,7 +37,9 @@ from codesight.core.config import (
     Settings,
     detect_model_provider_family,
     get_settings,
+    is_gemini_thinking_level_model,
     is_openai_reasoning_model,
+    uses_fixed_gemini_sampling,
 )
 from codesight.core.errors import (
     RateLimitTaskError,
@@ -280,14 +282,18 @@ def _build_gemini_chat_model(
     api_key = _resolve_gemini_api_key(settings, override_api_key)
     # Pass max_retries=1 so langchain-google-genai configures HttpRetryOptions(attempts=1)
     # (1 total attempt, 0 SDK retries) and never double-stacks retries with LLMFactory.
-    return ChatGoogleGenerativeAI(
-        model=model_name,
-        google_api_key=SecretStr(api_key),
-        temperature=0.0,
-        max_retries=1,
-        timeout=timeout_seconds,
-        max_output_tokens=max_output_tokens,
-    )
+    kwargs: dict[str, Any] = {
+        "model": model_name,
+        "google_api_key": SecretStr(api_key),
+        "max_retries": 1,
+        "timeout": timeout_seconds,
+        "max_output_tokens": max_output_tokens,
+    }
+    if not uses_fixed_gemini_sampling(model_name):
+        kwargs["temperature"] = 0.0
+    if settings.gemini_thinking_level is not None and is_gemini_thinking_level_model(model_name):
+        kwargs["thinking_level"] = settings.gemini_thinking_level
+    return ChatGoogleGenerativeAI(**kwargs)
 
 
 def _resolve_provider_api_key(
