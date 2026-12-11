@@ -1143,3 +1143,88 @@ export function standalone(obj: any) {
     )
     assert by_qname["standalone"].called_symbols == ("update", "obj.update", "ping")
     assert "this.ping" not in by_qname["standalone"].called_symbols
+
+
+def test_audit02_12_sanitize_ts_header_span_skips_node_by_id_across_tree_sitter_wrappers() -> None:
+    from tree_sitter import Parser
+
+    from codesight.ast_engine._typescript_ast import get_typescript_grammar
+    from codesight.ast_engine.typescript_parser import _sanitize_ts_header_span
+
+    src = (
+        "export function f(a: { secret: string } = { secret: 'x' }, "
+        "b: { keep: number }) {\n"
+        "  return a;\n"
+        "}\n"
+        "type SecretConfig = { token: string /* secret */ };\n"
+    )
+    src_bytes = src.encode("utf-8")
+    root = Parser(get_typescript_grammar("typescript")).parse(src_bytes).root_node
+
+    export_stmt = root.named_children[0]
+    func_node = export_stmt.child_by_field_name("declaration")
+    assert func_node is not None
+    params_node = func_node.child_by_field_name("parameters")
+    body_node = func_node.child_by_field_name("body")
+    assert params_node is not None and body_node is not None
+
+    param_a = params_node.named_children[0]
+    param_b = params_node.named_children[1]
+    type_ann_a = param_a.child_by_field_name("type")
+    type_ann_b = param_b.child_by_field_name("type")
+    assert type_ann_a is not None and type_ann_b is not None
+
+    # Verify tree-sitter wrapper identity differs across accessors while .id matches
+    assert param_a.children[1] is not type_ann_a
+    assert param_a.children[1].id == type_ann_a.id
+    param_a_via_type_parent = type_ann_a.parent
+    assert param_a_via_type_parent is not None
+    assert param_a_via_type_parent is not param_a
+    assert param_a_via_type_parent.id == param_a.id
+
+    # Path 1 (direct child of root_node): skip param_a via parent wrapper, sanitize param_b
+    res_direct = _sanitize_ts_header_span(
+        params_node,
+        params_node.start_byte,
+        params_node.end_byte,
+        src_bytes,
+        skip_node=param_a_via_type_parent,
+    )
+    assert "a: { secret: string } = { secret: 'x' }" in res_direct
+    assert "b: {...}" in res_direct
+
+    # Path 2 (_PARAM_DEFAULT_NODE_TYPES child before '='): skip type_ann_a, strip default & param_b
+    res_default = _sanitize_ts_header_span(
+        func_node,
+        func_node.start_byte,
+        body_node.start_byte,
+        src_bytes,
+        skip_node=type_ann_a,
+    )
+    assert "a: { secret: string }" in res_default
+    assert "{ secret: 'x' }" not in res_default
+    assert "b: {...}" in res_default
+
+    # Path 3 (nested non-default child): skip type_ann_b, sanitize param_a
+    res_nested = _sanitize_ts_header_span(
+        func_node,
+        func_node.start_byte,
+        body_node.start_byte,
+        src_bytes,
+        skip_node=type_ann_b,
+    )
+    assert "a: {...}" in res_nested
+    assert "b: { keep: number }" in res_nested
+
+    # Path 4 (type_alias with skip_node=value_node over full definition.end_byte)
+    type_alias = root.named_children[1]
+    value_node = type_alias.child_by_field_name("value")
+    assert value_node is not None
+    res_alias = _sanitize_ts_header_span(
+        type_alias,
+        type_alias.start_byte,
+        type_alias.end_byte,
+        src_bytes,
+        skip_node=value_node,
+    )
+    assert res_alias == "type SecretConfig = { token: string /* secret */ };"

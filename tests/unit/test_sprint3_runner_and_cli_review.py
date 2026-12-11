@@ -2094,3 +2094,118 @@ async def test_persist_pr_review_and_week1_audit_acquire_pg_advisory_lock_and_gu
     assert "UPDATE webhook_events" in ok_sql
     assert "webhook_events.status !=" not in ok_sql
     assert "processed" in ok_params.values()
+
+
+@pytest.mark.asyncio
+async def test_audit02_10_persist_pr_review_omits_info_suggestion_and_syncs_lines() -> None:
+    from codesight.scoring.debt_scorer import DebtScoreBreakdown
+    from codesight.scoring.report_composer import SmartGateDecision
+
+    repo_uuid = uuid.uuid4()
+    session_factory = _FakeSessionFactory(repo_uuid)
+    info_finding = VerifiedFinding(
+        candidate_id="b000-log-000",
+        role="logic_performance_auditor",
+        batch_index=0,
+        file_path="src/info.py",
+        start_line=10,
+        end_line=12,
+        severity="INFO",
+        category="maintainability",
+        title="Minor style hint",
+        evidence="Consider helper return.",
+        confidence=0.88,
+        rationale="Non-blocking info.",
+        suggestion=CodeSuggestion(
+            start_line=11,
+            end_line=11,
+            replacement_code="    return ok()",
+            explanation="Hidden info suggestion",
+        ),
+    )
+    warn_finding = VerifiedFinding(
+        candidate_id="b000-log-001",
+        role="logic_performance_auditor",
+        batch_index=0,
+        file_path="src/warn.py",
+        start_line=20,
+        end_line=25,
+        severity="WARNING",
+        category="bug",
+        title="Unsafe branch",
+        evidence="Missing guard.",
+        confidence=0.92,
+        rationale="Verified warning.",
+        suggestion=CodeSuggestion(
+            start_line=22,
+            end_line=23,
+            replacement_code="    return safe()",
+            explanation="Inline warning fix",
+        ),
+    )
+    crit_finding = VerifiedFinding(
+        candidate_id="b000-sec-000",
+        role="security_auditor",
+        batch_index=0,
+        file_path="src/crit.py",
+        start_line=30,
+        end_line=32,
+        severity="CRITICAL",
+        category="security",
+        title="Hardcoded secret",
+        evidence="Literal token.",
+        confidence=0.98,
+        rationale="Verified critical.",
+        suggestion=None,
+    )
+    exec_result = pipeline_mod.PRReviewExecutionResult(
+        parsed_diff=SmartDiffParser().parse_patch_entries([]),
+        verified_findings=(info_finding, warn_finding, crit_finding),
+        inline_drafts=(),
+        info_findings=(info_finding,),
+        breakdown=DebtScoreBreakdown(
+            score=63,
+            weighted_findings_penalty=37.0,
+            complexity_penalty=0.0,
+            untested_penalty=0.0,
+            critical_count=1,
+            warning_count=1,
+            info_count=1,
+        ),
+        gate=SmartGateDecision(
+            passed=False,
+            review_event="REQUEST_CHANGES",
+            check_conclusion="failure",
+            reasons=("1 CRITICAL finding(s) detected",),
+            min_debt_score=60,
+            debt_score=63,
+            critical_count=1,
+        ),
+        summary_markdown="summary",
+        cache_hits=0,
+        cache_misses=3,
+        tokens_saved_pct=50.0,
+        latency_ms=100,
+        after_sources_by_file={},
+        llm_calls=3,
+        trace_id="trace-a02-10",
+    )
+    await pipeline_mod.persist_pr_review_result(
+        session_factory,  # type: ignore[arg-type]
+        repo_full_name="acme/app",
+        pr_number=42,
+        head_sha="d" * 40,
+        repo_id=str(repo_uuid),
+        result=exec_result,
+    )
+    persisted = [x for x in session_factory.session.added if isinstance(x, ReviewFinding)]
+    by_path = {row.file_path: row for row in persisted}
+    assert by_path["src/info.py"].suggestion_code is None
+    assert by_path["src/info.py"].start_line == 10
+    assert by_path["src/info.py"].end_line == 12
+    assert by_path["src/warn.py"].suggestion_code == "    return safe()"
+    assert by_path["src/warn.py"].start_line == 22
+    assert by_path["src/warn.py"].end_line == 23
+    assert by_path["src/crit.py"].suggestion_code is None
+    assert by_path["src/crit.py"].start_line == 30
+    assert by_path["src/crit.py"].end_line == 32
