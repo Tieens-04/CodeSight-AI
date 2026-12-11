@@ -6,7 +6,7 @@ import asyncio
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
@@ -656,6 +656,38 @@ def build_webhook_status_update_stmt(delivery_id: str, webhook_status: str) -> s
     return stmt.values(status=webhook_status)
 
 
+async def resolve_post_publish_review_status(
+    session: AsyncSession,
+    *,
+    repo_id: uuid.UUID,
+    pr_number: int,
+    review_status: str,
+    is_superseded_fn: Callable[[], Awaitable[tuple[bool, str | None]]] | None = None,
+) -> str:
+    """Serialize completed PR review writes and avoid downgrading newer commits."""
+    if review_status != "completed":
+        return review_status
+    await acquire_pr_review_xact_lock(
+        session,
+        repo_id=repo_id,
+        pr_number=pr_number,
+    )
+    if is_superseded_fn is not None:
+        superseded, _active_sha = await is_superseded_fn()
+        if superseded:
+            return "superseded"
+    await session.execute(
+        sa.update(PRReview)
+        .where(
+            PRReview.repo_id == repo_id,
+            PRReview.pr_number == pr_number,
+            PRReview.status == "completed",
+        )
+        .values(status="superseded")
+    )
+    return review_status
+
+
 async def persist_pr_review_result(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -673,6 +705,7 @@ async def persist_pr_review_result(
     tokens_saved_pct: float | None = None,
     latency_ms: int | None = None,
     trace_id: str = "-",
+    is_superseded_fn: Callable[[], Awaitable[tuple[bool, str | None]]] | None = None,
 ) -> uuid.UUID | None:
     """Persist `PRReview` and `ReviewFinding` rows (plus `WebhookEvent` status) to PostgreSQL."""
     async with session_factory() as session:
@@ -707,21 +740,13 @@ async def persist_pr_review_result(
             else (result.latency_ms if result is not None else 0)
         )
 
-        if review_status == "completed":
-            await acquire_pr_review_xact_lock(
-                session,
-                repo_id=target_repo_uuid,
-                pr_number=pr_number,
-            )
-            await session.execute(
-                sa.update(PRReview)
-                .where(
-                    PRReview.repo_id == target_repo_uuid,
-                    PRReview.pr_number == pr_number,
-                    PRReview.status == "completed",
-                )
-                .values(status="superseded")
-            )
+        effective_review_status = await resolve_post_publish_review_status(
+            session,
+            repo_id=target_repo_uuid,
+            pr_number=pr_number,
+            review_status=review_status,
+            is_superseded_fn=is_superseded_fn,
+        )
 
         pr_review = PRReview(
             repo_id=target_repo_uuid,
@@ -733,7 +758,7 @@ async def persist_pr_review_result(
             info_count=breakdown.info_count if breakdown is not None else 0,
             tokens_saved_pct=effective_tokens,
             latency_ms=max(0, effective_latency),
-            status=review_status,
+            status=effective_review_status,
             trace_id=effective_trace[:128] if effective_trace else None,
         )
         session.add(pr_review)

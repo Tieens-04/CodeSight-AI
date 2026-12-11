@@ -1643,3 +1643,209 @@ async def test_runner_cancelled_error_defers_retry_and_final_attempt_records_fai
     assert updates_final[0].get("status") == "failed"
     assert len(added_final) == 1 and isinstance(added_final[0], PRReview)
     assert added_final[0].status == "failed"
+
+
+async def test_audit02_02_week1_runner_does_not_downgrade_newer_completed_review() -> None:
+    """[A02-02] Week1PRReviewRunner records superseded SHA_1 without downgrading SHA_2."""
+    import uuid
+
+    from codesight.db.models import PRReview
+
+    repo_uuid = str(uuid.uuid4())
+    sha1 = "1" * 40
+    sha2 = "2" * 40
+    reviews_by_sha: dict[str, PRReview] = {}
+    review_updates: list[str] = []
+
+    class _RaceWeek1Session:
+        async def __aenter__(self) -> _RaceWeek1Session:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def execute(self, stmt: Any) -> None:
+            sql_text = str(stmt)
+            if "UPDATE pr_reviews" in sql_text:
+                review_updates.append(sql_text)
+                for row in reviews_by_sha.values():
+                    if row.status == "completed":
+                        row.status = "superseded"
+
+        async def scalar(self, stmt: Any) -> Any:
+            if "webhook_events" in str(stmt):
+                return "queued"
+            return uuid.UUID(repo_uuid)
+
+        def add(self, obj: Any) -> None:
+            if isinstance(obj, PRReview):
+                reviews_by_sha[obj.head_sha] = obj
+
+        async def commit(self) -> None:
+            return None
+
+    redis_mem = _InMemoryAsyncRedis()
+    redis_mem.store[pr_active_sha_key(repo_uuid, 8)] = sha1
+    raw_diff = (
+        "diff --git a/src/a.py b/src/a.py\n"
+        "--- a/src/a.py\n"
+        "+++ b/src/a.py\n"
+        "@@ -1 +1 @@\n"
+        "-x = 1\n"
+        "+x = 2\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith((".codesight.yaml", ".codesight.yml")):
+            return httpx.Response(404)
+        if request.url.path == "/repos/acme/api/check-runs" and request.method == "POST":
+            return httpx.Response(201, json={"id": 4401, "status": "in_progress"})
+        if request.url.path == "/repos/acme/api/pulls/8" and request.method == "GET":
+            return httpx.Response(200, text=raw_diff)
+        if request.url.path == "/repos/acme/api/pulls/8/reviews" and request.method == "POST":
+            redis_mem.store[pr_active_sha_key(repo_uuid, 8)] = sha2
+            reviews_by_sha[sha2] = PRReview(
+                repo_id=uuid.UUID(repo_uuid),
+                pr_number=8,
+                head_sha=sha2,
+                status="completed",
+                info_count=0,
+                latency_ms=5,
+            )
+            return httpx.Response(200, json={"id": 5001, "state": "COMMENTED"})
+        if request.url.path == "/repos/acme/api/check-runs/4401" and request.method == "PATCH":
+            return httpx.Response(200, json={"id": 4401, "status": "completed"})
+        return httpx.Response(404)
+
+    settings = Settings(_env_file=None, github_token=SecretStr("ghp_runner_test"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        runner = Week1PRReviewRunner(
+            settings=settings,
+            http_client=client,
+            session_factory=lambda: _RaceWeek1Session(),  # type: ignore[arg-type]
+            redis_client=redis_mem,  # type: ignore[arg-type]
+        )
+        res = await runner.execute(
+            {
+                "delivery_id": "deliv-race-w1",
+                "repo_id": repo_uuid,
+                "repo_full_name": "acme/api",
+                "default_branch": "main",
+                "pr_number": 8,
+                "head_sha": sha1,
+                "action": "opened",
+            }
+        )
+
+    assert res["status"] == "completed"
+    assert reviews_by_sha[sha2].status == "completed"
+    assert reviews_by_sha[sha1].status == "superseded"
+    assert review_updates == []
+
+
+async def test_audit02_04_github_pr_client_401_without_inst_id_static_pat_and_concurrent() -> None:
+    """[A02-04] PR client handles repo-scoped 401, static PAT, and concurrent pages."""
+
+    class _RepoScopedPRAuth(GitHubAuthProvider):
+        def __init__(self, http_client: httpx.AsyncClient, *, rotate: bool) -> None:
+            super().__init__(
+                Settings(_env_file=None, github_token=SecretStr("ghp_unused")),
+                http_client=http_client,
+            )
+            self.token_version = 1
+            self.rotate = rotate
+            self.repo_invalidations: list[str] = []
+            self.auth_calls = 0
+
+        async def get_auth_headers(
+            self,
+            *,
+            installation_id: int | None = None,
+            repo_full_name: str | None = None,
+        ) -> dict[str, str]:
+            del installation_id, repo_full_name
+            self.auth_calls += 1
+            return {
+                "Authorization": f"Bearer tok-{self.token_version}",
+                "Accept": "application/vnd.github+json",
+            }
+
+        async def invalidate_repo_installation_token(self, repo_full_name: str) -> None:
+            self.repo_invalidations.append(repo_full_name)
+            if self.rotate:
+                self.token_version += 1
+
+    # 1. installation_id=None on raw diff & concurrent 4-page /files batch
+    def _page_items(prefix: str, count: int) -> list[dict[str, str]]:
+        return [
+            {
+                "filename": f"src/{prefix}_{i}.py",
+                "status": "modified",
+                "patch": "@@ -1 +1 @@\n-a = 1\n+a = 2",
+            }
+            for i in range(count)
+        ]
+
+    async def handler_rotating(request: httpx.Request) -> httpx.Response:
+        auth_hdr = request.headers.get("authorization")
+        accept_hdr = request.headers.get("accept") or ""
+        if request.url.path == "/repos/acme/api/pulls/7" and "vnd.github.diff" in accept_hdr:
+            if auth_hdr == "Bearer tok-1":
+                return httpx.Response(401, json={"message": "Expired"})
+            return httpx.Response(
+                200,
+                text=(
+                    "diff --git a/app.py b/app.py\n"
+                    "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x=1\n+x=2\n"
+                ),
+            )
+        if request.url.path == "/repos/acme/api/pulls/8":
+            return httpx.Response(406, json={"message": "Diff too large"})
+        if request.url.path == "/repos/acme/api/pulls/8/files":
+            page = request.url.params.get("page", "1")
+            if page == "1":
+                return httpx.Response(
+                    200,
+                    json=_page_items("p1", 100),
+                    headers={
+                        "Link": (
+                            "<https://api.github.com/repos/acme/api/pulls/8/files?page=5>;"
+                            ' rel="last"'
+                        )
+                    },
+                )
+            await asyncio.sleep(0.015)
+            if auth_hdr == "Bearer tok-2":
+                return httpx.Response(401, json={"message": "Expired mid-pagination"})
+            count = 100 if page in {"2", "3", "4"} else 1
+            return httpx.Response(200, json=_page_items(f"p{page}", count))
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_rotating)) as http:
+        auth1 = _RepoScopedPRAuth(http, rotate=True)
+        pr_client1 = GitHubPullRequestClient(auth1, http_client=http)
+        raw_res = await pr_client1.fetch_pull_request_diff("acme/api", 7, installation_id=None)
+        assert raw_res.diff_source == "diff"
+        assert auth1.repo_invalidations == ["acme/api"]
+
+        files_res = await pr_client1.fetch_pull_request_diff("acme/api", 8, installation_id=None)
+        assert files_res.diff_source == "files_api"
+        assert len(files_res.parsed_diff.files) == 401
+        assert auth1.repo_invalidations == ["acme/api", "acme/api"]
+        assert auth1.auth_calls == 4
+
+    # 2. Static PAT (unchanged token) sends strictly 1 request on 401
+    pat_calls = 0
+
+    def handler_static(_request: httpx.Request) -> httpx.Response:
+        nonlocal pat_calls
+        pat_calls += 1
+        return httpx.Response(401, json={"message": "Bad PAT"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_static)) as http:
+        auth2 = _RepoScopedPRAuth(http, rotate=False)
+        pr_client2 = GitHubPullRequestClient(auth2, http_client=http, allow_public_fallback=False)
+        with pytest.raises(GitHubAuthError):
+            await pr_client2.fetch_pull_request_diff("acme/api", 7, installation_id=None)
+    assert pat_calls == 1
+    assert auth2.repo_invalidations == ["acme/api"]

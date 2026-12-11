@@ -55,6 +55,7 @@ from codesight.vcs.blob_fetcher import decode_github_base64_blob
 from codesight.vcs.github_auth import (
     GitHubAuthError,
     GitHubAuthProvider,
+    refresh_auth_headers_on_401,
     validate_repo_full_name,
 )
 
@@ -331,15 +332,18 @@ class GitHubRepoIndexClient:
             resp = await self._get_same_origin(url, slug=slug, headers=active_headers)
             if (
                 resp.status_code == 401
-                and installation_id is not None
                 and self._auth is not None
                 and "Authorization" in active_headers
             ):
-                await self._auth.invalidate_installation_token(installation_id)
-                if attempt == 0:
-                    active_headers = await self.resolve_headers(
-                        slug=slug, installation_id=installation_id
-                    )
+                refreshed = await refresh_auth_headers_on_401(
+                    self._auth,
+                    installation_id=installation_id,
+                    repo_full_name=slug,
+                    failed_headers=active_headers,
+                    allow_refresh=(attempt == 0),
+                )
+                if attempt == 0 and refreshed is not None:
+                    active_headers = {**refreshed, "User-Agent": f"codesight-ai/{__version__}"}
                     continue
             break
         if allow_404 and resp.status_code == 404:
@@ -623,15 +627,21 @@ class GitHubRepoIndexClient:
         installation_id: int | None = None,
         max_bytes: int = MAX_INDEXABLE_BLOB_BYTES,
         headers: dict[str, str] | None = None,
+        header_slot: list[dict[str, str]] | None = None,
+        refresh_lock: asyncio.Lock | None = None,
     ) -> bytes | None:
         """Fetch and decode a Git blob into RAM, returning None if missing, huge, or binary."""
         slug = validate_repo_full_name(repo_full_name)
         encoded_sha = quote(blob_sha.strip(), safe="")
         url = f"{self._base_url}/repos/{slug}/git/blobs/{encoded_sha}"
         active_headers = (
-            headers
-            if headers is not None
-            else await self.resolve_headers(slug=slug, installation_id=installation_id)
+            header_slot[0]
+            if header_slot is not None
+            else (
+                headers
+                if headers is not None
+                else await self.resolve_headers(slug=slug, installation_id=installation_id)
+            )
         )
         client = self._ensure_client()
 
@@ -661,15 +671,50 @@ class GitHubRepoIndexClient:
 
             if (
                 stream_res.status_code == 401
-                and installation_id is not None
                 and self._auth is not None
                 and "Authorization" in active_headers
             ):
-                await self._auth.invalidate_installation_token(installation_id)
-                if attempt == 0:
-                    active_headers = await self.resolve_headers(
-                        slug=slug, installation_id=installation_id
+                failed_auth = active_headers.get("Authorization")
+                refreshed_headers: dict[str, str] | None = None
+                if refresh_lock is not None and header_slot is not None:
+                    async with refresh_lock:
+                        latest_headers = header_slot[0]
+                        if (
+                            latest_headers.get("Authorization") != failed_auth
+                            and "Authorization" in latest_headers
+                        ):
+                            refreshed_headers = latest_headers
+                        else:
+                            refreshed = await refresh_auth_headers_on_401(
+                                self._auth,
+                                installation_id=installation_id,
+                                repo_full_name=slug,
+                                failed_headers=active_headers,
+                                allow_refresh=(attempt == 0),
+                            )
+                            if refreshed is not None:
+                                refreshed_headers = {
+                                    **refreshed,
+                                    "User-Agent": f"codesight-ai/{__version__}",
+                                }
+                                header_slot[0] = refreshed_headers
+                else:
+                    refreshed = await refresh_auth_headers_on_401(
+                        self._auth,
+                        installation_id=installation_id,
+                        repo_full_name=slug,
+                        failed_headers=active_headers,
+                        allow_refresh=(attempt == 0),
                     )
+                    if refreshed is not None:
+                        refreshed_headers = {
+                            **refreshed,
+                            "User-Agent": f"codesight-ai/{__version__}",
+                        }
+                        if header_slot is not None:
+                            header_slot[0] = refreshed_headers
+                if attempt == 0 and refreshed_headers is not None:
+                    active_headers = refreshed_headers
                     continue
             break
 
@@ -1199,7 +1244,10 @@ async def _fetch_blobs_bounded[T](
 ) -> list[tuple[T, bytes | None]]:
     if not entries:
         return []
-    headers = await repo_client.resolve_headers(slug=slug, installation_id=installation_id)
+    header_slot: list[dict[str, str]] = [
+        await repo_client.resolve_headers(slug=slug, installation_id=installation_id)
+    ]
+    refresh_lock = asyncio.Lock()
     sem = asyncio.Semaphore(concurrency)
 
     async def _fetch_one(entry: T) -> tuple[T, bytes | None]:
@@ -1209,7 +1257,9 @@ async def _fetch_blobs_bounded[T](
                 get_blob_sha(entry),
                 installation_id=installation_id,
                 max_bytes=max_bytes,
-                headers=headers,
+                headers=header_slot[0],
+                header_slot=header_slot,
+                refresh_lock=refresh_lock,
             )
             return entry, raw
 
