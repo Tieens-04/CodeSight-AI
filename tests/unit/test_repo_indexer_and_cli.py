@@ -4215,3 +4215,135 @@ async def test_indexer_skips_github_403_422_too_large_blobs_in_fetch_and_sync_pu
     assert sync_rep.persisted_cursor is True
     assert persisted_shas == [after_sha]
     assert {p["symbol_name"] for p in store.points.values()} == {"kept_fn"}
+
+
+@pytest.mark.asyncio
+async def test_audit02_04_indexer_401_without_installation_id_static_pat_and_concurrent() -> None:
+    """[A02-04] GitHubRepoIndexClient refreshes repo token on 401 even when installation_id=None."""
+    import asyncio
+    from dataclasses import dataclass
+
+    from codesight.rag.indexer import _fetch_blobs_bounded
+
+    @dataclass(frozen=True)
+    class _BlobEntry:
+        blob_sha: str
+
+    class _RepoScopedIndexAuth(GitHubAuthProvider):
+        def __init__(self, http_client: httpx.AsyncClient, *, rotate: bool) -> None:
+            super().__init__(_make_settings(), http_client=http_client)
+            self.version = 1
+            self.rotate = rotate
+            self.repo_invalidations: list[str] = []
+            self.auth_calls = 0
+
+        async def get_auth_headers(
+            self,
+            *,
+            installation_id: int | None = None,
+            repo_full_name: str | None = None,
+        ) -> dict[str, str]:
+            del installation_id, repo_full_name
+            self.auth_calls += 1
+            return {"Authorization": f"Bearer idx-{self.version}"}
+
+        async def invalidate_repo_installation_token(self, repo_full_name: str) -> None:
+            self.repo_invalidations.append(repo_full_name)
+            if self.rotate:
+                self.version += 1
+
+    # 1. _get_json and fetch_blob_bytes with installation_id=None invalidate & keep User-Agent
+    meta_reqs: list[tuple[str | None, str | None]] = []
+    blob_reqs: list[tuple[str | None, str | None]] = []
+
+    def handler_single(request: httpx.Request) -> httpx.Response:
+        auth_hdr = request.headers.get("authorization")
+        ua_hdr = request.headers.get("user-agent")
+        if request.url.path == "/repos/acme/app":
+            meta_reqs.append((auth_hdr, ua_hdr))
+            if auth_hdr == "Bearer idx-1":
+                return httpx.Response(401, json={"message": "Expired"})
+            return httpx.Response(
+                200, json={"id": 101, "full_name": "acme/app", "default_branch": "main"}
+            )
+        if request.url.path.startswith("/repos/acme/app/git/blobs/"):
+            blob_reqs.append((auth_hdr, ua_hdr))
+            if auth_hdr == "Bearer idx-2":
+                return httpx.Response(401, json={"message": "Expired"})
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "sha": "a" * 40,
+                    "size": 6,
+                    "encoding": "base64",
+                    "content": _b64("x = 1\n"),
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_single)) as http:
+        auth1 = _RepoScopedIndexAuth(http, rotate=True)
+        client1 = GitHubRepoIndexClient(auth1, http_client=http)
+        meta = await client1.fetch_repo_metadata("acme/app", installation_id=None)
+        assert meta.default_branch == "main"
+        assert [hdr for hdr, _ in meta_reqs] == ["Bearer idx-1", "Bearer idx-2"]
+        assert meta_reqs[1][1] and meta_reqs[1][1].startswith("codesight-ai/")
+
+        raw = await client1.fetch_blob_bytes("acme/app", "a" * 40, installation_id=None)
+        assert raw == b"x = 1\n"
+        assert [hdr for hdr, _ in blob_reqs] == ["Bearer idx-2", "Bearer idx-3"]
+        assert blob_reqs[1][1] and blob_reqs[1][1].startswith("codesight-ai/")
+        assert auth1.repo_invalidations == ["acme/app", "acme/app"]
+
+    # 2. Static PAT sends only 1 request on 401
+    pat_calls = 0
+
+    def handler_static(_request: httpx.Request) -> httpx.Response:
+        nonlocal pat_calls
+        pat_calls += 1
+        return httpx.Response(401, json={"message": "Bad PAT"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_static)) as http:
+        auth2 = _RepoScopedIndexAuth(http, rotate=False)
+        client2 = GitHubRepoIndexClient(auth2, http_client=http)
+        with pytest.raises(GitHubAuthError):
+            await client2.fetch_repo_metadata("acme/app", installation_id=None)
+    assert pat_calls == 1
+    assert auth2.repo_invalidations == ["acme/app"]
+
+    # 3. Concurrent _fetch_blobs_bounded invalidates & refreshes strictly ONCE
+    entries = [_BlobEntry(blob_sha=f"{i:040x}") for i in range(1, 7)]
+
+    async def handler_concurrent(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.015)
+        if request.headers.get("authorization") == "Bearer idx-1":
+            return httpx.Response(401, json={"message": "Expired"})
+        sha = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(
+            200,
+            json={
+                "type": "file",
+                "sha": sha,
+                "size": 6,
+                "encoding": "base64",
+                "content": _b64("x = 1\n"),
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_concurrent)) as http:
+        auth3 = _RepoScopedIndexAuth(http, rotate=True)
+        client3 = GitHubRepoIndexClient(auth3, http_client=http)
+        results = await _fetch_blobs_bounded(
+            client3,
+            "acme/app",
+            entries,
+            get_blob_sha=lambda e: e.blob_sha,
+            installation_id=None,
+            max_bytes=1024,
+            concurrency=6,
+        )
+    assert len(results) == 6
+    assert all(raw == b"x = 1\n" for _, raw in results)
+    assert auth3.repo_invalidations == ["acme/app"]
+    assert auth3.auth_calls == 2
