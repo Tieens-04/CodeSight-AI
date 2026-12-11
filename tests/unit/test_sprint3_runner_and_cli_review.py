@@ -2310,3 +2310,73 @@ async def test_audit02_02_persist_and_sprint3_runner_do_not_downgrade_newer_comp
     assert reviews_by_sha[sha1].status == "superseded"
     assert review_updates == []
     assert len(findings_rows) == 1
+
+
+def test_audit02_13_cli_review_catches_llm_provider_errors_and_redacts_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.genai import errors as genai_errors
+    from langchain_google_genai.chat_models import (
+        ChatGoogleGenerativeAIError,
+        GoogleAuthenticationError,
+    )
+
+    from codesight.cli.commands import review as review_mod
+
+    monkeypatch.setenv("GEMINI_API_KEY", "CustomEnvGeminiSecret999")
+    monkeypatch.setattr(
+        review_mod,
+        "get_settings",
+        lambda: Settings(_env_file=None, gemini_api_key=SecretStr("fake-gemini-key")),
+    )
+
+    openai_auth_err = type("AuthenticationError", (Exception,), {"__module__": "openai"})(
+        "401 sk-proj-OpenAiSecretLeak999999"
+    )
+    anthropic_auth_err = type(
+        "AuthenticationError", (Exception,), {"__module__": "anthropic.errors"}
+    )("401 sk-ant-AnthropicSecretLeak999999")
+
+    cases: list[tuple[Exception, tuple[str, ...]]] = [
+        (
+            GoogleAuthenticationError("401 API_KEY_INVALID AIzaSyFakeLeakSecret123456"),
+            ("AIzaSyFakeLeakSecret123456",),
+        ),
+        (
+            genai_errors.ClientError(
+                400, {"error": {"message": "API_KEY_INVALID CustomEnvGeminiSecret999"}}
+            ),
+            ("CustomEnvGeminiSecret999",),
+        ),
+        (
+            ChatGoogleGenerativeAIError("404 model not found"),
+            (),
+        ),
+        (openai_auth_err, ("sk-proj-OpenAiSecretLeak999999",)),
+        (anthropic_auth_err, ("sk-ant-AnthropicSecretLeak999999",)),
+    ]
+
+    runner = CliRunner()
+    for err, leaked_secrets in cases:
+
+        async def _raise_provider_error(*_args: Any, _err: Exception = err, **_kwargs: Any) -> Any:
+            raise _err
+
+        monkeypatch.setattr(review_mod, "run_cli_ai_review", _raise_provider_error)
+        res = runner.invoke(cli_app, ["review", "https://github.com/acme/app/pull/42"])
+        assert res.exit_code == 1
+        assert isinstance(res.exception, SystemExit)
+        assert res.stdout == ""
+        assert "PR review failed:" in res.stderr
+        for secret in leaked_secrets:
+            assert secret not in res.stderr
+        if leaked_secrets:
+            assert "[REDACTED]" in res.stderr
+
+    async def _raise_unexpected(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("unexpected internal bug")
+
+    monkeypatch.setattr(review_mod, "run_cli_ai_review", _raise_unexpected)
+    bug_res = runner.invoke(cli_app, ["review", "https://github.com/acme/app/pull/42"])
+    assert bug_res.exit_code != 0
+    assert isinstance(bug_res.exception, RuntimeError)
