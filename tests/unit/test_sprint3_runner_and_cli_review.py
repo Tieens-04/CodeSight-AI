@@ -2209,6 +2209,9 @@ async def test_audit02_10_persist_pr_review_omits_info_suggestion_and_syncs_line
     assert by_path["src/crit.py"].suggestion_code is None
     assert by_path["src/crit.py"].start_line == 30
     assert by_path["src/crit.py"].end_line == 32
+
+
+@pytest.mark.asyncio
 async def test_audit02_02_persist_and_sprint3_runner_do_not_downgrade_newer_completed_review(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
