@@ -949,3 +949,50 @@ async def test_publisher_401_refreshes_and_retries_once_without_looping_static_p
             await pub_pat.create_check_run("acme/app", head_sha="pat000", installation_id=None)
     assert exc_pat.value.status_code == 401
     assert pat_calls == ["Bearer ghp_static_pat_only"]
+
+
+def test_audit02_11_find_open_fence_and_truncate_follow_commonmark_4_5() -> None:
+    from codesight.vcs.github_publisher import (
+        _TRUNCATION_FOOTER,
+        _find_open_fence,
+        truncate_markdown_body,
+    )
+
+    # 1. Inner ````python has an info string so it must NOT close outer 4-backtick block
+    nested_info = (
+        "Summary header\n"
+        "````markdown\n"
+        "Literal line:\n"
+        "````python\n"
+        "x = 1\n" + ("detail line\n" * 30) + "````\n"
+    )
+    truncated_1 = truncate_markdown_body(nested_info, limit=160)
+    assert len(truncated_1) <= 160
+    assert truncated_1.endswith(f"\n````{_TRUNCATION_FOOTER}")
+
+    # 2. Inline code span ```foo`bar contains backtick in info string -> NOT an opening fence
+    inline_span = "Intro\n```foo`bar\n" + ("plain text line\n" * 20)
+    assert _find_open_fence(inline_span) is None
+    truncated_2 = truncate_markdown_body(inline_span, limit=120)
+    assert len(truncated_2) <= 120
+    assert truncated_2.endswith(_TRUNCATION_FOOTER)
+    assert not truncated_2.endswith(f"\n```{_TRUNCATION_FOOTER}")
+
+    # 3. Tilde fence ~~~foo`bar IS valid per CommonMark §4.5
+    tilde_with_tick = "Intro\n~~~foo`bar\n" + ("code line\n" * 20) + "~~~\n"
+    truncated_3 = truncate_markdown_body(tilde_with_tick, limit=120)
+    assert len(truncated_3) <= 120
+    assert truncated_3.endswith(f"\n~~~{_TRUNCATION_FOOTER}")
+
+    # 4. 4-space or tab indentation does NOT open a fence
+    assert _find_open_fence("    ```python\nx = 1\n") is None
+    assert _find_open_fence("\t```python\nx = 1\n") is None
+
+    # 5. CRLF blocks with trailing spaces on closing fence close cleanly; unclosed CRLF closes
+    crlf_closed = "Header\r\n````markdown\r\nbody\r\n````   \r\n" + ("tail\r\n" * 20)
+    assert _find_open_fence(crlf_closed) is None
+    crlf_unclosed = "Header\r\n````markdown\r\n" + ("body line\r\n" * 20)
+    open_crlf = _find_open_fence(crlf_unclosed)
+    assert open_crlf is not None and open_crlf[0] == "````"
+    truncated_crlf = truncate_markdown_body(crlf_unclosed, limit=120)
+    assert truncated_crlf.endswith(f"\n````{_TRUNCATION_FOOTER}")

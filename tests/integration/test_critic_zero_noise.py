@@ -17,6 +17,7 @@ from codesight.agents.graph import ReviewGraphConfig, run_pr_review_graph
 from codesight.agents.llm_factory import LLMFactory, StructuredInvocationResult
 from codesight.agents.nodes.context_builder import PRReviewContext
 from codesight.agents.nodes.critic_agent import (
+    normalize_critic_verdicts,
     reconcile_critic_findings,
     run_critic_agent,
 )
@@ -26,6 +27,7 @@ from codesight.agents.schemas import (
     DiffBatch,
     FindingCandidate,
     LLMAuditorDraftOutput,
+    LLMCodeSuggestionDraft,
     LLMCriticDraftOutput,
     LLMCriticVerdictDraft,
 )
@@ -942,6 +944,174 @@ class TestCriticZeroNoiseHermetic:
         assert reduced["verified_findings"][0].candidate_id == "b001-sec-000"
         assert reduced["verified_findings"][0].severity == "CRITICAL"
         assert reduced["stripped_suggestions_count"] == 3
+
+    @pytest.mark.asyncio
+    async def test_audit02_06_critic_modify_invalid_suggestion_does_not_revert(
+        self,
+    ) -> None:
+        _, after_sources, batch = _build_mixed_noise_fixture()
+        secret_canary = "AIzaSyCANARYSECRET1234567890"
+        cand = FindingCandidate(
+            candidate_id="b000-sec-000",
+            role="security_auditor",
+            batch_index=0,
+            file_path="src/users/repo.py",
+            start_line=4,
+            end_line=5,
+            severity="CRITICAL",
+            category="sql_injection",
+            title="Unsafe query interpolation",
+            evidence="query interpolates {email}.",
+            confidence=0.95,
+            suggestion=CodeSuggestion(
+                start_line=4,
+                end_line=4,
+                replacement_code='    query = "SELECT 1"',
+                explanation="Original auditor explanation that must NOT leak on MODIFY.",
+            ),
+        )
+
+        # Case A: MODIFY with inverted lines and secret in explanation -> strip, mask, no revert
+        async def _modify_inverted_invoker(
+            role: str,
+            model_name: str,
+            schema: type[BaseModel],
+            messages: list[BaseMessage],
+            config: Any,
+        ) -> StructuredInvocationResult[Any]:
+            return StructuredInvocationResult(
+                parsed=LLMCriticDraftOutput(
+                    verdicts=[
+                        LLMCriticVerdictDraft(
+                            candidate_id="b000-sec-000",
+                            decision="MODIFY",
+                            confidence=0.96,
+                            rationale="Confirmed SQLi; replacement coordinates invalid.",
+                            suggestion=LLMCodeSuggestionDraft(
+                                start_line=10,
+                                end_line=5,
+                                replacement_code="x = 1",
+                                explanation=f"Use safer helper instead of {secret_canary}",
+                            ),
+                        )
+                    ]
+                ),
+                model_name=model_name,
+                input_tokens=100,
+                output_tokens=40,
+                total_tokens=140,
+                estimated_cost_usd=0.0001,
+                latency_ms=5.0,
+                attempts=1,
+            )
+
+        factory_a = LLMFactory(
+            settings=Settings(_env_file=None, langfuse_tracing_enabled=False),
+            structured_invoker=_modify_inverted_invoker,
+        )
+        res_a = await run_critic_agent(
+            batch=batch,
+            candidates=[cand],
+            llm_factory=factory_a,
+            max_user_tokens=10_000,
+            review_context=PRReviewContext(after_sources_by_file=after_sources),
+        )
+        assert res_a.stripped_suggestions_count == 1
+        assert len(res_a.verified_findings) == 1
+        vf_a = res_a.verified_findings[0]
+        assert vf_a.suggestion is None
+        assert vf_a.suggestion_stripped_reason == "invalid_critic_suggestion"
+        assert vf_a.suggestion_explanation is not None
+        assert secret_canary not in vf_a.suggestion_explanation
+        assert "***REDACTED***" in vf_a.suggestion_explanation
+        assert res_a.verdicts[0].invalid_suggestion_explanation is not None
+        assert secret_canary not in res_a.verdicts[0].invalid_suggestion_explanation
+
+        # Case B: MODIFY with start_line=None and explanation=None -> strip, no explanation leak
+        verdicts_b, dropped_b = normalize_critic_verdicts(
+            [
+                LLMCriticVerdictDraft(
+                    candidate_id="b000-sec-000",
+                    decision="MODIFY",
+                    confidence=0.96,
+                    rationale="Missing start_line.",
+                    suggestion=LLMCodeSuggestionDraft(
+                        start_line=None,
+                        end_line=4,
+                        replacement_code="x = 1",
+                        explanation=None,
+                    ),
+                )
+            ],
+            batch_index=0,
+            valid_candidate_ids={"b000-sec-000"},
+        )
+        assert dropped_b == 0
+        assert verdicts_b[0].invalid_suggestion_provided is True
+        verified_b, stripped_b = reconcile_critic_findings(
+            batch=batch,
+            candidates=[cand],
+            verdicts=verdicts_b,
+            review_context=PRReviewContext(after_sources_by_file=after_sources),
+        )
+        assert stripped_b == 1
+        assert verified_b[0].suggestion is None
+        assert verified_b[0].suggestion_stripped_reason == "invalid_critic_suggestion"
+        assert verified_b[0].suggestion_explanation is None
+
+        # Case C: APPROVE with all-empty placeholder draft -> preserves cand.suggestion
+        verdicts_c, _ = normalize_critic_verdicts(
+            [
+                LLMCriticVerdictDraft(
+                    candidate_id="b000-sec-000",
+                    decision="APPROVE",
+                    confidence=0.96,
+                    rationale="Keep auditor suggestion.",
+                    suggestion=LLMCodeSuggestionDraft(),
+                )
+            ],
+            batch_index=0,
+            valid_candidate_ids={"b000-sec-000"},
+        )
+        assert verdicts_c[0].invalid_suggestion_provided is False
+        verified_c, stripped_c = reconcile_critic_findings(
+            batch=batch,
+            candidates=[cand],
+            verdicts=verdicts_c,
+            review_context=PRReviewContext(after_sources_by_file=after_sources),
+        )
+        assert stripped_c == 0
+        assert verified_c[0].suggestion is not None
+        assert verified_c[0].suggestion.replacement_code == '    query = "SELECT 1"'
+
+        # Case D: APPROVE with non-empty malformed draft -> flags invalid and strips
+        verdicts_d, _ = normalize_critic_verdicts(
+            [
+                LLMCriticVerdictDraft(
+                    candidate_id="b000-sec-000",
+                    decision="APPROVE",
+                    confidence=0.96,
+                    rationale="Malformed suggestion attached.",
+                    suggestion=LLMCodeSuggestionDraft(
+                        start_line=10,
+                        end_line=5,
+                        replacement_code="x = 1",
+                    ),
+                )
+            ],
+            batch_index=0,
+            valid_candidate_ids={"b000-sec-000"},
+        )
+        assert verdicts_d[0].invalid_suggestion_provided is True
+        verified_d, stripped_d = reconcile_critic_findings(
+            batch=batch,
+            candidates=[cand],
+            verdicts=verdicts_d,
+            review_context=PRReviewContext(after_sources_by_file=after_sources),
+        )
+        assert stripped_d == 1
+        assert verified_d[0].suggestion is None
+        assert verified_d[0].suggestion_stripped_reason == "invalid_critic_suggestion"
 
 
 @pytest.mark.live

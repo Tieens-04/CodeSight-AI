@@ -70,7 +70,9 @@ _TRUNCATION_FOOTER: Final[str] = "\n\n*(truncated to fit GitHub API length limit
 
 _VALID_CONCLUSIONS: Final[frozenset[str]] = frozenset({"success", "neutral", "failure"})
 _VALID_REVIEW_EVENTS: Final[frozenset[str]] = frozenset({"COMMENT", "APPROVE", "REQUEST_CHANGES"})
-_CODE_FENCE_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^[ \t]*(`{3,}|~{3,})", re.MULTILINE)
+_CODE_FENCE_LINE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?$", re.MULTILINE
+)
 _BACKTICK_RUN_RE: Final[re.Pattern[str]] = re.compile(r"`+")
 _CONTROL_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -172,10 +174,17 @@ def _find_open_fence(text: str) -> tuple[str, int, int] | None:
     open_start = -1
     for match in _CODE_FENCE_LINE_RE.finditer(text):
         marker = match.group(1)
+        trailing = match.group(2)
         if open_fence is None:
+            if marker[0] == "`" and "`" in trailing:
+                continue
             open_fence = marker
             open_start = match.start()
-        elif marker[0] == open_fence[0] and len(marker) >= len(open_fence):
+        elif (
+            marker[0] == open_fence[0]
+            and len(marker) >= len(open_fence)
+            and trailing.strip(" \t") == ""
+        ):
             open_fence = None
             open_start = -1
     if open_fence is None:

@@ -194,11 +194,12 @@ def _sanitize_ts_header_span(
     if end_byte <= start_byte:
         return ""
 
+    skip_id = skip_node.id if skip_node is not None else None
     edits: list[tuple[int, int, bytes]] = []
     stack: list[Node] = [
         child
         for child in reversed(root_node.children)
-        if child is not skip_node and child.start_byte < end_byte and child.end_byte > start_byte
+        if child.id != skip_id and child.start_byte < end_byte and child.end_byte > start_byte
     ]
     while stack:
         current = stack.pop()
@@ -225,18 +226,14 @@ def _sanitize_ts_header_span(
                     edits.append((eq_start, eq_end, b""))
                 for child in reversed(current.children):
                     if (
-                        child is not skip_node
+                        child.id != skip_id
                         and child.end_byte <= eq.start_byte
                         and child.end_byte > start_byte
                     ):
                         stack.append(child)
                 continue
         for child in reversed(current.children):
-            if (
-                child is not skip_node
-                and child.start_byte < end_byte
-                and child.end_byte > start_byte
-            ):
+            if child.id != skip_id and child.start_byte < end_byte and child.end_byte > start_byte:
                 stack.append(child)
 
     if not edits:

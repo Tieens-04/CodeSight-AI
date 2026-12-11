@@ -9,7 +9,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from codesight.agents.schemas import CodeSuggestion, VerifiedFinding
+from codesight.agents.schemas import CodeSuggestion, VerifiedFinding, neutralize_suggestion_fences
 from codesight.ast_engine.suggestion_validator import (
     SuggestionValidationResult,
     TreeSitterSuggestionValidator,
@@ -18,10 +18,13 @@ from codesight.ast_engine.suggestion_validator import (
 from codesight.core.config import Settings
 from codesight.diff.models import ParsedFileDiff, ParsedPullRequestDiff, PatchFileEntry
 from codesight.diff.smart_diff_parser import SmartDiffParser
+from codesight.scoring.report_composer import _render_info_summary_body
 from codesight.vcs.github_auth import GitHubAuthProvider
 from codesight.vcs.github_publisher import (
+    DowngradedComment,
     GitHubReviewPublisher,
     ReviewCommentDraft,
+    _format_downgraded_bullet,
     partition_review_comments,
 )
 
@@ -635,3 +638,136 @@ class TestTreeSitterSuggestionValidator:
         sent_comment = captured_payloads[0]["comments"][0]
         assert "```suggestion" not in sent_comment["body"]
         assert "Fix calculation." in sent_comment["body"]
+
+    def test_audit02_05_nested_blockquote_and_list_suggestion_fences_stripped_and_neutralized(
+        self,
+    ) -> None:
+        source = "def f(x: int) -> int:\n    return x + 1\n"
+        patch = "@@ -1,2 +1,2 @@\n def f(x: int) -> int:\n+    return x + 1\n"
+        _, pf = _parse_single_file_diff("src/f.py", patch)
+        validator = TreeSitterSuggestionValidator()
+
+        nested_cases = [
+            (
+                "Before.\n\n> ```suggestion\n> def broken(((\n> ```\n\nAfter.",
+                "Before.",
+                "After.",
+            ),
+            (
+                "Intro.\n\n> > ~~~suggestion\n> > bad\n> > ~~~\n\nOutro.",
+                "Intro.",
+                "Outro.",
+            ),
+            (
+                "Explain.\n\n1. Fix:\n    ```suggestion\n    def broken(((\n    ```\n\nAfter.",
+                "Explain.",
+                "After.",
+            ),
+            (
+                "Note.\n\n- ```suggestion\n  def broken(((\n  ```\n\nKeep.",
+                "Note.",
+                "Keep.",
+            ),
+            (
+                "Before.\n\n> ```suggestion\n> def broken(((\n\nOutside prose.",
+                "Before.",
+                "Outside prose.",
+            ),
+            (
+                "Start.\n\n> ```suggestion\n> x\n> ~~~\n> ```\n\nTail.",
+                "Start.",
+                "Tail.",
+            ),
+        ]
+        for body, expected_head, expected_tail in nested_cases:
+            cleaned, stripped, reason = validator.sanitize_markdown_comment(
+                "src/f.py",
+                body,
+                start_line=None,
+                line=2,
+                after_source=source,
+                parsed_file=pf,
+            )
+            assert stripped is True
+            assert reason == "nested_suggestion_fence"
+            assert "suggestion" not in cleaned.lower()
+            assert expected_head in cleaned
+            assert expected_tail in cleaned
+
+        # Unclosed blockquote suggestion followed by top-level suggestion strips BOTH
+        multi_body = (
+            "Before.\n\n> ```suggestion\n> def broken(((\n\n"
+            "```suggestion\n  def also_broken(((\n```\n\nAfter."
+        )
+        cleaned_multi, stripped_multi, reason_multi = validator.sanitize_markdown_comment(
+            "src/f.py",
+            multi_body,
+            start_line=None,
+            line=2,
+            after_source=source,
+            parsed_file=pf,
+        )
+        assert stripped_multi is True
+        assert reason_multi == "multiple_suggestion_blocks"
+        assert "suggestion" not in cleaned_multi.lower()
+        assert "Before." in cleaned_multi
+        assert "After." in cleaned_multi
+
+        # Backtick in info string inside blockquote is NOT a suggestion fence per CommonMark §4.5
+        inline_bt = "Keep.\n\n> ```suggestion`inline\n> x\n> ```\n\nEnd."
+        cleaned_bt, stripped_bt, reason_bt = validator.sanitize_markdown_comment(
+            "src/f.py",
+            inline_bt,
+            start_line=None,
+            line=2,
+            after_source=source,
+            parsed_file=pf,
+        )
+        assert stripped_bt is False
+        assert reason_bt is None
+        assert cleaned_bt == inline_bt
+
+        # Neutralization across prose renderers
+        for fence_sample in (
+            "> ```suggestion\n> bad()\n> ```",
+            "> > ~~~suggestion\n> > bad()\n> > ~~~",
+            "- ```suggestion\n  bad()\n  ```",
+            "1. ```suggestion\n    bad()\n    ```",
+            "    ```suggestion\n    bad()\n    ```",
+        ):
+            neutralized = neutralize_suggestion_fences(fence_sample)
+            assert "suggestion" not in neutralized.lower()
+
+        assert neutralize_suggestion_fences("```suggestions\nok\n```") == "```suggestions\nok\n```"
+
+        vf = VerifiedFinding(
+            candidate_id="b000-sec-001",
+            role="security_auditor",
+            batch_index=0,
+            file_path="src/f.py",
+            start_line=2,
+            end_line=2,
+            severity="INFO",
+            category="security",
+            title="Check\n> ```suggestion\nbad()\n> ```",
+            evidence="Evidence\n- ```suggestion\nbad2()\n```",
+            confidence=0.9,
+            rationale="Verified\n1. ```suggestion\nbad3()\n```",
+            suggestion_explanation="Note\n    ```suggestion\nbad4()\n```",
+        )
+        rendered_body = vf.render_markdown_body()
+        assert "suggestion" not in rendered_body.lower()
+        rendered_info = _render_info_summary_body(vf)
+        assert "suggestion" not in rendered_info.lower()
+        downgraded = _format_downgraded_bullet(
+            DowngradedComment(
+                draft=ReviewCommentDraft(
+                    path="src/f.py",
+                    line=2,
+                    body="Note\n> ```suggestion\nbad()\n> ```",
+                    severity="WARNING",
+                ),
+                reason="outside_diff_hunk",
+            )
+        )
+        assert "suggestion" not in downgraded.lower()

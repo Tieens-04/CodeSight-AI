@@ -223,6 +223,7 @@ class _FakeFindingRow:
     suggestion_code: str | None
     accepted_on_merge: bool | None = None
     head_sha: str = "headsha-1"
+    severity: str = "WARNING"
 
 
 class _FakeScalarResult:
@@ -296,9 +297,19 @@ class _FakeSession:
             )
             return _FakeExecResult([], scalar_one_or_none_val=matched_id)
         if "JOIN pr_reviews" in sql_text:
+            rows_out = self._rows
+            if "review_findings.severity IN" in sql_text:
+                compiled_params = stmt.compile().params
+                allowed_severities = {
+                    item
+                    for key, val in compiled_params.items()
+                    if key.startswith("severity") and isinstance(val, (list, tuple, set))
+                    for item in val
+                }
+                rows_out = [row for row in rows_out if row.severity in allowed_severities]
             return _FakeExecResult(
-                self._rows,
-                tuple_rows=[(row, row.head_sha) for row in self._rows],
+                rows_out,
+                tuple_rows=[(row, row.head_sha) for row in rows_out],
             )
         id_filter: set[uuid.UUID] = set()
         for val in stmt.compile().params.values():
@@ -970,3 +981,75 @@ async def test_tracker_in_memory_sources_missing_files_do_not_call_github_api() 
     assert rows[0].accepted_on_merge is True
     assert rows[1].accepted_on_merge is False
     assert rows[2].accepted_on_merge is None
+
+
+@pytest.mark.asyncio
+async def test_audit02_10_tracker_excludes_info_findings_in_sql_and_tracking() -> None:
+    from typing import cast
+
+    from sqlalchemy.dialects import postgresql
+
+    warn_row = _FakeFindingRow(
+        id=uuid.uuid4(),
+        file_path="src/warn.py",
+        start_line=2,
+        end_line=2,
+        suggestion_code="return validate_ok()",
+        head_sha="sha-head-info-filter",
+        severity="WARNING",
+    )
+    info_row = _FakeFindingRow(
+        id=uuid.uuid4(),
+        file_path="src/info.py",
+        start_line=2,
+        end_line=2,
+        suggestion_code="return hidden_info_fix()",
+        head_sha="sha-head-info-filter",
+        severity="INFO",
+    )
+    factory = _FakeSessionFactory([warn_row, info_row], known_head_shas={"sha-head-info-filter"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(404))
+    ) as client:
+        fetcher = GitHubBlobFetcher(
+            auth_provider=None,
+            http_client=client,
+            allow_public_fallback=True,
+        )
+        tracker = SuggestionAcceptanceTracker(factory, fetcher)  # type: ignore[arg-type]
+        summary = await tracker.track_merged_pr(
+            repo_id=uuid.uuid4(),
+            repo_full_name="Tieens-04/CodeSight-AI",
+            pr_number=34,
+            merge_commit_sha="deadbeef" * 5,
+            base_ref="main",
+            pr_head_sha="sha-head-info-filter",
+            in_memory_sources={
+                "src/warn.py": "def fn():\n    return validate_ok()\n",
+                "src/info.py": "def fn():\n    return original_info()\n",
+            },
+            head_in_memory_sources={
+                "src/warn.py": "def fn():\n    return False\n",
+                "src/info.py": "def fn():\n    return original_info()\n",
+            },
+        )
+
+    join_stmts = [
+        stmt
+        for sess in factory.sessions
+        for stmt in sess.executed
+        if "JOIN pr_reviews" in str(stmt)
+    ]
+    assert len(join_stmts) == 1
+    pg_dialect = cast(Any, postgresql.dialect)()
+    rendered_sql = str(
+        join_stmts[0].compile(dialect=pg_dialect, compile_kwargs={"literal_binds": True})
+    )
+    assert "review_findings.severity IN ('CRITICAL', 'WARNING')" in rendered_sql
+
+    assert summary.evaluated_count == 1
+    assert summary.accepted_count == 1
+    assert summary.rejected_count == 0
+    assert warn_row.accepted_on_merge is True
+    assert info_row.accepted_on_merge is None

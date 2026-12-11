@@ -210,6 +210,15 @@ _DECISION_ALIASES: Final[dict[str, str]] = {
 }
 
 
+def _has_non_empty_suggestion_draft(draft: LLMCodeSuggestionDraft) -> bool:
+    return (
+        draft.start_line is not None
+        or draft.end_line is not None
+        or bool(draft.replacement_code.strip())
+        or bool((draft.explanation or "").strip())
+    )
+
+
 def normalize_critic_verdicts(
     verdicts: Sequence[CriticVerdict | LLMCriticVerdictDraft],
     *,
@@ -239,6 +248,16 @@ def normalize_critic_verdicts(
                 adjusted_severity = cleaned_sev
         raw_decision = item.decision.strip().upper()
         canonical_decision = _DECISION_ALIASES.get(raw_decision, raw_decision)
+        invalid_suggestion_provided = (
+            item.suggestion is not None
+            and valid_suggestion is None
+            and (canonical_decision == "MODIFY" or _has_non_empty_suggestion_draft(item.suggestion))
+        )
+        invalid_suggestion_explanation = (
+            item.suggestion.explanation
+            if invalid_suggestion_provided and item.suggestion is not None
+            else None
+        )
         try:
             verdict = CriticVerdict.model_validate(
                 {
@@ -249,6 +268,8 @@ def normalize_critic_verdicts(
                     "confidence": item.confidence,
                     "adjusted_severity": adjusted_severity,
                     "suggestion": valid_suggestion,
+                    "invalid_suggestion_provided": invalid_suggestion_provided,
+                    "invalid_suggestion_explanation": invalid_suggestion_explanation,
                 }
             )
         except ValidationError:
@@ -607,6 +628,18 @@ def reconcile_critic_findings(
                             preserved_explanation,
                             extra_literals=resolved_secrets,
                         )
+        elif verdict.invalid_suggestion_provided:
+            raw_suggestion = None
+            stripped_suggestions += 1
+            stripped_reason = "invalid_critic_suggestion"
+            preserved_explanation = (
+                mask_sensitive_values(
+                    verdict.invalid_suggestion_explanation,
+                    extra_literals=resolved_secrets,
+                )
+                if verdict.invalid_suggestion_explanation is not None
+                else None
+            )
 
         final_suggestion: CodeSuggestion | None = None
         if raw_suggestion is not None:
@@ -692,11 +725,17 @@ def _mask_verdicts(
                     else None
                 ),
             )
+        masked_invalid_expl = (
+            mask_sensitive_values(v.invalid_suggestion_explanation, extra_literals=secret_literals)
+            if v.invalid_suggestion_explanation is not None
+            else None
+        )
         masked.append(
             v.model_copy(
                 update={
                     "rationale": mask_sensitive_values(v.rationale, extra_literals=secret_literals),
                     "suggestion": masked_sugg,
+                    "invalid_suggestion_explanation": masked_invalid_expl,
                 }
             )
         )

@@ -23,7 +23,7 @@ type TelemetryState = Literal["disabled", "active", "degraded"]
 
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _SUGGESTION_FENCE_RE = re.compile(
-    r"^([ \t]*(?:`{3,}|~{3,}))[ \t]*suggestion\b",
+    r"^([ \t]*(?:>[ \t]*|(?:[-+*]|\d{1,9}[.)])[ \t]+)*(?:`{3,}|~{3,}))[ \t]*suggestion\b",
     re.MULTILINE | re.IGNORECASE,
 )
 
@@ -149,6 +149,8 @@ class CriticVerdict(BaseModel):
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     adjusted_severity: FindingSeverity | None = None
     suggestion: CodeSuggestion | None = None
+    invalid_suggestion_provided: bool = False
+    invalid_suggestion_explanation: str | None = None
 
     @field_validator("batch_index", mode="before")
     @classmethod

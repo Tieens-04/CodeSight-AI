@@ -331,6 +331,7 @@ class SuggestionAcceptanceTracker:
                 PRReview.repo_id == repo_id,
                 PRReview.pr_number == pr_number,
                 PRReview.status.in_(("completed", "superseded")),
+                ReviewFinding.severity.in_(("CRITICAL", "WARNING")),
                 ReviewFinding.suggestion_code.is_not(None),
                 ReviewFinding.accepted_on_merge.is_(None),
             )

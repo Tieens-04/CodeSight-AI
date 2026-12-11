@@ -766,19 +766,30 @@ async def persist_pr_review_result(
 
         if result is not None:
             for finding in result.verified_findings:
+                inline_suggestion = (
+                    finding.suggestion if finding.severity in {"CRITICAL", "WARNING"} else None
+                )
                 session.add(
                     ReviewFinding(
                         pr_review_id=pr_review.id,
                         file_path=finding.file_path[:1024],
-                        start_line=finding.start_line,
-                        end_line=finding.end_line,
+                        start_line=(
+                            inline_suggestion.start_line
+                            if inline_suggestion is not None
+                            else finding.start_line
+                        ),
+                        end_line=(
+                            inline_suggestion.end_line
+                            if inline_suggestion is not None
+                            else finding.end_line
+                        ),
                         severity=finding.severity,
                         category=finding.category[:64],
                         confidence=finding.confidence,
                         message=finding.render_markdown_body(),
                         suggestion_code=(
-                            finding.suggestion.replacement_code
-                            if finding.suggestion is not None
+                            inline_suggestion.replacement_code
+                            if inline_suggestion is not None
                             else None
                         ),
                     )
