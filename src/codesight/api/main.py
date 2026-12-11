@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import asyncpg
 import redis.asyncio as redis_async
 import sqlalchemy.exc as sa_exc
 import structlog
@@ -27,6 +28,7 @@ from codesight.api.routes.webhooks import (
     router as webhooks_router,
 )
 from codesight.core.config import Settings, get_settings
+from codesight.core.errors import DatabaseUnavailableError
 from codesight.core.logging import (
     bind_trace_id,
     clear_trace_context,
@@ -174,7 +176,10 @@ def create_app(
     application.add_middleware(TraceIdMiddleware)
 
     @application.exception_handler(sa_exc.SQLAlchemyError)
-    async def _handle_sqlalchemy_error(request: Request, exc: Exception) -> JSONResponse:
+    @application.exception_handler(asyncpg.PostgresError)
+    @application.exception_handler(asyncpg.InterfaceError)
+    @application.exception_handler(DatabaseUnavailableError)
+    async def _handle_database_error(request: Request, exc: Exception) -> JSONResponse:
         logger.error(
             "database_request_failed",
             method=request.method,
