@@ -4347,3 +4347,136 @@ async def test_audit02_04_indexer_401_without_installation_id_static_pat_and_con
     assert all(raw == b"x = 1\n" for _, raw in results)
     assert auth3.repo_invalidations == ["acme/app"]
     assert auth3.auth_calls == 2
+
+
+def test_audit02_14_cli_index_handles_asyncpg_connect_errors_and_redacts_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncpg
+
+    runner = CliRunner()
+    monkeypatch.setattr("codesight.cli.commands.index.get_settings", lambda: _make_settings())
+
+    dsn_pw = "SuperDbSecretPass99"
+    cases: list[tuple[Exception, tuple[str, ...]]] = [
+        (
+            asyncpg.InvalidPasswordError(
+                f"password authentication failed for postgresql://csuser:{dsn_pw}@localhost:5433/codesight"
+            ),
+            (dsn_pw,),
+        ),
+        (asyncpg.InvalidCatalogNameError("database codesight does not exist"), ()),
+        (asyncpg.CannotConnectNowError("the database system is starting up"), ()),
+        (asyncpg.InterfaceError("cannot perform operation: connection is closed"), ()),
+    ]
+
+    for err, leaked_secrets in cases:
+
+        async def _raise_pg(*_args: Any, _err: Exception = err, **_kwargs: Any) -> Any:
+            raise _err
+
+        monkeypatch.setattr("codesight.cli.commands.index.run_cli_index", _raise_pg)
+        res = runner.invoke(cli_app, ["index", "acme/demo"])
+        assert res.exit_code == 1
+        assert isinstance(res.exception, SystemExit)
+        assert res.stdout == ""
+        assert "Indexing failed:" in res.stderr
+        for secret in leaked_secrets:
+            assert secret not in res.stderr
+        if leaked_secrets:
+            assert "[REDACTED]" in res.stderr
+
+    async def _raise_unexpected(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("unexpected internal bug")
+
+    monkeypatch.setattr("codesight.cli.commands.index.run_cli_index", _raise_unexpected)
+    bug_res = runner.invoke(cli_app, ["index", "acme/demo"])
+    assert bug_res.exit_code != 0
+    assert isinstance(bug_res.exception, RuntimeError)
+
+
+@pytest.mark.asyncio
+async def test_audit02_14_run_cli_index_isolates_owned_teardown_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codesight.cli.commands.index import run_cli_index
+    from codesight.rag.indexer import RepoIndexError
+
+    async def _run_case(*, fail_index: bool) -> None:
+        closed: list[str] = []
+
+        class _FakeOwnedHttp:
+            async def aclose(self) -> None:
+                closed.append("http")
+
+        class _FakeOwnedEngine:
+            async def dispose(self) -> None:
+                closed.append("engine")
+
+        class _FakeOwnedStore:
+            async def aclose(self) -> None:
+                raise RuntimeError("store close boom")
+
+        class _FakeOwnedEmbedder:
+            async def aclose(self) -> None:
+                raise RuntimeError("embedder close boom")
+
+        class _FakeOwnedRedis:
+            async def aclose(self) -> None:
+                closed.append("redis")
+
+        class _FakeAuth:
+            def __init__(self, _settings: Any, **_kwargs: Any) -> None:
+                pass
+
+        class _FakeIndexer:
+            def __init__(self, **_kwargs: Any) -> None:
+                pass
+
+            async def index_repository(self, *_args: Any, **_kwargs: Any) -> Any:
+                if fail_index:
+                    raise RepoIndexError("index failed")
+                return SimpleNamespace(repo_full_name="acme/demo", persisted_cursor=True)
+
+            async def aclose(self) -> None:
+                closed.append("indexer")
+
+        settings = _make_settings()
+        monkeypatch.setattr(
+            "codesight.cli.commands.index.httpx.AsyncClient",
+            lambda **_k: _FakeOwnedHttp(),
+        )
+        monkeypatch.setattr(
+            "codesight.cli.commands.index.create_db_engine",
+            lambda _s: _FakeOwnedEngine(),
+        )
+        monkeypatch.setattr(
+            "codesight.cli.commands.index.create_session_factory",
+            lambda _e: object(),
+        )
+        monkeypatch.setattr(
+            "codesight.cli.commands.index.QdrantZeroCodeStore",
+            lambda **_k: _FakeOwnedStore(),
+        )
+        monkeypatch.setattr(
+            "codesight.cli.commands.index.GeminiEmbedder",
+            lambda **_k: _FakeOwnedEmbedder(),
+        )
+        monkeypatch.setattr(
+            "codesight.cli.commands.index.redis_async.from_url",
+            lambda *_a, **_k: _FakeOwnedRedis(),
+        )
+        monkeypatch.setattr("codesight.cli.commands.index.GitHubAuthProvider", _FakeAuth)
+        monkeypatch.setattr("codesight.cli.commands.index.InitialRepoIndexer", _FakeIndexer)
+
+        if fail_index:
+            with pytest.raises(RepoIndexError, match="index failed"):
+                await run_cli_index("acme/demo", settings=settings)
+        else:
+            report = await run_cli_index("acme/demo", settings=settings)
+            assert report.repo_full_name == "acme/demo"
+
+        assert set(closed) == {"indexer", "redis", "http", "engine"}
+
+    await _run_case(fail_index=False)
+    await _run_case(fail_index=True)

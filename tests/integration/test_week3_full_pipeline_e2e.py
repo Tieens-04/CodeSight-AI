@@ -1280,7 +1280,11 @@ async def _cleanup_m3_resources(
             try:
                 await redis_client.delete("gh_inst_token:91022")
                 for rid in repo_ids:
-                    for pattern in (f"pr_active*:{rid}:*", f"file_review:{rid}:*"):
+                    for pattern in (
+                        f"pr_active*:{rid}:*",
+                        f"file_review:{rid}:*",
+                        f"pr_publish_receipt:{rid}:*",
+                    ):
                         keys = [str(k) async for k in redis_client.scan_iter(match=pattern)]
                         if keys:
                             await redis_client.delete(*keys)

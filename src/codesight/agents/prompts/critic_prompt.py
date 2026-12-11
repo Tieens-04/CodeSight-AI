@@ -21,8 +21,3 @@ CRITIC_SYSTEM_PROMPT: Final[str] = (
     "3. Score confidence 0.0-1.0 (only >=0.75 ships), assign severity "
     "(CRITICAL, WARNING, INFO), and keep or refine syntax-safe suggestions."
 )
-
-
-def get_critic_system_prompt() -> str:
-    """Return the versioned system prompt for the centralized Critic Agent node."""
-    return CRITIC_SYSTEM_PROMPT

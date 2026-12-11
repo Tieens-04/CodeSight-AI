@@ -249,6 +249,17 @@ def _make_hermetic_llm_factory(settings: Settings) -> LLMFactory:
     return LLMFactory(settings=settings, structured_invoker=_fake_invoker, rng=random.Random(42))
 
 
+async def _cleanup_repo_redis_keys(redis_client: redis_async.Redis, repo_id: str) -> None:
+    for pattern in (
+        f"{SHA_CACHE_KEY_PREFIX}:{repo_id}:*",
+        f"pr_active*:{repo_id}:*",
+        f"pr_publish_receipt:{repo_id}:*",
+    ):
+        keys = [str(k) async for k in redis_client.scan_iter(match=pattern)]
+        if keys:
+            await redis_client.delete(*keys)
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_ca26_3stage_concurrency_overlap_and_deferred_flush(
@@ -334,6 +345,7 @@ async def test_ca26_3stage_concurrency_overlap_and_deferred_flush(
         client=SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace())),  # type: ignore[arg-type]
     )
     delivery_id = f"ca26-stage-{int(time.time() * 1000)}"
+    repo_id = str(uuid.uuid4())
 
     try:
         async with httpx.AsyncClient(transport=transport) as http_client:
@@ -347,7 +359,7 @@ async def test_ca26_3stage_concurrency_overlap_and_deferred_flush(
             )
             res = await runner.execute(
                 {
-                    "repo_id": str(uuid.uuid4()),
+                    "repo_id": repo_id,
                     "repo_full_name": "acme/repo",
                     "pr_number": 1,
                     "head_sha": "b" * 40,
@@ -361,7 +373,10 @@ async def test_ca26_3stage_concurrency_overlap_and_deferred_flush(
         try:
             await qdrant_store.aclose()
         finally:
-            await redis_client.aclose()
+            try:
+                await _cleanup_repo_redis_keys(redis_client, repo_id)
+            finally:
+                await redis_client.aclose()
 
     assert len(published_reviews) == 1
     assert len(completed_checks) == 1
@@ -706,11 +721,7 @@ async def test_ca26_huge_pr_over_40_files_risk_cap_max_batches_and_no_sha_cache(
     )
     repo_id = "22222222-2222-2222-2222-222222222222"
     head_sha = "d" * 40
-    existing_keys = [
-        k async for k in redis_client.scan_iter(match=f"{SHA_CACHE_KEY_PREFIX}:{repo_id}:*")
-    ]
-    if existing_keys:
-        await redis_client.delete(*existing_keys)
+    await _cleanup_repo_redis_keys(redis_client, repo_id)
 
     try:
         async with httpx.AsyncClient(transport=transport) as http_client:
@@ -749,7 +760,10 @@ async def test_ca26_huge_pr_over_40_files_risk_cap_max_batches_and_no_sha_cache(
         ]
         assert written_keys == []
     finally:
-        await redis_client.aclose()
+        try:
+            await _cleanup_repo_redis_keys(redis_client, repo_id)
+        finally:
+            await redis_client.aclose()
 
 
 @pytest.mark.integration
@@ -808,6 +822,7 @@ async def test_ca26_malformed_yaml_and_nfr3_zero_secret_logs_and_zero_temp_files
     redis_client = redis_async.Redis.from_url(
         settings.redis_url, decode_responses=True, socket_timeout=1.5
     )
+    repo_id = str(uuid.uuid4())
 
     try:
         async with httpx.AsyncClient(transport=transport) as http_client:
@@ -819,7 +834,7 @@ async def test_ca26_malformed_yaml_and_nfr3_zero_secret_logs_and_zero_temp_files
             )
             res = await runner.execute(
                 {
-                    "repo_id": str(uuid.uuid4()),
+                    "repo_id": repo_id,
                     "repo_full_name": "acme/repo",
                     "pr_number": 1,
                     "head_sha": "f" * 40,
@@ -830,7 +845,10 @@ async def test_ca26_malformed_yaml_and_nfr3_zero_secret_logs_and_zero_temp_files
             )
             assert res["status"] == "completed"
     finally:
-        await redis_client.aclose()
+        try:
+            await _cleanup_repo_redis_keys(redis_client, repo_id)
+        finally:
+            await redis_client.aclose()
 
     # Emit real log + exception records containing all 5 secrets to verify redaction actually runs.
     audit_log = logging.getLogger("codesight.ca26.audit_probe")

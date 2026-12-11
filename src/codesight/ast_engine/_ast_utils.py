@@ -106,55 +106,6 @@ def append_unique(target: list[str], seen: set[str], value: str) -> None:
         target.append(value)
 
 
-def strip_comments_in_span(
-    root_node: Node,
-    start_byte: int,
-    end_byte: int,
-    source_bytes: bytes,
-    *,
-    skip_node: Node | None = None,
-) -> str:
-    """Extract UTF-8 text in `[start_byte, end_byte)` with all AST `comment` nodes stripped."""
-    if end_byte <= start_byte:
-        return ""
-
-    comment_spans: list[tuple[int, int]] = []
-    stack: list[Node] = [
-        child
-        for child in reversed(root_node.children)
-        if child is not skip_node and child.start_byte < end_byte and child.end_byte > start_byte
-    ]
-    while stack:
-        current = stack.pop()
-        if current.type == "comment":
-            c_start = max(current.start_byte, start_byte)
-            c_end = min(current.end_byte, end_byte)
-            if c_end > c_start:
-                comment_spans.append((c_start, c_end))
-            continue
-        for child in reversed(current.children):
-            if (
-                child is not skip_node
-                and child.start_byte < end_byte
-                and child.end_byte > start_byte
-            ):
-                stack.append(child)
-
-    if not comment_spans:
-        return source_bytes[start_byte:end_byte].decode("utf-8", errors="replace")
-
-    comment_spans.sort()
-    parts: list[bytes] = []
-    cursor = start_byte
-    for c_start, c_end in comment_spans:
-        if c_start > cursor:
-            parts.append(source_bytes[cursor:c_start])
-        cursor = max(cursor, c_end)
-    if cursor < end_byte:
-        parts.append(source_bytes[cursor:end_byte])
-    return b"".join(parts).decode("utf-8", errors="replace")
-
-
 def _collect_child_blocks(
     compound_node: Node,
     *,

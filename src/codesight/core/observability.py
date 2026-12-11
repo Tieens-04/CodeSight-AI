@@ -836,24 +836,6 @@ class LangfuseTraceSession:
         """Return active LangChain callbacks (empty when telemetry is disabled)."""
         return (self._handler,) if self._handler is not None else ()
 
-    async def afetch_trace_url(self, *, timeout_seconds: float = 3.0) -> str | None:
-        """Fetch Langfuse trace UI URL off the event loop (for diagnostics/smoke runs)."""
-        if self._client is None or self._telemetry_status.trace_id is None:
-            return None
-        trace_id = self._telemetry_status.trace_id
-        try:
-            url = await asyncio.wait_for(
-                asyncio.to_thread(self._client.get_trace_url, trace_id=trace_id),
-                timeout=timeout_seconds,
-            )
-            if url:
-                self._telemetry_status = self._telemetry_status.model_copy(
-                    update={"trace_url": url}
-                )
-            return url
-        except Exception:
-            return None
-
     def flush_and_close(self) -> TelemetryStatus:
         """Flush pending Langfuse spans synchronously, recording degraded status on failure."""
         if self._closed:
