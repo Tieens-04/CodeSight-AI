@@ -78,3 +78,63 @@ def test_agents_lazy_exports_preserve_public_api() -> None:
         assert hasattr(agents_pkg, name)
     assert "LLMFactory" in dir(agents_pkg)
     assert importlib.import_module("codesight.agents").LLMFactory is agents_pkg.LLMFactory
+
+
+def test_worker_celery_app_import_keeps_heavy_dependencies_lazy() -> None:
+    script = """
+import sys
+import codesight.worker.celery_app as mod
+
+expected_tasks = {
+    "codesight.ping",
+    "codesight.webhook.handle_pr_event",
+    "codesight.webhook.handle_push_event",
+    "codesight.indexing.sync_default_branch",
+    "codesight.webhook.handle_pr_merged",
+}
+missing = expected_tasks - set(mod.celery_app.tasks)
+assert not missing, f"Missing Celery tasks: {missing}"
+
+forbidden = [
+    "codesight.agents.llm_factory",
+    "langchain_google_genai",
+    "codesight.rag.qdrant_store",
+    "codesight.rag.embedder",
+    "codesight.worker.pr_review_runner",
+    "codesight.worker.tasks.indexing_tasks",
+    "codesight.worker.lifecycle",
+    "sqlalchemy",
+    "qdrant_client",
+]
+loaded = [name for name in forbidden if name in sys.modules]
+assert not loaded, f"Heavy dependencies loaded eagerly at import: {loaded}"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+def test_worker_lazy_exports_preserve_public_api() -> None:
+    import codesight.worker as worker_pkg
+    import codesight.worker.celery_app as celery_app_mod
+
+    for name in worker_pkg.__all__:
+        assert hasattr(worker_pkg, name)
+    assert "handle_pr_event" in dir(worker_pkg)
+    assert (
+        importlib.import_module("codesight.worker").handle_pr_event
+        is celery_app_mod.handle_pr_event
+    )
+
+    missing_worker_attr = "_nonexistent_worker_symbol"
+    missing_celery_attr = "_nonexistent_celery_symbol"
+    with pytest.raises(AttributeError):
+        _ = getattr(worker_pkg, missing_worker_attr)
+    with pytest.raises(AttributeError):
+        _ = getattr(celery_app_mod, missing_celery_attr)

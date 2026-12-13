@@ -1189,7 +1189,7 @@ def _assert_patched_repos_build_and_test(
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(content, encoding="utf-8")
         proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q"],
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:deepeval"],
             cwd=str(py_ws),
             capture_output=True,
             text=True,

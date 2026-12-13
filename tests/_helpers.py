@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import threading
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -79,6 +80,27 @@ def sign_github_body(raw_body: bytes, secret: str) -> str:
     """Compute GitHub X-Hub-Signature-256 header value."""
     digest = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
     return f"sha256={digest}"
+
+
+@contextlib.contextmanager
+def pause_coverage_tracer() -> Iterator[None]:
+    """Pause coverage.py tracing strictly during timed SLA measurements."""
+    try:
+        import coverage
+    except ImportError:
+        yield
+        return
+
+    active_cov = coverage.Coverage.current()
+    if active_cov is None:
+        yield
+        return
+
+    active_cov.stop()
+    try:
+        yield
+    finally:
+        active_cov.start()
 
 
 class RecordingCelery:

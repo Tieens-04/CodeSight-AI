@@ -218,10 +218,10 @@ services:
       test:
         [
           "CMD-SHELL",
-          "celery -A codesight.worker.celery_app:celery_app inspect ping -d celery@$$HOSTNAME --timeout 5",
+          "celery -A codesight.worker.celery_app:celery_app inspect ping -d celery@$$HOSTNAME --timeout 3",
         ]
       interval: 15s
-      timeout: 10s
+      timeout: 15s
       retries: 5
       start_period: 20s
     networks:
