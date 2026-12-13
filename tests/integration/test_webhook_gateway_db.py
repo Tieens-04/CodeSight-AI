@@ -710,6 +710,11 @@ async def test_webhook_gateway_warm_mean_latency_under_100ms(
                 if keys:
                     await redis_client.delete(*keys)
             await redis_client.delete(bench_queue)
+            kombu_keys = [
+                str(k) async for k in redis_client.scan_iter(match=f"_kombu.binding.{bench_queue}*")
+            ]
+            if kombu_keys:
+                await redis_client.delete(*kombu_keys)
         finally:
             await redis_client.aclose()
             bench_celery.close()
@@ -1457,5 +1462,121 @@ async def test_audit03_01_webhook_rejects_control_chars_and_oversize_base_ref(
         assert dispatcher.pr_calls == []
         assert dispatcher.pr_merged_calls == []
         assert dispatcher.push_calls == []
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_warm_webhook_skips_savepoint_and_uses_autocommit_phase3(
+    isolated_postgres_dsn: str,
+) -> None:
+    """[A04-01] Warm PR webhooks skip SAVEPOINT on unchanged repo and run Phase 3 in AUTOCOMMIT."""
+    engine = create_async_engine(isolated_postgres_dsn, pool_pre_ping=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = create_session_factory(engine)
+
+    sql_statements: list[str] = []
+    commit_count = 0
+
+    @sa.event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _capture_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        sql_statements.append(statement.strip())
+
+    @sa.event.listens_for(engine.sync_engine, "commit")
+    def _capture_commit(_conn: Any) -> None:
+        nonlocal commit_count
+        commit_count += 1
+
+    class _ConditionalDispatcher:
+        async def dispatch_pull_request(self, payload: PRWebhookDispatchPayload) -> str | None:
+            if payload.delivery_id == "deliv-warm-superseded":
+                return None
+            if payload.delivery_id == "deliv-warm-fast-worker":
+                async with session_factory() as worker_session:
+                    await worker_session.execute(
+                        sa.update(WebhookEvent)
+                        .where(WebhookEvent.delivery_id == payload.delivery_id)
+                        .values(status="processed")
+                    )
+                    await worker_session.commit()
+                return "task-fast-worker"
+            return f"task-{payload.delivery_id}"
+
+        async def dispatch_pull_request_merged(
+            self, payload: PRMergedWebhookDispatchPayload
+        ) -> str:
+            return "task-merged"
+
+        async def dispatch_push(self, payload: PushWebhookDispatchPayload) -> str:
+            return "task-push"
+
+    app = create_app(
+        settings=Settings(
+            _env_file=None,
+            github_webhook_secret=SecretStr(TEST_WEBHOOK_SECRET),
+        ),
+        session_factory=session_factory,
+        webhook_dispatcher=_ConditionalDispatcher(),
+    )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+
+            async def _post(delivery_id: str, *, action: str, head_sha: str) -> httpx.Response:
+                raw = json.dumps(_pr_payload(action=action, head_sha=head_sha)).encode("utf-8")
+                return await client.post(
+                    "/api/v1/webhooks/github",
+                    content=raw,
+                    headers={
+                        "X-GitHub-Event": "pull_request",
+                        "X-GitHub-Delivery": delivery_id,
+                        "X-Hub-Signature-256": _sign_body(raw),
+                    },
+                )
+
+            # Seed repository row first
+            seed_resp = await _post("deliv-warm-seed", action="opened", head_sha="seed0001")
+            assert seed_resp.status_code == 202
+
+            # Warm webhook on unchanged repo must avoid SAVEPOINT and commit only Phase 1
+            sql_statements.clear()
+            commit_count = 0
+            warm_resp = await _post("deliv-warm-hit", action="synchronize", head_sha="warm0002")
+            assert warm_resp.status_code == 202
+            assert not any("SAVEPOINT" in stmt.upper() for stmt in sql_statements), sql_statements
+            assert commit_count == 1
+            assert len(sql_statements) <= 3, sql_statements
+
+            # Superseded delivery updates status to 'ignored' via AUTOCOMMIT Phase 3
+            sup_resp = await _post(
+                "deliv-warm-superseded", action="synchronize", head_sha="warm0003"
+            )
+            assert sup_resp.status_code == 200
+
+            # Fast worker finishing before Phase 3 stays 'processed'
+            fast_resp = await _post(
+                "deliv-warm-fast-worker", action="synchronize", head_sha="warm0004"
+            )
+            assert fast_resp.status_code == 202
+
+        async with session_factory() as verify_session:
+            warm_evt = await verify_session.get(WebhookEvent, "deliv-warm-hit")
+            sup_evt = await verify_session.get(WebhookEvent, "deliv-warm-superseded")
+            fast_evt = await verify_session.get(WebhookEvent, "deliv-warm-fast-worker")
+            assert warm_evt is not None and warm_evt.status == "queued"
+            assert sup_evt is not None and sup_evt.status == "ignored"
+            assert fast_evt is not None and fast_evt.status == "processed"
     finally:
         await engine.dispose()
