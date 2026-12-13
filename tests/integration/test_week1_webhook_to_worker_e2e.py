@@ -12,7 +12,6 @@ import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -34,6 +33,7 @@ from codesight.core.logging import configure_logging
 from codesight.db.models import PRReview, Repository, WebhookEvent
 from codesight.db.session import create_session_factory
 from codesight.worker.celery_app import run_pr_webhook_task
+from tests._helpers import RecordingCelery
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 E2E_WEBHOOK_SECRET = "e2e-webhook-secret-ca10"
@@ -92,40 +92,6 @@ def _build_pr_webhook_body(
     if before_sha is not None:
         body["before"] = before_sha
     return body
-
-
-class _RecordingControl:
-    def __init__(self, revoked: list[tuple[str, bool]]) -> None:
-        self._revoked = revoked
-
-    def revoke(self, task_id: str, *, terminate: bool = False) -> None:
-        self._revoked.append((task_id, terminate))
-
-
-class _RecordingCelery:
-    def __init__(self) -> None:
-        self.dispatched: list[dict[str, Any]] = []
-        self.revoked: list[tuple[str, bool]] = []
-        self.control = _RecordingControl(self.revoked)
-
-    def send_task(
-        self,
-        name: str,
-        *,
-        args: tuple[Any, ...] = (),
-        countdown: int = 0,
-        **_: Any,
-    ) -> SimpleNamespace:
-        task_id = f"e2e-task-{len(self.dispatched) + 1}"
-        self.dispatched.append(
-            {
-                "task_id": task_id,
-                "name": name,
-                "payload": dict(args[0]),
-                "countdown": countdown,
-            }
-        )
-        return SimpleNamespace(id=task_id)
 
 
 @contextlib.contextmanager
@@ -193,7 +159,7 @@ async def test_week1_e2e_webhook_ack_latency_under_100ms_and_worker_publishes_ze
         decode_responses=True,
         socket_timeout=1.5,
     )
-    recorder = _RecordingCelery()
+    recorder = RecordingCelery(task_prefix="e2e-task")
     app = create_app(
         settings=settings,
         session_factory=session_factory,
@@ -431,7 +397,7 @@ async def test_week1_e2e_rapid_two_commits_cancel_on_supersede_queued_and_midfli
         decode_responses=True,
         socket_timeout=1.5,
     )
-    recorder = _RecordingCelery()
+    recorder = RecordingCelery(task_prefix="e2e-task")
     app = create_app(
         settings=settings,
         session_factory=session_factory,
@@ -649,7 +615,7 @@ async def test_week1_e2e_duplicate_delivery_files_api_fallback_and_noise_only_pr
         decode_responses=True,
         socket_timeout=1.5,
     )
-    recorder = _RecordingCelery()
+    recorder = RecordingCelery(task_prefix="e2e-task")
     app = create_app(
         settings=settings,
         session_factory=session_factory,

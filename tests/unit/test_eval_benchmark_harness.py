@@ -14,7 +14,7 @@ import pytest
 from evals.cassette import CassetteMissError, CassetteRecorderInvoker, CassetteReplayInvoker
 from evals.judge import AsyncRPMThrottle, DeepEvalJudge, _clamp_score
 from evals.loader import GroundTruthDefect, LoadedGoldenPR, synthesize_unified_diff
-from evals.run_benchmark import _default_factory_builder, run_benchmark
+from evals.run_benchmark import _default_factory_builder, render_benchmark_markdown, run_benchmark
 from langchain_core.messages import BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from pydantic import BaseModel, ValidationError
@@ -908,3 +908,73 @@ async def test_run_benchmark_preserves_manual_section4_on_markdown_overwrite(
     assert "stale" not in final_md
     assert final_md.count("## 4. Milestone 4 Full-Stack Live Demo E2E Verification (`CA-28`)") == 1
     assert final_md.endswith(section4_block)
+
+
+def test_audit03_07_render_benchmark_markdown_requires_positive_total_suggestions() -> None:
+    def _build_report(
+        *, valid_suggestions: int, total_suggestions: int, pass_rate: float
+    ) -> dict[str, Any]:
+        return {
+            "run_id": "2026-12-13T00:00:00Z",
+            "mode": "cassette",
+            "golden_pr_count": 24,
+            "clean_pr_count": 4,
+            "config": {
+                "commit_sha": "abc1234",
+                "auditor_model": "gemini-3.5-flash-lite",
+                "critic_model": "gemini-4-hydrogen",
+                "judge_model": None,
+                "critic_min_confidence": 0.9,
+            },
+            "metrics": {
+                "precision": 0.9,
+                "recall": 0.85,
+                "tp": 18,
+                "fn": 3,
+                "f1": 0.87,
+                "fp": 2,
+                "clean_pr_fp_rate": 0.0,
+                "suggestion_syntax_pass_rate": pass_rate,
+                "valid_suggestions": valid_suggestions,
+                "total_suggestions": total_suggestions,
+                "token_reduction": 0.5,
+                "codesight_tokens_total": 1000,
+                "baseline_tokens_total": 2000,
+                "llm_input_tokens_total": 1500,
+                "mean_faithfulness": None,
+                "judge_errors": 0,
+                "avg_e2e_latency_seconds": None,
+                "p95_e2e_latency_seconds": None,
+            },
+            "per_pr": [],
+        }
+
+    def _syntax_line(md: str) -> str:
+        for line in md.splitlines():
+            if "**Suggestion Syntax Pass Rate**" in line:
+                return line
+        raise AssertionError("Missing Suggestion Syntax Pass Rate row")
+
+    zero_line = _syntax_line(
+        render_benchmark_markdown(
+            _build_report(valid_suggestions=0, total_suggestions=0, pass_rate=1.0)
+        )
+    )
+    assert "(0/0)" in zero_line
+    assert zero_line.endswith("| FAIL |")
+
+    pass_line = _syntax_line(
+        render_benchmark_markdown(
+            _build_report(valid_suggestions=3, total_suggestions=3, pass_rate=1.0)
+        )
+    )
+    assert "(3/3)" in pass_line
+    assert pass_line.endswith("| PASS |")
+
+    partial_line = _syntax_line(
+        render_benchmark_markdown(
+            _build_report(valid_suggestions=2, total_suggestions=3, pass_rate=2 / 3)
+        )
+    )
+    assert "(2/3)" in partial_line
+    assert partial_line.endswith("| FAIL |")

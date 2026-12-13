@@ -97,11 +97,22 @@ class RecordingCelery:
         name: str,
         *,
         args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+        headers: dict[str, Any] | None = None,
         countdown: int = 0,
         **_: Any,
     ) -> SimpleNamespace:
         task_id = f"{self._task_prefix}-{len(self.dispatched) + 1}"
+        payload = dict(args[0]) if args and isinstance(args[0], dict) else {}
         self.dispatched.append(
-            {"task_id": task_id, "name": name, "payload": dict(args[0]), "countdown": countdown}
+            {
+                "task_id": task_id,
+                "name": name,
+                "payload": payload,
+                "args": args,
+                "kwargs": kwargs,
+                "headers": headers,
+                "countdown": countdown,
+            }
         )
         return SimpleNamespace(id=task_id)

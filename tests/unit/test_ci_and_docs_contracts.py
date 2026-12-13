@@ -14,10 +14,13 @@ from typing import Any
 
 import pytest
 import yaml
+from pydantic import SecretStr
 
 import codesight
+from codesight.core.config import Settings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 ADR_DIR = REPO_ROOT / "docs" / "adr"
@@ -580,3 +583,38 @@ def test_preclose_audit_check_git_detects_first_line_modified_env_renames_and_un
     assert "'.env.prod'" in joined
     assert "'certs/my key.key'" in joined
     assert ".env.example" not in joined
+
+
+def test_audit03_06_env_example_parity_with_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify .env.example covers every Settings field once and active defaults match."""
+    line_re = re.compile(r"^(#\s*)?([A-Z][A-Z0-9_]+)=(.*)$")
+    seen_keys: list[str] = []
+    active_keys: set[str] = set()
+
+    for raw_line in ENV_EXAMPLE_PATH.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        match = line_re.match(stripped)
+        if not match:
+            continue
+        is_commented, key, _value = match.groups()
+        seen_keys.append(key)
+        if is_commented is None:
+            active_keys.add(key)
+
+    assert len(seen_keys) == len(set(seen_keys))
+    expected_keys = {name.upper() for name in Settings.model_fields}
+    assert set(seen_keys) == expected_keys
+
+    for env_key in expected_keys:
+        monkeypatch.delenv(env_key, raising=False)
+
+    default_cfg = Settings(_env_file=None)
+    example_cfg = Settings(_env_file=ENV_EXAMPLE_PATH)
+    for key in sorted(active_keys):
+        field_name = key.lower()
+        actual = getattr(example_cfg, field_name)
+        expected = getattr(default_cfg, field_name)
+        if isinstance(actual, SecretStr) and isinstance(expected, SecretStr):
+            assert actual.get_secret_value() == expected.get_secret_value(), key
+        else:
+            assert actual == expected, key

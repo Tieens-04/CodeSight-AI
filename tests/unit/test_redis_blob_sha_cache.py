@@ -1161,3 +1161,79 @@ async def test_sha_cache_invalidates_on_review_profile_changes(
     )
     assert res_pro.cache_hits == 0
     assert res_pro.cache_misses == 1
+
+
+def test_audit03_09_profile_hash_tracks_effective_gemini_thinking_level() -> None:
+    """[A03-09] Thinking level scopes Gemini 3+/4+ hashes without altering 2.5/OpenAI."""
+    from codesight.worker.sha_cache import compute_review_profile_hash
+
+    gemini3_low = Settings(
+        _env_file=None,
+        llm_provider="gemini",
+        auditor_model="gemini-3.5-flash-lite",
+        critic_model="gemini-4-hydrogen",
+        gemini_thinking_level="low",
+        gemini_api_key=SecretStr("fake-gemini-key"),
+    )
+    gemini3_high = gemini3_low.model_copy(update={"gemini_thinking_level": "high"})
+    gemini3_none = gemini3_low.model_copy(update={"gemini_thinking_level": None})
+    assert (
+        len(
+            {
+                compute_review_profile_hash(gemini3_low),
+                compute_review_profile_hash(gemini3_high),
+                compute_review_profile_hash(gemini3_none),
+            }
+        )
+        == 3
+    )
+
+    mixed_critic = Settings(
+        _env_file=None,
+        llm_provider="gemini",
+        auditor_model="gemini-2.5-flash",
+        critic_model="gemini-4-hydrogen",
+        gemini_thinking_level="low",
+        gemini_api_key=SecretStr("fake-gemini-key"),
+    )
+    assert compute_review_profile_hash(mixed_critic) != compute_review_profile_hash(
+        mixed_critic.model_copy(update={"gemini_thinking_level": "high"})
+    )
+
+    gemini25_low = Settings(
+        _env_file=None,
+        llm_provider="gemini",
+        auditor_model="gemini-2.5-flash",
+        critic_model="gemini-2.5-pro",
+        gemini_thinking_level="low",
+        gemini_api_key=SecretStr("fake-gemini-key"),
+    )
+    gemini25_hash = compute_review_profile_hash(gemini25_low)
+    assert (
+        compute_review_profile_hash(
+            gemini25_low.model_copy(update={"gemini_thinking_level": "high"})
+        )
+        == gemini25_hash
+    )
+    assert (
+        compute_review_profile_hash(gemini25_low.model_copy(update={"gemini_thinking_level": None}))
+        == gemini25_hash
+    )
+
+    openai_low = Settings(
+        _env_file=None,
+        llm_provider="openai",
+        auditor_model="gpt-4o-mini",
+        critic_model="gpt-4o",
+        gemini_thinking_level="low",
+        openai_api_key=SecretStr("sk-openai-test"),
+    )
+    openai_hash = compute_review_profile_hash(openai_low)
+    assert (
+        compute_review_profile_hash(openai_low.model_copy(update={"gemini_thinking_level": "high"}))
+        == openai_hash
+    )
+    assert (
+        compute_review_profile_hash(openai_low.model_copy(update={"gemini_thinking_level": None}))
+        == openai_hash
+    )
