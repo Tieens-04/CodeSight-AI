@@ -100,7 +100,7 @@
         <span>Recall: <strong class="text-sky-400">{{ "%.1f"|format(metrics.benchmark.recall * 100) }}%</strong></span>
         <span>Syntax Pass: <strong class="text-emerald-400">{{ "%.0f"|format(metrics.benchmark.suggestion_syntax_pass_rate * 100) }}%</strong></span>
         <span>Token Saved: <strong class="text-violet-400">{{ "%.1f"|format(metrics.benchmark.token_reduction * 100) }}%</strong></span>
-        <span>Avg Latency: <strong class="text-slate-100">{{ "%.2f"|format(metrics.benchmark.avg_e2e_latency_seconds) }}s</strong></span>
+        <span>Avg Latency: <strong class="text-slate-100">{% if metrics.benchmark.avg_e2e_latency_seconds is not none %}{{ "%.2f"|format(metrics.benchmark.avg_e2e_latency_seconds) }}s{% else %}N/A{% endif %}</strong></span>
       </div>
     </section>
     {% endif %}
