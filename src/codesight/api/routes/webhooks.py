@@ -379,6 +379,18 @@ def _is_strict_positive_int(value: Any, *, max_value: int) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= max_value
 
 
+def _has_ascii_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _reject_control_chars_if_str(value: Any, field_name: str) -> None:
+    if isinstance(value, str) and _has_ascii_control_chars(value):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid webhook '{field_name}'.",
+        )
+
+
 def _extract_repo_meta(payload: dict[str, Any]) -> tuple[str, int | None, str, int | None]:
     repo_raw = payload.get("repository")
     if not isinstance(repo_raw, dict):
@@ -392,6 +404,7 @@ def _extract_repo_meta(payload: dict[str, Any]) -> tuple[str, int | None, str, i
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Webhook payload missing 'repository.full_name'.",
         )
+    _reject_control_chars_if_str(full_name_raw, "repository.full_name")
     try:
         full_name = validate_repo_full_name(full_name_raw)
     except GitHubAuthConfigError as exc:
@@ -410,7 +423,11 @@ def _extract_repo_meta(payload: dict[str, Any]) -> tuple[str, int | None, str, i
     default_branch = repo_raw.get("default_branch")
     if default_branch is None:
         branch = "main"
-    elif not isinstance(default_branch, str) or len(default_branch.strip()) > 128:
+    elif (
+        not isinstance(default_branch, str)
+        or _has_ascii_control_chars(default_branch)
+        or len(default_branch.strip()) > 128
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid 'repository.default_branch'.",
@@ -435,7 +452,7 @@ def _classify_webhook(event_type: str, payload: dict[str, Any]) -> _ClassifiedWe
     raw_action = payload.get("action")
     action: str | None = None
     if raw_action is not None:
-        if not isinstance(raw_action, str):
+        if not isinstance(raw_action, str) or _has_ascii_control_chars(raw_action):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid webhook 'action'.",
@@ -464,12 +481,14 @@ def _classify_webhook(event_type: str, payload: dict[str, Any]) -> _ClassifiedWe
                     detail="Webhook payload missing pull_request number.",
                 )
             merge_sha_raw = pr_raw.get("merge_commit_sha")
+            _reject_control_chars_if_str(merge_sha_raw, "pull_request.merge_commit_sha")
             merge_sha_clean = merge_sha_raw.strip() if isinstance(merge_sha_raw, str) else ""
             merge_commit_sha = (
                 merge_sha_clean if merge_sha_clean and len(merge_sha_clean) <= 64 else None
             )
             head_raw = pr_raw.get("head")
             head_sha_raw = head_raw.get("sha") if isinstance(head_raw, dict) else None
+            _reject_control_chars_if_str(head_sha_raw, "pull_request.head.sha")
             head_sha_clean = head_sha_raw.strip() if isinstance(head_sha_raw, str) else ""
             pr_head_sha = (
                 head_sha_clean
@@ -478,6 +497,12 @@ def _classify_webhook(event_type: str, payload: dict[str, Any]) -> _ClassifiedWe
             )
             base_raw = pr_raw.get("base")
             base_ref_raw = base_raw.get("ref") if isinstance(base_raw, dict) else None
+            _reject_control_chars_if_str(base_ref_raw, "pull_request.base.ref")
+            if isinstance(base_ref_raw, str) and len(base_ref_raw.strip()) > 128:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid 'pull_request.base.ref'.",
+                )
             base_ref = (
                 base_ref_raw.strip()
                 if isinstance(base_ref_raw, str) and base_ref_raw.strip()
@@ -510,9 +535,12 @@ def _classify_webhook(event_type: str, payload: dict[str, Any]) -> _ClassifiedWe
         head_sha_raw = head_raw.get("sha") if isinstance(head_raw, dict) else None
         base_raw = pr_raw.get("base")
         base_sha_raw = base_raw.get("sha") if isinstance(base_raw, dict) else None
+        before_raw = payload.get("before")
+        _reject_control_chars_if_str(head_sha_raw, "pull_request.head.sha")
+        _reject_control_chars_if_str(base_sha_raw, "pull_request.base.sha")
+        _reject_control_chars_if_str(before_raw, "before")
         head_sha = head_sha_raw.strip() if isinstance(head_sha_raw, str) else ""
         base_sha = base_sha_raw.strip() if isinstance(base_sha_raw, str) else None
-        before_raw = payload.get("before")
         before_sha_clean = before_raw.strip() if isinstance(before_raw, str) else ""
         before_sha = (
             before_sha_clean
@@ -550,6 +578,8 @@ def _classify_webhook(event_type: str, payload: dict[str, Any]) -> _ClassifiedWe
         ref = payload.get("ref")
         after_raw = payload.get("after")
         before_raw = payload.get("before")
+        _reject_control_chars_if_str(after_raw, "after")
+        _reject_control_chars_if_str(before_raw, "before")
         after_sha = after_raw.strip() if isinstance(after_raw, str) else ""
         before_sha = before_raw.strip() if isinstance(before_raw, str) else None
         deleted = payload.get("deleted") is True
@@ -661,9 +691,18 @@ async def receive_github_webhook(
             detail="Invalid GitHub webhook signature.",
         )
 
-    delivery_id = (request.headers.get("x-github-delivery") or "").strip()
-    event_type = (request.headers.get("x-github-event") or "").strip()
-    if not delivery_id or len(delivery_id) > 128 or not event_type or len(event_type) > 64:
+    raw_delivery_id = request.headers.get("x-github-delivery") or ""
+    raw_event_type = request.headers.get("x-github-event") or ""
+    delivery_id = raw_delivery_id.strip()
+    event_type = raw_event_type.strip()
+    if (
+        _has_ascii_control_chars(raw_delivery_id)
+        or _has_ascii_control_chars(raw_event_type)
+        or not delivery_id
+        or len(delivery_id) > 128
+        or not event_type
+        or len(event_type) > 64
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Missing or invalid X-GitHub-Delivery / X-GitHub-Event headers.",

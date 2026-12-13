@@ -16,13 +16,11 @@ from codesight.diff.file_filter import FileFilter, normalize_diff_path
 from codesight.diff.models import ParsedPullRequestDiff, PatchFileEntry
 from codesight.diff.smart_diff_parser import SmartDiffParser
 from codesight.vcs._http import (
-    REDIRECT_STATUSES,
     build_http2_client,
-    origin_tuple,
+    get_same_origin,
     parse_github_files_page,
     public_github_headers,
     raise_for_github_status,
-    resolve_same_origin_redirect,
     stream_same_origin_bounded,
     validate_positive_int,
 )
@@ -143,30 +141,24 @@ class GitHubPullRequestClient:
         max_redirects: int = 3,
     ) -> httpx.Response:
         client = self._ensure_client()
-        expected_origin = origin_tuple(self._base_url)
-        current_url = url
-        for _ in range(max_redirects + 1):
-            try:
-                resp = await client.get(current_url, headers=headers, follow_redirects=False)
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                logger.warning(
-                    "github_pr_client_transport_error",
-                    repo=slug,
-                    error_type=type(exc).__name__,
-                )
-                raise RetryableTaskError(
-                    f"Transient network failure calling GitHub GET {url}."
-                ) from exc
-
-            if resp.status_code not in REDIRECT_STATUSES:
-                return resp
-            current_url = resolve_same_origin_redirect(
-                current_url,
-                resp,
-                expected_origin,
+        try:
+            return await get_same_origin(
+                client,
+                url,
+                headers=headers,
+                api_base=self._base_url,
                 error_factory=_make_publish_error,
+                max_redirects=max_redirects,
             )
-        raise GitHubPublishError("Exceeded maximum same-origin redirects contacting GitHub API.")
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            logger.warning(
+                "github_pr_client_transport_error",
+                repo=slug,
+                error_type=type(exc).__name__,
+            )
+            raise RetryableTaskError(
+                f"Transient network failure calling GitHub GET {url}."
+            ) from exc
 
     async def _fetch_bounded_raw_diff(
         self,
@@ -355,7 +347,7 @@ class GitHubPullRequestClient:
         entries: list[PatchFileEntry] = []
         header_slot: list[dict[str, str]] = [headers]
         refresh_lock = asyncio.Lock()
-        first_items, known_last_page, active_headers = await self._fetch_files_page_items(
+        first_items, known_last_page, _ = await self._fetch_files_page_items(
             slug=slug,
             pull_number=pull_number,
             page=1,
@@ -400,9 +392,7 @@ class GitHubPullRequestClient:
                     await asyncio.gather(*page_tasks, return_exceptions=True)
                     raise
                 done = False
-                for items, _, returned_headers in page_results:
-                    if returned_headers is not active_headers:
-                        active_headers = returned_headers
+                for items, _, _ in page_results:
                     entries.extend(parse_github_files_page(items))
                     if len(items) < 100:
                         done = True
@@ -411,7 +401,7 @@ class GitHubPullRequestClient:
                     break
         else:
             for page in range(2, MAX_FILE_PAGES + 1):
-                items, _, active_headers = await self._fetch_files_page_items(
+                items, _, _ = await self._fetch_files_page_items(
                     slug=slug,
                     pull_number=pull_number,
                     page=page,

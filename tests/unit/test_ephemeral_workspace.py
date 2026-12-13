@@ -264,3 +264,19 @@ def test_audit02_09_resolve_safe_subpath_blocks_ntfs_ads_control_trailing_and_re
         ):
             resolved = resolve_safe_subpath(ws, ok)
             assert resolved.is_relative_to(ws.resolve())
+
+
+def test_audit03_11_resolve_safe_subpath_blocks_spaced_windows_device_names(
+    tmp_path: Path,
+) -> None:
+    """[A03-11] Reject Windows reserved device names with spaces before extension or $ suffixes."""
+    with ephemeral_workspace(base_dir=tmp_path) as ws:
+        for bad in (
+            "CON .txt",
+            "PRN   .log",
+            "sub/AUX .py",
+            "NUL   .py",
+            "CONIN$.txt",
+        ):
+            with pytest.raises(ValueError):
+                resolve_safe_subpath(ws, bad)

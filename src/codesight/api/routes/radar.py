@@ -14,7 +14,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -196,6 +196,12 @@ def _empty_str_to_none(value: Any) -> Any:
     return value
 
 
+def _reject_control_chars(value: str | None) -> str | None:
+    if value is not None and any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("Repository filter must not contain ASCII control characters.")
+    return value
+
+
 async def _query_radar_metrics(
     session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
@@ -210,6 +216,7 @@ async def _query_radar_metrics(
     completed_filters: list[Any] = [PRReview.status == "completed"]
     acceptance_filters: list[Any] = [
         PRReview.status.in_(("completed", "superseded")),
+        ReviewFinding.severity.in_(("CRITICAL", "WARNING")),
         ReviewFinding.suggestion_code.is_not(None),
         ReviewFinding.accepted_on_merge.is_not(None),
     ]
@@ -513,7 +520,11 @@ async def _query_radar_metrics(
 @router.get("/api/v1/metrics/radar", response_model=RadarMetricsResponse)
 async def get_radar_metrics(
     request: Request,
-    repo: str | None = Query(default=None, max_length=255),
+    repo: Annotated[
+        str | None,
+        AfterValidator(_reject_control_chars),
+        Query(max_length=255),
+    ] = None,
     days: Annotated[
         Annotated[int, Field(ge=1, le=3650)] | None,
         BeforeValidator(_empty_str_to_none),
@@ -532,7 +543,11 @@ async def get_radar_metrics(
 @router.get("/radar", response_class=HTMLResponse)
 async def get_radar_dashboard(
     request: Request,
-    repo: str | None = Query(default=None, max_length=255),
+    repo: Annotated[
+        str | None,
+        AfterValidator(_reject_control_chars),
+        Query(max_length=255),
+    ] = None,
     days: Annotated[
         Annotated[int, Field(ge=1, le=3650)] | None,
         BeforeValidator(_empty_str_to_none),

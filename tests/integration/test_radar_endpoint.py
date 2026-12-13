@@ -614,3 +614,102 @@ async def test_radar_returns_503_when_session_factory_missing() -> None:
     ) as client:
         resp = await client.get("/api/v1/metrics/radar")
         assert resp.status_code == 503
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_audit03_01_and_10_radar_control_chars_422_and_info_excluded_from_acceptance(
+    isolated_postgres_dsn: str,
+) -> None:
+    """[A03-01, A03-10] Reject control chars in ?repo= (422) and exclude INFO from acceptance."""
+    engine = create_async_engine(isolated_postgres_dsn)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = create_session_factory(engine)
+    settings = Settings(_env_file=None)
+    app = create_app(settings=settings, session_factory=session_factory)
+
+    try:
+        repo_id = uuid.uuid4()
+        review_id = uuid.uuid4()
+        async with session_factory() as seed:
+            seed.add(
+                Repository(
+                    id=repo_id,
+                    github_repo_id=4242,
+                    full_name="Tieens-04/RadarTest",
+                    default_branch="main",
+                )
+            )
+            await seed.flush()
+            seed.add(
+                PRReview(
+                    id=review_id,
+                    repo_id=repo_id,
+                    pr_number=101,
+                    head_sha="deadbeef" * 5,
+                    debt_score=80,
+                    critical_count=0,
+                    warning_count=1,
+                    info_count=1,
+                    tokens_saved_pct=50.0,
+                    latency_ms=1000,
+                    status="completed",
+                    trace_id="trace-radar-audit03",
+                )
+            )
+            await seed.flush()
+            seed.add_all(
+                [
+                    ReviewFinding(
+                        pr_review_id=review_id,
+                        file_path="src/warn.py",
+                        start_line=10,
+                        end_line=10,
+                        severity="WARNING",
+                        category="bug",
+                        confidence=0.92,
+                        message="Avoid unsafe call",
+                        suggestion_code="use_safe()",
+                        accepted_on_merge=False,
+                    ),
+                    ReviewFinding(
+                        pr_review_id=review_id,
+                        file_path="src/info.py",
+                        start_line=5,
+                        end_line=5,
+                        severity="INFO",
+                        category="maintainability",
+                        confidence=0.90,
+                        message="Historical INFO suggestion",
+                        suggestion_code="add_doc()",
+                        accepted_on_merge=True,
+                    ),
+                ]
+            )
+            await seed.commit()
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            r_metrics = await client.get("/api/v1/metrics/radar")
+            assert r_metrics.status_code == 200
+            kpis = r_metrics.json()["kpis"]
+            assert kpis["evaluated_suggestions"] == 1
+            assert kpis["accepted_suggestions"] == 0
+            assert kpis["acceptance_rate_pct"] == 0.0
+
+            for bad_repo in ("foo\x00bar", "foo\nbar", "foo\x7fbar", "foo\tbar"):
+                for endpoint in ("/api/v1/metrics/radar", "/radar"):
+                    bad_resp = await client.get(endpoint, params={"repo": bad_repo})
+                    assert bad_resp.status_code == 422, (
+                        f"{endpoint}?repo={bad_repo!r} returned {bad_resp.status_code}"
+                    )
+
+            for empty_repo in ("", "  "):
+                for endpoint in ("/api/v1/metrics/radar", "/radar"):
+                    ok_resp = await client.get(endpoint, params={"repo": empty_repo})
+                    assert ok_resp.status_code == 200
+    finally:
+        await engine.dispose()

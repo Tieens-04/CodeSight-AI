@@ -46,12 +46,10 @@ from codesight.diff.smart_diff_parser import SmartDiffParser
 from codesight.rag.embedder import GeminiEmbedder
 from codesight.rag.qdrant_store import QdrantZeroCodeStore
 from codesight.vcs._http import (
-    REDIRECT_STATUSES,
     BoundedStreamResult,
     build_http2_client,
-    origin_tuple,
+    get_same_origin,
     parse_github_files_page,
-    resolve_same_origin_redirect,
     stream_same_origin_bounded,
 )
 from codesight.vcs.blob_fetcher import GitHubBlobFetcher, GitHubBlobFetchError
@@ -244,19 +242,14 @@ async def _get_same_origin(
     api_base: str,
     max_redirects: int = 3,
 ) -> httpx.Response:
-    expected_origin = origin_tuple(api_base)
-    current_url = url
-    for _ in range(max_redirects + 1):
-        resp = await client.get(current_url, headers=headers, follow_redirects=False)
-        if resp.status_code not in REDIRECT_STATUSES:
-            return resp
-        current_url = resolve_same_origin_redirect(
-            current_url,
-            resp,
-            expected_origin,
-            error_factory=_make_cli_error,
-        )
-    raise CLIReviewError("Exceeded maximum same-origin redirects contacting GitHub API.")
+    return await get_same_origin(
+        client,
+        url,
+        headers=headers,
+        api_base=api_base,
+        error_factory=_make_cli_error,
+        max_redirects=max_redirects,
+    )
 
 
 async def _get_same_origin_bounded_diff(
