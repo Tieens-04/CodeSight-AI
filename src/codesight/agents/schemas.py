@@ -183,7 +183,14 @@ class VerifiedFinding(BaseModel):
     category: str = Field(min_length=1)
     title: str = Field(min_length=1)
     evidence: str = Field(min_length=1)
-    confidence: float = Field(ge=0.75, le=1.0)
+    confidence: float = Field(
+        ge=0.75,
+        le=1.0,
+        description=(
+            "Verified confidence score in [0.75, 1.0] after runtime critic_min_confidence "
+            "filtering."
+        ),
+    )
     rationale: str = Field(min_length=1)
     suggestion: CodeSuggestion | None = None
     suggestion_explanation: str | None = None
@@ -327,7 +334,10 @@ class LLMCriticVerdictDraft(BaseModel):
     rationale: str = ""
     confidence: float | None = Field(
         default=None,
-        description="Confidence score between 0.0 and 1.0 (findings < 0.75 are dropped).",
+        description=(
+            "Confidence score between 0.0 and 1.0 (filtered at runtime by configured "
+            "critic_min_confidence)."
+        ),
     )
     adjusted_severity: str | None = Field(
         default=None,
