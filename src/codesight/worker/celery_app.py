@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from codesight.agents.llm_factory import LLMFactory, bind_pr_sla_deadline
 from codesight.config_reader.repo_config import RepoConfigLoader
-from codesight.core.config import Settings, get_settings
+from codesight.core.config import Settings, effective_gemini_thinking_level, get_settings
 from codesight.core.logging import (
     bind_trace_id,
     clear_trace_context,
@@ -370,7 +370,7 @@ class _WorkerAsyncRuntime:
         self._auth_provider: GitHubAuthProvider | None = None
         self._auth_key: tuple[str, str, str, str] | None = None
         self._llm_factory: LLMFactory | None = None
-        self._llm_key: tuple[str, str, str, int, str] | None = None
+        self._llm_key: tuple[str, str, str, str | None, int, str] | None = None
 
     def _reset_fields(self) -> None:
         self._pid = None
@@ -593,6 +593,7 @@ class _WorkerAsyncRuntime:
                 settings.llm_provider,
                 settings.auditor_model,
                 settings.critic_model,
+                effective_gemini_thinking_level(settings),
                 settings.llm_max_concurrency,
                 key_hash,
             )
