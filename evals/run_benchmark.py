@@ -450,6 +450,13 @@ def render_benchmark_markdown(report: Mapping[str, Any]) -> str:
     metrics = report["metrics"]
     config = report["config"]
     per_pr: list[dict[str, Any]] = report["per_pr"]
+    total_suggestions = metrics.get("total_suggestions", 0)
+    syntax_passed = (
+        isinstance(total_suggestions, int)
+        and not isinstance(total_suggestions, bool)
+        and total_suggestions > 0
+        and metrics["suggestion_syntax_pass_rate"] >= 1.0
+    )
 
     lines = [
         "# CodeSight-AI Benchmark Results (`CA-24`)",
@@ -488,7 +495,7 @@ def render_benchmark_markdown(report: Mapping[str, Any]) -> str:
             "| **Suggestion Syntax Pass Rate** | "
             f"{_format_pct(metrics['suggestion_syntax_pass_rate'])} "
             f"({metrics['valid_suggestions']}/{metrics['total_suggestions']}) | `== 100.00%` | "
-            f"{'PASS' if metrics['suggestion_syntax_pass_rate'] >= 1.0 else 'FAIL'} |"
+            f"{'PASS' if syntax_passed else 'FAIL'} |"
         ),
         (
             f"| **Token Reduction (Context Payload)** | {_format_pct(metrics['token_reduction'])} "
