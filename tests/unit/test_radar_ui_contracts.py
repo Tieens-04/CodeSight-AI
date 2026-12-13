@@ -31,6 +31,8 @@ def _sample_metrics(
     repo: str | None = None,
     days: int | None = None,
     available_repos: list[str] | None = None,
+    avg_e2e_latency_seconds: float | None = 19.69,
+    benchmark_mode: str = "live",
 ) -> RadarMetricsResponse:
     return RadarMetricsResponse(
         filters_repo=repo.strip() if isinstance(repo, str) and repo.strip() else None,
@@ -93,14 +95,14 @@ def _sample_metrics(
         ],
         benchmark=RadarBenchmarkOverlay(
             run_id="2026-12-01T08:42:37Z",
-            mode="live",
+            mode=benchmark_mode,
             golden_pr_count=24,
             precision=0.8947,
             recall=0.85,
             f1=0.8718,
             suggestion_syntax_pass_rate=1.0,
             token_reduction=0.5647,
-            avg_e2e_latency_seconds=19.69,
+            avg_e2e_latency_seconds=avg_e2e_latency_seconds,
         ),
     )
 
@@ -372,3 +374,63 @@ async def test_audit02_07_radar_maps_db_connect_errors_to_503_without_masking_fi
         r_500 = await client.get("/api/v1/metrics/radar", headers={"X-Request-ID": "r-fnf-500"})
     assert r_500.status_code == 500
     assert r_500.headers["x-trace-id"] == "r-fnf-500"
+
+
+@pytest.mark.asyncio
+async def test_audit04_04_radar_ssr_benchmark_strip_renders_na_for_null_latency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _fake_query(
+        session_factory: Any,
+        settings: Settings,
+        *,
+        repo: str | None,
+        days: int | None,
+    ) -> RadarMetricsResponse:
+        del session_factory, settings
+        return _sample_metrics(
+            repo=repo,
+            days=days,
+            benchmark_mode="cassette",
+            avg_e2e_latency_seconds=None,
+        )
+
+    monkeypatch.setattr("codesight.api.routes.radar._query_radar_metrics", _fake_query)
+    app = create_app(settings=Settings(_env_file=None), session_factory=object())  # type: ignore[arg-type]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        resp_cassette = await client.get("/radar")
+
+    assert resp_cassette.status_code == 200
+    assert 'id="benchmark-strip"' in resp_cassette.text
+    assert "24 PRs (cassette)" in resp_cassette.text
+    assert 'Avg Latency: <strong class="text-slate-100">N/A</strong>' in resp_cassette.text
+    assert "N/As" not in resp_cassette.text
+
+    async def _fake_query_live(
+        session_factory: Any,
+        settings: Settings,
+        *,
+        repo: str | None,
+        days: int | None,
+    ) -> RadarMetricsResponse:
+        del session_factory, settings
+        return _sample_metrics(
+            repo=repo,
+            days=days,
+            benchmark_mode="live",
+            avg_e2e_latency_seconds=19.69,
+        )
+
+    monkeypatch.setattr("codesight.api.routes.radar._query_radar_metrics", _fake_query_live)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        resp_live = await client.get("/radar")
+
+    assert resp_live.status_code == 200
+    assert 'Avg Latency: <strong class="text-slate-100">19.69s</strong>' in resp_live.text

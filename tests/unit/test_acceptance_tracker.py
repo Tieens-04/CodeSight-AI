@@ -12,7 +12,11 @@ import httpx
 import pytest
 import structlog
 
-from codesight.api.routes.radar import _BENCHMARK_CACHE, load_benchmark_overlay
+from codesight.api.routes.radar import (
+    _BENCHMARK_CACHE,
+    RadarBenchmarkOverlay,
+    load_benchmark_overlay,
+)
 from codesight.core.config import Settings
 from codesight.core.errors import RateLimitTaskError, RetryableTaskError
 from codesight.core.observability import build_langfuse_trace_url
@@ -911,6 +915,135 @@ def test_load_benchmark_overlay_cache_missing_and_malformed(tmp_path: Path) -> N
     assert overlay.avg_e2e_latency_seconds == 19.69
     # Second call uses cached object for same mtime
     assert load_benchmark_overlay(valid) is overlay
+
+
+def test_audit04_04_load_benchmark_overlay_cassette_null_latency_and_warning_dedup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _BENCHMARK_CACHE.clear()
+    warnings_logged: list[tuple[str, dict[str, Any]]] = []
+
+    class _SpyLogger:
+        def warning(self, event: str, **kwargs: Any) -> None:
+            warnings_logged.append((event, kwargs))
+
+    monkeypatch.setattr("codesight.api.routes.radar.logger", _SpyLogger())
+
+    missing = tmp_path / "missing.json"
+    assert load_benchmark_overlay(missing) is None
+    assert warnings_logged == []
+
+    base_metrics: dict[str, Any] = {
+        "precision": 0.9474,
+        "recall": 0.9,
+        "f1": 0.9231,
+        "suggestion_syntax_pass_rate": 1.0,
+        "token_reduction": 0.5647,
+        "avg_e2e_latency_seconds": None,
+    }
+    cassette_null = tmp_path / "cassette_null.json"
+    cassette_null.write_text(
+        json.dumps(
+            {
+                "run_id": "2026-12-13T00:00:00Z",
+                "mode": "cassette",
+                "golden_pr_count": 24,
+                "metrics": base_metrics,
+            }
+        ),
+        encoding="utf-8",
+    )
+    overlay_null = load_benchmark_overlay(cassette_null)
+    assert isinstance(overlay_null, RadarBenchmarkOverlay)
+    assert overlay_null.mode == "cassette"
+    assert overlay_null.golden_pr_count == 24
+    assert overlay_null.avg_e2e_latency_seconds is None
+    assert warnings_logged == []
+
+    metrics_omitted = dict(base_metrics)
+    metrics_omitted.pop("avg_e2e_latency_seconds")
+    cassette_omitted = tmp_path / "cassette_omitted.json"
+    cassette_omitted.write_text(
+        json.dumps(
+            {
+                "run_id": "2026-12-13T00:00:01Z",
+                "mode": "cassette",
+                "golden_pr_count": 24,
+                "metrics": metrics_omitted,
+            }
+        ),
+        encoding="utf-8",
+    )
+    overlay_omitted = load_benchmark_overlay(cassette_omitted)
+    assert isinstance(overlay_omitted, RadarBenchmarkOverlay)
+    assert overlay_omitted.avg_e2e_latency_seconds is None
+    assert warnings_logged == []
+
+    malformed_cases: list[tuple[str, str, str]] = [
+        ("invalid_json.json", "{not json", "JSONDecodeError"),
+        ("non_dict_root.json", "[]", "ValueError"),
+        (
+            "non_dict_metrics.json",
+            json.dumps(
+                {
+                    "run_id": "r",
+                    "mode": "live",
+                    "golden_pr_count": 24,
+                    "metrics": None,
+                }
+            ),
+            "ValueError",
+        ),
+        (
+            "bool_latency.json",
+            json.dumps(
+                {
+                    "run_id": "r",
+                    "mode": "live",
+                    "golden_pr_count": 24,
+                    "metrics": {**base_metrics, "avg_e2e_latency_seconds": True},
+                }
+            ),
+            "TypeError",
+        ),
+        (
+            "bad_str_latency.json",
+            json.dumps(
+                {
+                    "run_id": "r",
+                    "mode": "live",
+                    "golden_pr_count": 24,
+                    "metrics": {**base_metrics, "avg_e2e_latency_seconds": "bad"},
+                }
+            ),
+            "ValueError",
+        ),
+        (
+            "nan_latency.json",
+            (
+                '{"run_id": "r", "mode": "live", "golden_pr_count": 24, '
+                '"metrics": {"precision": 0.9, "recall": 0.9, "f1": 0.9, '
+                '"suggestion_syntax_pass_rate": 1.0, "token_reduction": 0.5, '
+                '"avg_e2e_latency_seconds": NaN}}'
+            ),
+            "ValidationError",
+        ),
+    ]
+
+    for filename, raw_text, expected_error_type in malformed_cases:
+        warnings_logged.clear()
+        bad_file = tmp_path / filename
+        bad_file.write_text(raw_text, encoding="utf-8")
+        assert load_benchmark_overlay(bad_file) is None
+        assert len(warnings_logged) == 1
+        event, kwargs = warnings_logged[0]
+        assert event == "radar_benchmark_overlay_invalid"
+        assert kwargs["path"] == str(bad_file)
+        assert kwargs["error_type"] == expected_error_type
+        # Second call with same mtime hits cache and does not re-emit warning
+        assert load_benchmark_overlay(bad_file) is None
+        assert len(warnings_logged) == 1
 
 
 @pytest.mark.asyncio

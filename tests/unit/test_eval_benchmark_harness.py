@@ -22,6 +22,7 @@ from pydantic import BaseModel, ValidationError
 from codesight.agents.graph import ReviewGraphConfig, run_pr_review_graph
 from codesight.agents.llm_factory import LLMFactory, StructuredInvocationResult
 from codesight.agents.nodes.context_builder import PRReviewContext
+from codesight.agents.nodes.critic_agent import MIN_CRITIC_CONFIDENCE, reconcile_critic_findings
 from codesight.agents.schemas import (
     LLMAuditorDraftOutput,
     LLMCodeSuggestionDraft,
@@ -31,6 +32,7 @@ from codesight.agents.schemas import (
     LLMRole,
     VerifiedFinding,
 )
+from codesight.api.routes.radar import _BENCHMARK_CACHE, load_benchmark_overlay
 from codesight.ast_engine.models import PRFileContext
 from codesight.ast_engine.registry import ASTParserRegistry
 from codesight.config_reader.repo_config import RepoConfig
@@ -978,3 +980,60 @@ def test_audit03_07_render_benchmark_markdown_requires_positive_total_suggestion
     )
     assert "(2/3)" in partial_line
     assert partial_line.endswith("| FAIL |")
+
+
+def test_audit04_05_critic_confidence_schema_parity_with_settings() -> None:
+    verdict_schema = LLMCriticVerdictDraft.model_json_schema()
+    verdict_desc = verdict_schema["properties"]["confidence"]["description"]
+    assert "< 0.75" not in verdict_desc
+    assert ">=0.75" not in verdict_desc
+    assert "critic_min_confidence" in verdict_desc
+
+    draft_schema = LLMCriticDraftOutput.model_json_schema()
+    nested_verdict_desc = draft_schema["$defs"]["LLMCriticVerdictDraft"]["properties"][
+        "confidence"
+    ]["description"]
+    assert nested_verdict_desc == verdict_desc
+
+    verified_field = VerifiedFinding.model_fields["confidence"]
+    assert verified_field.description is not None
+    assert "critic_min_confidence" in verified_field.description
+    verified_ge = next(m.ge for m in verified_field.metadata if hasattr(m, "ge"))
+    verified_le = next(m.le for m in verified_field.metadata if hasattr(m, "le"))
+    assert verified_ge == pytest.approx(MIN_CRITIC_CONFIDENCE)
+    assert verified_ge == pytest.approx(0.75)
+    assert verified_le == pytest.approx(1.0)
+
+    settings_field = Settings.model_fields["critic_min_confidence"]
+    settings_ge = next(m.ge for m in settings_field.metadata if hasattr(m, "ge"))
+    settings_le = next(m.le for m in settings_field.metadata if hasattr(m, "le"))
+    assert settings_ge == pytest.approx(MIN_CRITIC_CONFIDENCE)
+    assert settings_le == pytest.approx(1.0)
+    assert Settings(_env_file=None).critic_min_confidence == pytest.approx(0.90)
+
+    assert reconcile_critic_findings.__doc__ is not None
+    assert ">= 0.75" not in reconcile_critic_findings.__doc__
+    assert "min_confidence" in reconcile_critic_findings.__doc__
+
+
+@pytest.mark.asyncio
+async def test_audit04_04_05_full_24_cassette_replay_and_radar_overlay(tmp_path: Path) -> None:
+    _BENCHMARK_CACHE.clear()
+    out_json = tmp_path / "cassette_bench.json"
+    out_md = tmp_path / "cassette_bench.md"
+    report = await run_benchmark(
+        mode="cassette",
+        use_judge=False,
+        output_path=out_json,
+        markdown_output_path=out_md,
+        settings=Settings(_env_file=None),
+    )
+    assert report["mode"] == "cassette"
+    assert report["golden_pr_count"] >= 24
+    assert report["metrics"]["avg_e2e_latency_seconds"] is None
+
+    overlay = load_benchmark_overlay(out_json)
+    assert overlay is not None
+    assert overlay.mode == "cassette"
+    assert overlay.golden_pr_count >= 24
+    assert overlay.avg_e2e_latency_seconds is None

@@ -536,7 +536,7 @@ def reconcile_critic_findings(
     diff_index: BatchDiffIndex | None = None,
     secret_literals: Sequence[str] | None = None,
 ) -> tuple[list[VerifiedFinding], int]:
-    """Filter candidates fail-closed by verdict & confidence >= 0.75, dedup, and validate AST."""
+    """Filter candidates fail-closed by verdict & min_confidence, dedup, and validate AST."""
     validated_min_conf = _validate_min_confidence(min_confidence)
     if not candidates or not verdicts:
         return [], 0

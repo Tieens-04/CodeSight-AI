@@ -14,7 +14,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
-from pydantic import AfterValidator, BaseModel, BeforeValidator, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, ValidationError
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -116,7 +116,7 @@ class RadarBenchmarkOverlay(BaseModel):
     f1: float
     suggestion_syntax_pass_rate: float
     token_reduction: float
-    avg_e2e_latency_seconds: float
+    avg_e2e_latency_seconds: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
 
 
 class RadarMetricsResponse(BaseModel):
@@ -148,23 +148,35 @@ def load_benchmark_overlay(report_path: str | Path) -> RadarBenchmarkOverlay | N
     parsed: RadarBenchmarkOverlay | None = None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(payload, dict):
-            metrics = payload.get("metrics")
-            if isinstance(metrics, dict):
-                parsed = RadarBenchmarkOverlay(
-                    run_id=str(payload["run_id"]),
-                    mode=str(payload["mode"]),
-                    golden_pr_count=int(payload["golden_pr_count"]),
-                    precision=round(float(metrics["precision"]), 4),
-                    recall=round(float(metrics["recall"]), 4),
-                    f1=round(float(metrics["f1"]), 4),
-                    suggestion_syntax_pass_rate=round(
-                        float(metrics["suggestion_syntax_pass_rate"]), 4
-                    ),
-                    token_reduction=round(float(metrics["token_reduction"]), 4),
-                    avg_e2e_latency_seconds=round(float(metrics["avg_e2e_latency_seconds"]), 2),
-                )
-    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        if not isinstance(payload, dict):
+            raise ValueError("invalid benchmark structure")
+        metrics = payload.get("metrics")
+        if not isinstance(metrics, dict):
+            raise ValueError("invalid benchmark structure")
+        raw_latency = metrics.get("avg_e2e_latency_seconds")
+        if raw_latency is None:
+            avg_latency: float | None = None
+        elif isinstance(raw_latency, bool):
+            raise TypeError("avg_e2e_latency_seconds cannot be bool")
+        else:
+            avg_latency = round(float(raw_latency), 2)
+        parsed = RadarBenchmarkOverlay(
+            run_id=str(payload["run_id"]),
+            mode=str(payload["mode"]),
+            golden_pr_count=int(payload["golden_pr_count"]),
+            precision=round(float(metrics["precision"]), 4),
+            recall=round(float(metrics["recall"]), 4),
+            f1=round(float(metrics["f1"]), 4),
+            suggestion_syntax_pass_rate=round(float(metrics["suggestion_syntax_pass_rate"]), 4),
+            token_reduction=round(float(metrics["token_reduction"]), 4),
+            avg_e2e_latency_seconds=avg_latency,
+        )
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, ValidationError) as exc:
+        logger.warning(
+            "radar_benchmark_overlay_invalid",
+            path=str(path),
+            error_type=type(exc).__name__,
+        )
         parsed = None
 
     _BENCHMARK_CACHE[cache_key] = (stat.st_mtime_ns, parsed)
