@@ -10,7 +10,7 @@ import json
 import statistics
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -1235,5 +1235,250 @@ async def test_concurrent_pr_review_completion_and_monotonic_webhook_processed_g
                 evt = await verify_session.get(WebhookEvent, did)
                 assert evt is not None
                 assert evt.status == "processed"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_audit03_01_webhook_rejects_control_chars_and_oversize_base_ref(
+    isolated_postgres_dsn: str,
+) -> None:
+    """[A03-01] Reject ASCII control chars in webhook headers/payloads and oversize base_ref."""
+    engine = create_async_engine(isolated_postgres_dsn, pool_pre_ping=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = create_session_factory(engine)
+    dispatcher = _SpyDispatcher()
+    app = create_app(
+        settings=Settings(
+            _env_file=None,
+            github_webhook_secret=SecretStr(TEST_WEBHOOK_SECRET),
+        ),
+        session_factory=session_factory,
+        webhook_dispatcher=dispatcher,
+    )
+
+    async def _raw_asgi_post(headers: list[tuple[bytes, bytes]], raw_body: bytes) -> int:
+        status_code = 0
+        sent_body = False
+
+        async def _receive() -> dict[str, Any]:
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": raw_body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def _send(message: MutableMapping[str, Any]) -> None:
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/v1/webhooks/github",
+            "raw_path": b"/api/v1/webhooks/github",
+            "query_string": b"",
+            "headers": headers,
+            "client": ("127.0.0.1", 12345),
+            "server": ("test", 80),
+        }
+        await app(scope, _receive, _send)
+        return status_code
+
+    try:
+        valid_body = json.dumps(_pr_payload(action="opened", pr_number=99)).encode("utf-8")
+        valid_sig = _sign_body(valid_body).encode("ascii")
+
+        for bad_delivery in (b"d\x00evil", b"d\nevil", b"d\x7fevil"):
+            code = await _raw_asgi_post(
+                [
+                    (b"content-type", b"application/json"),
+                    (b"x-github-event", b"pull_request"),
+                    (b"x-github-delivery", bad_delivery),
+                    (b"x-hub-signature-256", valid_sig),
+                ],
+                valid_body,
+            )
+            assert code == 400
+
+        for bad_event in (b"pull_request\x00", b"pull_request\n", b"pull_request\x7f"):
+            code = await _raw_asgi_post(
+                [
+                    (b"content-type", b"application/json"),
+                    (b"x-github-event", bad_event),
+                    (b"x-github-delivery", b"deliv-valid-hdr"),
+                    (b"x-hub-signature-256", valid_sig),
+                ],
+                valid_body,
+            )
+            assert code == 400
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+
+            async def _post_payload(
+                event_name: str,
+                delivery_id: str,
+                body_obj: dict[str, Any],
+            ) -> httpx.Response:
+                raw = json.dumps(body_obj).encode("utf-8")
+                return await client.post(
+                    "/api/v1/webhooks/github",
+                    content=raw,
+                    headers={
+                        "X-GitHub-Event": event_name,
+                        "X-GitHub-Delivery": delivery_id,
+                        "X-Hub-Signature-256": _sign_body(raw),
+                    },
+                )
+
+            invalid_cases: list[tuple[str, str, dict[str, Any]]] = [
+                ("pull_request", "deliv-slug-nl", _pr_payload(full_name="acme/repo\n")),
+                ("pull_request", "deliv-br-nul", _pr_payload(default_branch="main\x00evil")),
+                ("pull_request", "deliv-br-nl", _pr_payload(default_branch="main\n")),
+                ("pull_request", "deliv-br-del", _pr_payload(default_branch="main\x7f")),
+                ("pull_request", "deliv-act-nul", _pr_payload(action="opened\x00")),
+                ("pull_request", "deliv-act-nl", _pr_payload(action="opened\n")),
+                ("pull_request", "deliv-act-del", _pr_payload(action="opened\x7f")),
+                ("pull_request", "deliv-head-nul", _pr_payload(head_sha="abc\x00")),
+                (
+                    "pull_request",
+                    "deliv-base-nl",
+                    {
+                        **_pr_payload(),
+                        "pull_request": {
+                            "number": 42,
+                            "head": {"sha": "abc123"},
+                            "base": {"sha": "def\n"},
+                        },
+                    },
+                ),
+                (
+                    "pull_request",
+                    "deliv-before-del",
+                    {**_pr_payload(), "before": "ghi\x7f"},
+                ),
+                (
+                    "pull_request",
+                    "deliv-merge-sha-nul",
+                    {
+                        "action": "closed",
+                        "repository": {
+                            "id": 9001,
+                            "full_name": "Tieens-04/CodeSight-AI",
+                            "default_branch": "main",
+                        },
+                        "pull_request": {
+                            "number": 42,
+                            "merged": True,
+                            "merge_commit_sha": "m\x00",
+                            "head": {"sha": "abc123"},
+                            "base": {"ref": "main"},
+                        },
+                    },
+                ),
+                (
+                    "pull_request",
+                    "deliv-merged-head-nl",
+                    {
+                        "action": "closed",
+                        "repository": {
+                            "id": 9001,
+                            "full_name": "Tieens-04/CodeSight-AI",
+                            "default_branch": "main",
+                        },
+                        "pull_request": {
+                            "number": 42,
+                            "merged": True,
+                            "merge_commit_sha": "deadbeef",
+                            "head": {"sha": "h\n"},
+                            "base": {"ref": "main"},
+                        },
+                    },
+                ),
+                (
+                    "pull_request",
+                    "deliv-merged-baseref-del",
+                    {
+                        "action": "closed",
+                        "repository": {
+                            "id": 9001,
+                            "full_name": "Tieens-04/CodeSight-AI",
+                            "default_branch": "main",
+                        },
+                        "pull_request": {
+                            "number": 42,
+                            "merged": True,
+                            "merge_commit_sha": "deadbeef",
+                            "head": {"sha": "abc123"},
+                            "base": {"ref": "main\x7f"},
+                        },
+                    },
+                ),
+                (
+                    "pull_request",
+                    "deliv-merged-baseref-long",
+                    {
+                        "action": "closed",
+                        "repository": {
+                            "id": 9001,
+                            "full_name": "Tieens-04/CodeSight-AI",
+                            "default_branch": "main",
+                        },
+                        "pull_request": {
+                            "number": 42,
+                            "merged": True,
+                            "merge_commit_sha": "deadbeef",
+                            "head": {"sha": "abc123"},
+                            "base": {"ref": "a" * 129},
+                        },
+                    },
+                ),
+                (
+                    "push",
+                    "deliv-push-after-nul",
+                    {
+                        "ref": "refs/heads/main",
+                        "after": "a\x00",
+                        "before": "0" * 40,
+                        "repository": {
+                            "id": 9001,
+                            "full_name": "Tieens-04/CodeSight-AI",
+                            "default_branch": "main",
+                        },
+                    },
+                ),
+                (
+                    "push",
+                    "deliv-push-before-del",
+                    {
+                        "ref": "refs/heads/main",
+                        "after": "a" * 40,
+                        "before": "b\x7f",
+                        "repository": {
+                            "id": 9001,
+                            "full_name": "Tieens-04/CodeSight-AI",
+                            "default_branch": "main",
+                        },
+                    },
+                ),
+            ]
+            for event_name, delivery_id, body_obj in invalid_cases:
+                resp = await _post_payload(event_name, delivery_id, body_obj)
+                assert resp.status_code == 400, (
+                    f"{delivery_id} returned {resp.status_code}: {resp.text}"
+                )
+
+        assert dispatcher.pr_calls == []
+        assert dispatcher.pr_merged_calls == []
+        assert dispatcher.push_calls == []
     finally:
         await engine.dispose()

@@ -1849,3 +1849,75 @@ async def test_audit02_04_github_pr_client_401_without_inst_id_static_pat_and_co
             await pr_client2.fetch_pull_request_diff("acme/api", 7, installation_id=None)
     assert pat_calls == 1
     assert auth2.repo_invalidations == ["acme/api"]
+
+
+async def test_audit03_05_get_same_origin_helper() -> None:
+    """[A03-05] Shared get_same_origin handles valid redirects and blocks unsafe ones."""
+    from codesight.vcs._http import get_same_origin
+
+    class _SentinelRedirectError(RuntimeError):
+        def __init__(self, message: str, status_code: int | None) -> None:
+            super().__init__(message)
+            self.status_code = status_code
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/start":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://api.github.com/final"},
+            )
+        if path == "/final":
+            return httpx.Response(200, json={"ok": True})
+        if path == "/cross":
+            return httpx.Response(
+                301,
+                headers={"Location": "https://evil.example.com/steal"},
+            )
+        if path == "/missing-loc":
+            return httpx.Response(302)
+        if path == "/loop":
+            return httpx.Response(307, headers={"Location": "https://api.github.com/loop"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        ok_resp = await get_same_origin(
+            http,
+            "https://api.github.com/start",
+            headers={"Accept": "application/vnd.github+json"},
+            api_base="https://api.github.com",
+            error_factory=_SentinelRedirectError,
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json() == {"ok": True}
+
+        with pytest.raises(_SentinelRedirectError) as cross_exc:
+            await get_same_origin(
+                http,
+                "https://api.github.com/cross",
+                headers={},
+                api_base="https://api.github.com",
+                error_factory=_SentinelRedirectError,
+            )
+        assert cross_exc.value.status_code == 301
+
+        with pytest.raises(_SentinelRedirectError) as missing_exc:
+            await get_same_origin(
+                http,
+                "https://api.github.com/missing-loc",
+                headers={},
+                api_base="https://api.github.com",
+                error_factory=_SentinelRedirectError,
+            )
+        assert missing_exc.value.status_code == 302
+
+        with pytest.raises(_SentinelRedirectError) as loop_exc:
+            await get_same_origin(
+                http,
+                "https://api.github.com/loop",
+                headers={},
+                api_base="https://api.github.com",
+                error_factory=_SentinelRedirectError,
+                max_redirects=2,
+            )
+        assert loop_exc.value.status_code is None
