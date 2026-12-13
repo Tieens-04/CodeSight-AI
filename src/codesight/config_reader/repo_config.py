@@ -26,10 +26,8 @@ from codesight.core.errors import (
 from codesight.core.yaml_loader import NoAliasSafeLoader
 from codesight.diff.file_filter import compile_posix_glob
 from codesight.vcs._http import (
-    REDIRECT_STATUSES,
     build_http2_client,
-    origin_tuple,
-    resolve_same_origin_redirect,
+    get_same_origin,
 )
 from codesight.vcs.github_auth import (
     GitHubAuthError,
@@ -201,7 +199,7 @@ def parse_repo_config_yaml(
 class _ConfigRedirectError(RuntimeError):
     """Internal sentinel raised when a Contents API redirect is malformed or cross-origin."""
 
-    def __init__(self, message: str, status_code: int) -> None:
+    def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
 
@@ -308,22 +306,17 @@ class RepoConfigLoader:
         headers: dict[str, str],
         max_redirects: int = 3,
     ) -> httpx.Response | None:
-        expected_origin = origin_tuple(self._base_url)
-        current_url = url
-        for _ in range(max_redirects + 1):
-            resp = await client.get(current_url, headers=headers, follow_redirects=False)
-            if resp.status_code not in REDIRECT_STATUSES:
-                return resp
-            try:
-                current_url = resolve_same_origin_redirect(
-                    current_url,
-                    resp,
-                    expected_origin,
-                    error_factory=_ConfigRedirectError,
-                )
-            except _ConfigRedirectError:
-                return None
-        return None
+        try:
+            return await get_same_origin(
+                client,
+                url,
+                headers=headers,
+                api_base=self._base_url,
+                error_factory=_ConfigRedirectError,
+                max_redirects=max_redirects,
+            )
+        except _ConfigRedirectError:
+            return None
 
     async def _fetch_config_outcomes(
         self,

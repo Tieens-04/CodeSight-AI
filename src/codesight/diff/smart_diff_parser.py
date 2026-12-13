@@ -421,7 +421,7 @@ class SmartDiffParser:
             if (
                 not decision.should_skip
                 and entry.patch is None
-                and change_type not in {"renamed", "copied", "deleted"}
+                and change_type != "deleted"
                 and entry.status.strip().lower() != "unchanged"
             ):
                 if entry.changes is not None and entry.changes > 0 and not entry.is_binary:
@@ -430,7 +430,7 @@ class SmartDiffParser:
                         reason=FilterReason.PATCH_TRUNCATED,
                         matched_pattern="<patch_truncated>",
                     )
-                else:
+                elif change_type not in {"renamed", "copied"}:
                     decision = FilterDecision(
                         should_skip=True,
                         reason=FilterReason.BINARY,

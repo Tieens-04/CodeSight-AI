@@ -147,9 +147,9 @@ def resolve_safe_subpath(workspace_root: Path, relative_path: str | Path) -> Pat
             raise ValueError("Workspace subpath must not contain control characters.")
         if part.endswith((".", " ")):
             raise ValueError("Workspace subpath segments must not end with '.' or space.")
-        stem = part.split(".", 1)[0].upper()
-        if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
-            raise ValueError(f"Workspace subpath uses reserved Windows device name '{stem}'.")
+        stem = part.split(".", 1)[0].rstrip(" ").upper()
+        if stem in _WINDOWS_RESERVED_DEVICE_NAMES or PureWindowsPath(part).is_reserved():
+            raise ValueError(f"Workspace subpath uses reserved Windows device name '{part}'.")
 
     root_resolved = workspace_root.resolve()
     candidate = (root_resolved / normalized).resolve()
