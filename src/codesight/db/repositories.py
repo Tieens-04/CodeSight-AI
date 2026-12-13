@@ -44,6 +44,102 @@ def _build_repo_select(where_clause: ColumnElement[bool], *, lock_row: bool) -> 
     return stmt
 
 
+def _repo_needs_update(
+    row: Repository,
+    *,
+    full_name: str,
+    default_branch: str,
+    installation_id: int | None,
+    trimmed_sha: str | None,
+    advance_sha: bool,
+    check_full_name: bool,
+) -> bool:
+    return (
+        (check_full_name and row.full_name != full_name)
+        or row.default_branch != default_branch
+        or (installation_id is not None and row.installation_id != installation_id)
+        or (advance_sha and row.last_indexed_sha != trimmed_sha)
+    )
+
+
+async def _read_unchanged_repository(
+    session: AsyncSession,
+    *,
+    github_repo_id: int | None,
+    full_name: str,
+    default_branch: str,
+    installation_id: int | None,
+    trimmed_sha: str | None,
+    expected_previous_sha: str | object | None,
+) -> tuple[Repository, bool] | None:
+    """Return `(row, advance_sha)` without a SAVEPOINT when no DB mutation is needed."""
+    if expected_previous_sha is not _UNSET:
+        return None
+
+    if github_repo_id is None:
+        existing = (
+            await session.execute(
+                _build_repo_select(Repository.full_name == full_name, lock_row=False)
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            return None
+        advance_sha = _should_advance_sha(
+            existing.last_indexed_sha,
+            trimmed_sha=trimmed_sha,
+            expected_previous_sha=expected_previous_sha,
+        )
+        if _repo_needs_update(
+            existing,
+            full_name=full_name,
+            default_branch=default_branch,
+            installation_id=installation_id,
+            trimmed_sha=trimmed_sha,
+            advance_sha=advance_sha,
+            check_full_name=False,
+        ):
+            return None
+        return existing, advance_sha
+
+    rows = list(
+        (
+            await session.execute(
+                _build_repo_select(
+                    or_(
+                        Repository.github_repo_id == github_repo_id,
+                        Repository.full_name == full_name,
+                    ),
+                    lock_row=False,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    by_id = next((r for r in rows if r.github_repo_id == github_repo_id), None)
+    if by_id is None:
+        return None
+    by_name = next((r for r in rows if r.full_name == full_name), None)
+    if by_name is not None and by_name.id != by_id.id:
+        return None
+    advance_sha = _should_advance_sha(
+        by_id.last_indexed_sha,
+        trimmed_sha=trimmed_sha,
+        expected_previous_sha=expected_previous_sha,
+    )
+    if _repo_needs_update(
+        by_id,
+        full_name=full_name,
+        default_branch=default_branch,
+        installation_id=installation_id,
+        trimmed_sha=trimmed_sha,
+        advance_sha=advance_sha,
+        check_full_name=True,
+    ):
+        return None
+    return by_id, advance_sha
+
+
 async def _apply_repo_upsert_guarded(
     session: AsyncSession,
     *,
@@ -70,10 +166,14 @@ async def _apply_repo_upsert_guarded(
             trimmed_sha=trimmed_sha,
             expected_previous_sha=expected_previous_sha,
         )
-        needs_update = (
-            existing.default_branch != default_branch
-            or (installation_id is not None and existing.installation_id != installation_id)
-            or (advance_sha and existing.last_indexed_sha != trimmed_sha)
+        needs_update = _repo_needs_update(
+            existing,
+            full_name=full_name,
+            default_branch=default_branch,
+            installation_id=installation_id,
+            trimmed_sha=trimmed_sha,
+            advance_sha=advance_sha,
+            check_full_name=False,
         )
         if needs_update:
             existing.default_branch = default_branch
@@ -116,11 +216,14 @@ async def _apply_repo_upsert_guarded(
             trimmed_sha=trimmed_sha,
             expected_previous_sha=expected_previous_sha,
         )
-        needs_update = (
-            by_id.full_name != full_name
-            or by_id.default_branch != default_branch
-            or (installation_id is not None and by_id.installation_id != installation_id)
-            or (advance_sha and by_id.last_indexed_sha != trimmed_sha)
+        needs_update = _repo_needs_update(
+            by_id,
+            full_name=full_name,
+            default_branch=default_branch,
+            installation_id=installation_id,
+            trimmed_sha=trimmed_sha,
+            advance_sha=advance_sha,
+            check_full_name=True,
         )
         if needs_update:
             by_id.full_name = full_name
@@ -166,6 +269,18 @@ async def upsert_repository_guarded(
 ) -> tuple[Repository, bool]:
     """Idempotently upsert Repository and return `(row, cursor_updated)` under savepoints."""
     trimmed_sha = last_indexed_sha[:64] if last_indexed_sha is not None else None
+    fast_hit = await _read_unchanged_repository(
+        session,
+        github_repo_id=github_repo_id,
+        full_name=full_name,
+        default_branch=default_branch,
+        installation_id=installation_id,
+        trimmed_sha=trimmed_sha,
+        expected_previous_sha=expected_previous_sha,
+    )
+    if fast_hit is not None:
+        return fast_hit
+
     for _ in range(3):
         try:
             async with session.begin_nested():

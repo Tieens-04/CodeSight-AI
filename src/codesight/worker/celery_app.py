@@ -7,18 +7,18 @@ import atexit
 import concurrent.futures
 import contextvars
 import hashlib
+import importlib
 import os
 import random
 import threading
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
-from typing import Any, Final, ParamSpec, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, ParamSpec, Protocol, TypeVar, cast
 
 import httpx
 import redis as redis_sync
 import redis.asyncio as redis_async
 import redis.exceptions
-import sqlalchemy as sa
 import structlog
 from celery import Celery, Task
 from celery.exceptions import SoftTimeLimitExceeded
@@ -31,10 +31,7 @@ from celery.signals import (
     worker_process_shutdown,
 )
 from pydantic import BaseModel, Field, StrictInt, ValidationError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from codesight.agents.llm_factory import LLMFactory, bind_pr_sla_deadline
-from codesight.config_reader.repo_config import RepoConfigLoader
 from codesight.core.config import Settings, effective_gemini_thinking_level, get_settings
 from codesight.core.logging import (
     bind_trace_id,
@@ -42,35 +39,92 @@ from codesight.core.logging import (
     configure_logging,
     get_trace_id,
 )
-from codesight.db.models import WebhookEvent
-from codesight.db.session import create_db_engine, create_session_factory
-from codesight.rag.embedder import GeminiEmbedder
-from codesight.rag.qdrant_store import QdrantZeroCodeStore
-from codesight.scoring.acceptance_tracker import SuggestionAcceptanceTracker
-from codesight.vcs._http import build_http2_client
-from codesight.vcs.blob_fetcher import GitHubBlobFetcher
-from codesight.vcs.github_auth import GitHubAuthConfigError, GitHubAuthProvider
-from codesight.worker.lifecycle import (
-    PRReviewLifecycleContext,
-    classify_retryable_exception,
-    extract_pr_coords,
-    has_github_credentials,
-)
-from codesight.worker.lifecycle import (
-    execute_pr_review_lifecycle as _execute_pr_review_lifecycle_impl,
-)
-from codesight.worker.pr_review_runner import Sprint3PRReviewRunner, Week1PRReviewRunner
 from codesight.worker.supersede_lock import AsyncSupersedeLock, PRSupersededError
 from codesight.worker.supersede_lock import (
     is_pr_event_superseded as _is_pr_superseded_impl,
 )
-from codesight.worker.tasks.indexing_tasks import (
-    can_run_live_push_sync,
-    extract_push_coords,
-    has_indexing_credentials,
-    log_push_stub_fallback,
-    run_push_webhook_task,
-)
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+    from codesight.agents.llm_factory import LLMFactory
+    from codesight.config_reader.repo_config import RepoConfigLoader
+    from codesight.rag.embedder import GeminiEmbedder
+    from codesight.rag.qdrant_store import QdrantZeroCodeStore
+    from codesight.vcs.github_auth import GitHubAuthProvider
+    from codesight.worker.lifecycle import (
+        PRReviewLifecycleContext,
+        classify_retryable_exception,
+    )
+
+_LAZY_ATTRS: Final[dict[str, tuple[str, str | None]]] = {
+    "sa": ("sqlalchemy", None),
+    "LLMFactory": ("codesight.agents.llm_factory", "LLMFactory"),
+    "bind_pr_sla_deadline": ("codesight.agents.llm_factory", "bind_pr_sla_deadline"),
+    "RepoConfigLoader": ("codesight.config_reader.repo_config", "RepoConfigLoader"),
+    "WebhookEvent": ("codesight.db.models", "WebhookEvent"),
+    "create_db_engine": ("codesight.db.session", "create_db_engine"),
+    "create_session_factory": ("codesight.db.session", "create_session_factory"),
+    "GeminiEmbedder": ("codesight.rag.embedder", "GeminiEmbedder"),
+    "QdrantZeroCodeStore": ("codesight.rag.qdrant_store", "QdrantZeroCodeStore"),
+    "SuggestionAcceptanceTracker": (
+        "codesight.scoring.acceptance_tracker",
+        "SuggestionAcceptanceTracker",
+    ),
+    "build_http2_client": ("codesight.vcs._http", "build_http2_client"),
+    "GitHubBlobFetcher": ("codesight.vcs.blob_fetcher", "GitHubBlobFetcher"),
+    "GitHubAuthConfigError": ("codesight.vcs.github_auth", "GitHubAuthConfigError"),
+    "GitHubAuthProvider": ("codesight.vcs.github_auth", "GitHubAuthProvider"),
+    "PRReviewLifecycleContext": ("codesight.worker.lifecycle", "PRReviewLifecycleContext"),
+    "classify_retryable_exception": (
+        "codesight.worker.lifecycle",
+        "classify_retryable_exception",
+    ),
+    "extract_pr_coords": ("codesight.worker.lifecycle", "extract_pr_coords"),
+    "has_github_credentials": ("codesight.worker.lifecycle", "has_github_credentials"),
+    "_execute_pr_review_lifecycle_impl": (
+        "codesight.worker.lifecycle",
+        "execute_pr_review_lifecycle",
+    ),
+    "Sprint3PRReviewRunner": ("codesight.worker.pr_review_runner", "Sprint3PRReviewRunner"),
+    "Week1PRReviewRunner": ("codesight.worker.pr_review_runner", "Week1PRReviewRunner"),
+    "can_run_live_push_sync": (
+        "codesight.worker.tasks.indexing_tasks",
+        "can_run_live_push_sync",
+    ),
+    "extract_push_coords": ("codesight.worker.tasks.indexing_tasks", "extract_push_coords"),
+    "has_indexing_credentials": (
+        "codesight.worker.tasks.indexing_tasks",
+        "has_indexing_credentials",
+    ),
+    "log_push_stub_fallback": (
+        "codesight.worker.tasks.indexing_tasks",
+        "log_push_stub_fallback",
+    ),
+    "run_push_webhook_task": ("codesight.worker.tasks.indexing_tasks", "run_push_webhook_task"),
+}
+
+
+def _resolve_lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_ATTRS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    module = importlib.import_module(module_name)
+    value = module if attr_name is None else getattr(module, attr_name)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve_lazy(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__) | set(_LAZY_ATTRS))
+
 
 MAX_TASK_RETRIES: Final[int] = 3
 RETRY_BASE_SECONDS: Final[float] = 2.0
@@ -194,7 +248,10 @@ class CodeSightTask(Task):  # type: ignore[misc]
             if not is_worker_delivery:
                 raise
 
-            should_retry, retry_after = classify_retryable_exception(exc)
+            should_retry, retry_after = cast(
+                tuple[bool, float | None],
+                _resolve_lazy("classify_retryable_exception")(exc),
+            )
             current_retries = int(getattr(req, "retries", 0) or 0)
             if not should_retry:
                 raise
@@ -335,16 +392,19 @@ async def execute_pr_review_lifecycle(
     check_entry_supersede: bool = True,
 ) -> dict[str, str]:
     """Delegate lifecycle execution while honoring monkeypatches on celery_app.redis_async."""
-    return await _execute_pr_review_lifecycle_impl(
-        payload,
-        settings=settings,
-        supersede_lock=supersede_lock,
-        config_loader=config_loader,
-        review_fn=review_fn,
-        publish_fn=publish_fn,
-        on_superseded_fn=on_superseded_fn,
-        check_entry_supersede=check_entry_supersede,
-        redis_from_url=redis_async.from_url,
+    return cast(
+        dict[str, str],
+        await _resolve_lazy("_execute_pr_review_lifecycle_impl")(
+            payload,
+            settings=settings,
+            supersede_lock=supersede_lock,
+            config_loader=config_loader,
+            review_fn=review_fn,
+            publish_fn=publish_fn,
+            on_superseded_fn=on_superseded_fn,
+            check_entry_supersede=check_entry_supersede,
+            redis_from_url=redis_async.from_url,
+        ),
     )
 
 
@@ -504,7 +564,10 @@ class _WorkerAsyncRuntime:
 
         async with self._pool_lock:
             if self._http_client is None or self._http_client.is_closed:
-                self._http_client = build_http2_client(timeout=15.0)
+                self._http_client = cast(
+                    httpx.AsyncClient,
+                    _resolve_lazy("build_http2_client")(timeout=15.0),
+                )
 
             if self._redis_client is None or self._redis_url != settings.redis_url:
                 if self._redis_client is not None:
@@ -528,8 +591,14 @@ class _WorkerAsyncRuntime:
                         await self._db_engine.dispose()
                     except Exception:
                         pass
-                self._db_engine = create_db_engine(settings)
-                self._session_factory = create_session_factory(self._db_engine)
+                self._db_engine = cast(
+                    "AsyncEngine",
+                    _resolve_lazy("create_db_engine")(settings),
+                )
+                self._session_factory = cast(
+                    "async_sessionmaker[AsyncSession]",
+                    _resolve_lazy("create_session_factory")(self._db_engine),
+                )
                 self._db_dsn = dsn
 
             return self._http_client, self._redis_client, self._session_factory
@@ -551,7 +620,10 @@ class _WorkerAsyncRuntime:
                         await self._qdrant_store.aclose()
                     except Exception:
                         pass
-                self._qdrant_store = QdrantZeroCodeStore(settings=settings)
+                self._qdrant_store = cast(
+                    "QdrantZeroCodeStore",
+                    _resolve_lazy("QdrantZeroCodeStore")(settings=settings),
+                )
                 self._qdrant_key = q_key
             return self._qdrant_store
 
@@ -572,7 +644,10 @@ class _WorkerAsyncRuntime:
                         await self._embedder.aclose()
                     except Exception:
                         pass
-                self._embedder = GeminiEmbedder(settings=settings)
+                self._embedder = cast(
+                    "GeminiEmbedder",
+                    _resolve_lazy("GeminiEmbedder")(settings=settings),
+                )
                 self._embedder_key_hash = key_hash
             return self._embedder
 
@@ -603,7 +678,10 @@ class _WorkerAsyncRuntime:
                         await self._llm_factory.aclose()
                     except Exception:
                         pass
-                self._llm_factory = LLMFactory(settings=settings)
+                self._llm_factory = cast(
+                    "LLMFactory",
+                    _resolve_lazy("LLMFactory")(settings=settings),
+                )
                 self._llm_key = llm_key
             return self._llm_factory
 
@@ -727,12 +805,14 @@ class _WorkerAsyncRuntime:
     ) -> None:
         """Best-effort DB audit persistence when retry is aborted due to supersede."""
         active_settings = settings if settings is not None else get_settings()
-        if not has_github_credentials(active_settings) or extract_pr_coords(payload) is None:
+        if not _resolve_lazy("has_github_credentials")(active_settings) or (
+            _resolve_lazy("extract_pr_coords")(payload) is None
+        ):
             return
 
         async def _persist() -> None:
             _, _, session_factory = await self._ensure_pools(active_settings)
-            runner = Week1PRReviewRunner(
+            runner = _resolve_lazy("Week1PRReviewRunner")(
                 settings=active_settings,
                 session_factory=session_factory,
             )
@@ -770,10 +850,13 @@ class _WorkerAsyncRuntime:
             settings.redis_url,
         )
         if self._auth_provider is None or self._auth_key != key_fp:
-            self._auth_provider = GitHubAuthProvider(
-                settings,
-                redis_client=redis_client,
-                http_client=http_client,
+            self._auth_provider = cast(
+                "GitHubAuthProvider",
+                _resolve_lazy("GitHubAuthProvider")(
+                    settings,
+                    redis_client=redis_client,
+                    http_client=http_client,
+                ),
             )
             self._auth_key = key_fp
         return self._auth_provider
@@ -787,10 +870,17 @@ class _WorkerAsyncRuntime:
     ) -> dict[str, str]:
         async def _dispatch() -> dict[str, str]:
             active_settings = settings if settings is not None else get_settings()
-            coords = extract_pr_coords(payload)
+            coords = cast(
+                tuple[str, int, str] | None,
+                _resolve_lazy("extract_pr_coords")(payload),
+            )
             repo_full_name = payload.get("repo_full_name")
             has_repo_slug = isinstance(repo_full_name, str) and bool(repo_full_name.strip())
-            if coords is not None and has_repo_slug and has_github_credentials(active_settings):
+            if (
+                coords is not None
+                and has_repo_slug
+                and _resolve_lazy("has_github_credentials")(active_settings)
+            ):
                 repo_id, pr_number, head_sha = coords
                 raw_delivery = payload.get("delivery_id")
                 delivery_id = (
@@ -805,10 +895,12 @@ class _WorkerAsyncRuntime:
                 )
                 if session_factory is not None and delivery_id:
                     try:
+                        sa_mod = _resolve_lazy("sa")
+                        webhook_event_cls = _resolve_lazy("WebhookEvent")
                         async with session_factory() as idemp_session:
                             evt_status = await idemp_session.scalar(
-                                sa.select(WebhookEvent.status).where(
-                                    WebhookEvent.delivery_id == delivery_id
+                                sa_mod.select(webhook_event_cls.status).where(
+                                    webhook_event_cls.delivery_id == delivery_id
                                 )
                             )
                         if evt_status == "processed":
@@ -844,7 +936,9 @@ class _WorkerAsyncRuntime:
                     http_client=http_client,
                     redis_client=redis_client,
                 )
-                with bind_pr_sla_deadline(active_settings.pr_review_sla_budget_seconds):
+                with _resolve_lazy("bind_pr_sla_deadline")(
+                    active_settings.pr_review_sla_budget_seconds
+                ):
                     store: QdrantZeroCodeStore | None = None
                     embedder: GeminiEmbedder | None = None
                     rag_degraded = False
@@ -891,10 +985,11 @@ class _WorkerAsyncRuntime:
     ) -> dict[str, str]:
         async def _dispatch() -> dict[str, str]:
             active_settings = settings if settings is not None else get_settings()
-            coords = extract_push_coords(payload)
-            has_creds = has_indexing_credentials(active_settings)
+            coords = _resolve_lazy("extract_push_coords")(payload)
+            has_creds = bool(_resolve_lazy("has_indexing_credentials")(active_settings))
             if coords is not None and (
-                can_run_live_push_sync(active_settings) or active_settings.app_env == "production"
+                _resolve_lazy("can_run_live_push_sync")(active_settings)
+                or active_settings.app_env == "production"
             ):
                 http_client, redis_client, session_factory = await self._ensure_pools(
                     active_settings
@@ -903,20 +998,26 @@ class _WorkerAsyncRuntime:
                 embedder: GeminiEmbedder | None = None
                 if has_creds:
                     store, embedder = await self._ensure_rag_pools(active_settings)
-                return await run_push_webhook_task(
+                return cast(
+                    dict[str, str],
+                    await _resolve_lazy("run_push_webhook_task")(
+                        payload,
+                        settings=active_settings,
+                        http_client=http_client,
+                        session_factory=session_factory,
+                        redis_client=redis_client,
+                        store=store,
+                        embedder=embedder,
+                        is_final_attempt=is_final_attempt,
+                    ),
+                )
+            return cast(
+                dict[str, str],
+                await _resolve_lazy("run_push_webhook_task")(
                     payload,
                     settings=active_settings,
-                    http_client=http_client,
-                    session_factory=session_factory,
-                    redis_client=redis_client,
-                    store=store,
-                    embedder=embedder,
                     is_final_attempt=is_final_attempt,
-                )
-            return await run_push_webhook_task(
-                payload,
-                settings=active_settings,
-                is_final_attempt=is_final_attempt,
+                ),
             )
 
         return self.run_coro(_dispatch())
@@ -930,7 +1031,10 @@ class _WorkerAsyncRuntime:
     ) -> dict[str, str]:
         async def _dispatch() -> dict[str, str]:
             active_settings = settings if settings is not None else get_settings()
-            if has_github_credentials(active_settings) or active_settings.app_env == "production":
+            if (
+                _resolve_lazy("has_github_credentials")(active_settings)
+                or active_settings.app_env == "production"
+            ):
                 http_client, redis_client, session_factory = await self._ensure_pools(
                     active_settings
                 )
@@ -977,12 +1081,13 @@ async def run_pr_webhook_task(
 ) -> dict[str, str]:
     """Execute Sprint 3 AI PR review when active LLM credentials exist, else Week 1 runner."""
     active_settings = settings if settings is not None else get_settings()
-    coords = extract_pr_coords(payload)
+    coords = _resolve_lazy("extract_pr_coords")(payload)
     repo_full_name = payload.get("repo_full_name")
     has_repo_slug = isinstance(repo_full_name, str) and bool(repo_full_name.strip())
-    if coords is not None and has_repo_slug and has_github_credentials(active_settings):
+    has_creds = bool(_resolve_lazy("has_github_credentials")(active_settings))
+    if coords is not None and has_repo_slug and has_creds:
         if active_settings.has_active_llm_api_key or llm_factory is not None:
-            sprint3_runner = Sprint3PRReviewRunner(
+            sprint3_runner = _resolve_lazy("Sprint3PRReviewRunner")(
                 settings=active_settings,
                 http_client=http_client,
                 session_factory=session_factory,
@@ -994,8 +1099,11 @@ async def run_pr_webhook_task(
                 auth_provider=auth_provider,
                 api_base_url=api_base_url,
             )
-            return await sprint3_runner.execute(payload, is_final_attempt=is_final_attempt)
-        runner = Week1PRReviewRunner(
+            return cast(
+                dict[str, str],
+                await sprint3_runner.execute(payload, is_final_attempt=is_final_attempt),
+            )
+        runner = _resolve_lazy("Week1PRReviewRunner")(
             settings=active_settings,
             http_client=http_client,
             session_factory=session_factory,
@@ -1003,15 +1111,18 @@ async def run_pr_webhook_task(
             auth_provider=auth_provider,
             api_base_url=api_base_url,
         )
-        return await runner.execute(payload, is_final_attempt=is_final_attempt)
+        return cast(
+            dict[str, str],
+            await runner.execute(payload, is_final_attempt=is_final_attempt),
+        )
 
     if (
         coords is not None
         and has_repo_slug
         and active_settings.app_env == "production"
-        and not has_github_credentials(active_settings)
+        and not has_creds
     ):
-        raise GitHubAuthConfigError(
+        raise _resolve_lazy("GitHubAuthConfigError")(
             "GitHub App credentials are required in production worker mode."
         )
 
@@ -1044,13 +1155,17 @@ def handle_pr_event(payload: dict[str, Any]) -> dict[str, str]:
     """Handle pull_request webhook events through the Day 3-6 Supersede + Review spine."""
     trace_id = get_trace_id() or "-"
     active_settings = get_settings()
-    coords = extract_pr_coords(payload)
+    coords = _resolve_lazy("extract_pr_coords")(payload)
     repo_full_name = payload.get("repo_full_name")
     has_repo_slug = isinstance(repo_full_name, str) and bool(repo_full_name.strip())
 
     # In configured live mode, delegate entry-supersede to pooled async runner so DB audit
     # ('superseded' / 'processed') is recorded without opening per-task sync Redis sockets.
-    if coords is not None and has_repo_slug and has_github_credentials(active_settings):
+    if (
+        coords is not None
+        and has_repo_slug
+        and _resolve_lazy("has_github_credentials")(active_settings)
+    ):
         return _WORKER_RUNTIME.run_pr_webhook_task_sync(
             payload,
             settings=active_settings,
@@ -1072,9 +1187,10 @@ def handle_pr_event(payload: dict[str, Any]) -> dict[str, str]:
 def _dispatch_push_task(task_obj: Any, payload: dict[str, Any]) -> dict[str, str]:
     trace_id = get_trace_id() or "-"
     active_settings = get_settings()
-    coords = extract_push_coords(payload)
+    coords = _resolve_lazy("extract_push_coords")(payload)
     if coords is not None and (
-        can_run_live_push_sync(active_settings) or active_settings.app_env == "production"
+        _resolve_lazy("can_run_live_push_sync")(active_settings)
+        or active_settings.app_env == "production"
     ):
         return _WORKER_RUNTIME.run_push_webhook_task_sync(
             payload,
@@ -1082,7 +1198,7 @@ def _dispatch_push_task(task_obj: Any, payload: dict[str, Any]) -> dict[str, str
             is_final_attempt=_is_final_attempt(task_obj),
         )
 
-    log_push_stub_fallback(payload, settings=active_settings, trace_id=trace_id)
+    _resolve_lazy("log_push_stub_fallback")(payload, settings=active_settings, trace_id=trace_id)
     return {"status": "accepted", "trace_id": trace_id}
 
 
@@ -1150,12 +1266,14 @@ async def run_pr_merged_webhook_task(
         if not delivery_id:
             return
         try:
+            sa_mod = _resolve_lazy("sa")
+            webhook_event_cls = _resolve_lazy("WebhookEvent")
             async with sf() as fail_session:
                 await fail_session.execute(
-                    sa.update(WebhookEvent)
+                    sa_mod.update(webhook_event_cls)
                     .where(
-                        WebhookEvent.delivery_id == delivery_id,
-                        WebhookEvent.status != "processed",
+                        webhook_event_cls.delivery_id == delivery_id,
+                        webhook_event_cls.status != "processed",
                     )
                     .values(status="failed")
                 )
@@ -1170,11 +1288,11 @@ async def run_pr_merged_webhook_task(
     if (
         active_settings.app_env == "production"
         and auth_provider is None
-        and not has_github_credentials(active_settings)
+        and not _resolve_lazy("has_github_credentials")(active_settings)
     ):
         if session_factory is not None:
             await _mark_webhook_failed(session_factory)
-        raise GitHubAuthConfigError(
+        raise _resolve_lazy("GitHubAuthConfigError")(
             "GitHub App credentials are required in production worker mode."
         )
 
@@ -1194,18 +1312,27 @@ async def run_pr_merged_webhook_task(
     active_http = http_client
     try:
         if active_session_factory is None:
-            owned_engine = create_db_engine(active_settings)
-            active_session_factory = create_session_factory(owned_engine)
+            owned_engine = cast(
+                "AsyncEngine",
+                _resolve_lazy("create_db_engine")(active_settings),
+            )
+            active_session_factory = cast(
+                "async_sessionmaker[AsyncSession]",
+                _resolve_lazy("create_session_factory")(owned_engine),
+            )
         if active_http is None:
-            owned_client = build_http2_client(timeout=15.0)
+            owned_client = cast(
+                httpx.AsyncClient,
+                _resolve_lazy("build_http2_client")(timeout=15.0),
+            )
             active_http = owned_client
 
-        fetcher = GitHubBlobFetcher(
+        fetcher = _resolve_lazy("GitHubBlobFetcher")(
             auth_provider,
             http_client=active_http,
             allow_public_fallback=active_settings.app_env != "production",
         )
-        tracker = SuggestionAcceptanceTracker(active_session_factory, fetcher)
+        tracker = _resolve_lazy("SuggestionAcceptanceTracker")(active_session_factory, fetcher)
         try:
             summary = await tracker.track_merged_pr(
                 repo_id=repo_uuid,
@@ -1225,7 +1352,10 @@ async def run_pr_merged_webhook_task(
                 await _mark_webhook_failed(active_session_factory)
             raise
         except Exception as exc:
-            retryable, _ = classify_retryable_exception(exc)
+            retryable, _ = cast(
+                tuple[bool, float | None],
+                _resolve_lazy("classify_retryable_exception")(exc),
+            )
             if is_final_attempt or not retryable:
                 await _mark_webhook_failed(active_session_factory)
             raise
