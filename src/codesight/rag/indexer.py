@@ -43,12 +43,10 @@ from codesight.rag.models import (
 )
 from codesight.rag.qdrant_store import QdrantPointRef, QdrantZeroCodeStore
 from codesight.vcs._http import (
-    REDIRECT_STATUSES,
+    get_same_origin,
     is_github_too_large_response,
-    origin_tuple,
     public_github_headers,
     raise_for_github_status,
-    resolve_same_origin_redirect,
     stream_same_origin_bounded,
 )
 from codesight.vcs.blob_fetcher import decode_github_base64_blob
@@ -293,30 +291,24 @@ class GitHubRepoIndexClient:
         max_redirects: int = 3,
     ) -> httpx.Response:
         client = self._ensure_client()
-        expected_origin = origin_tuple(self._base_url)
-        current_url = url
-        for _ in range(max_redirects + 1):
-            try:
-                resp = await client.get(current_url, headers=headers, follow_redirects=False)
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                logger.warning(
-                    "github_index_client_transport_error",
-                    repo=slug,
-                    error_type=type(exc).__name__,
-                )
-                raise RetryableTaskError(
-                    f"Transient network failure contacting GitHub GET {url}."
-                ) from exc
-
-            if resp.status_code not in REDIRECT_STATUSES:
-                return resp
-            current_url = resolve_same_origin_redirect(
-                current_url,
-                resp,
-                expected_origin,
+        try:
+            return await get_same_origin(
+                client,
+                url,
+                headers=headers,
+                api_base=self._base_url,
                 error_factory=_make_index_error,
+                max_redirects=max_redirects,
             )
-        raise RepoIndexError("Exceeded maximum same-origin redirects contacting GitHub API.")
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            logger.warning(
+                "github_index_client_transport_error",
+                repo=slug,
+                error_type=type(exc).__name__,
+            )
+            raise RetryableTaskError(
+                f"Transient network failure contacting GitHub GET {url}."
+            ) from exc
 
     async def _get_json(
         self,

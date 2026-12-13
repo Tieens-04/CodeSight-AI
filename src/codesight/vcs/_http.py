@@ -170,6 +170,31 @@ def resolve_same_origin_redirect(
     return next_url
 
 
+async def get_same_origin(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str],
+    api_base: str,
+    error_factory: Callable[[str, int | None], Exception],
+    max_redirects: int = 3,
+) -> httpx.Response:
+    """Perform an async GET following only same-origin redirects up to `max_redirects`."""
+    expected_origin = origin_tuple(api_base)
+    current_url = url
+    for _ in range(max_redirects + 1):
+        resp = await client.get(current_url, headers=headers, follow_redirects=False)
+        if resp.status_code not in REDIRECT_STATUSES:
+            return resp
+        current_url = resolve_same_origin_redirect(
+            current_url,
+            resp,
+            expected_origin,
+            error_factory=error_factory,
+        )
+    raise error_factory("Exceeded maximum same-origin redirects contacting GitHub API.", None)
+
+
 @dataclass(frozen=True, slots=True)
 class BoundedStreamResult:
     """Decoded in-memory result of a same-origin bounded HTTP GET stream."""

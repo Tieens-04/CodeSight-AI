@@ -257,8 +257,20 @@ def _sanitize_ts_header_span(
 
 def _balance_wrapper_parens(header: str) -> str:
     depth = 0
+    active_quote: str | None = None
+    escaped = False
     for ch in header:
-        if ch == "(":
+        if active_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == active_quote:
+                active_quote = None
+            continue
+        if ch in ("'", '"', "`"):
+            active_quote = ch
+        elif ch == "(":
             depth += 1
         elif ch == ")" and depth > 0:
             depth -= 1

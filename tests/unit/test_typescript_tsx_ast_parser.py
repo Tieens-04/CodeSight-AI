@@ -1228,3 +1228,30 @@ def test_audit02_12_sanitize_ts_header_span_skips_node_by_id_across_tree_sitter_
         skip_node=value_node,
     )
     assert res_alias == "type SecretConfig = { token: string /* secret */ };"
+
+
+def test_audit03_02_balance_wrapper_parens_ignores_string_and_template_literals() -> None:
+    """[A03-02] Ignore parens inside quoted/template literals while preserving wrapper parens."""
+    from codesight.ast_engine.typescript_parser import _balance_wrapper_parens
+
+    source = "\n".join(
+        [
+            'export const parse = (open: "(") => { return open; };',
+            'export const Btn = memo((open: "(") => null);',
+            r"""export const esc = (s: "\"(", single: '(') => s;""",
+            "export const tpl = (s: `(${string}`) => s;",
+            "export const UserBadge = (<T,>(props: BadgeProps<T>) => (<Avatar />)) "
+            "satisfies React.FC;",
+        ]
+    )
+    parsed = TypeScriptASTParser().parse(source, file_path="src/parens.tsx")
+    by_qname = {c.qualified_name: c for c in parsed.chunks}
+
+    assert by_qname["parse"].signature == 'export const parse = (open: "(")'
+    assert by_qname["Btn"].signature == 'export const Btn = memo((open: "("))'
+    assert by_qname["esc"].signature == r"""export const esc = (s: "\"(", single: '(')"""
+    assert by_qname["tpl"].signature == "export const tpl = (s: `(${string}`)"
+    assert (
+        by_qname["UserBadge"].signature == "export const UserBadge = (<T,>(props: BadgeProps<T>))"
+    )
+    assert _balance_wrapper_parens("a)") == "a)"

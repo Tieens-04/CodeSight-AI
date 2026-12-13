@@ -812,3 +812,46 @@ def test_patch_truncated_blob_sha_and_changed_right_lines_for_sprint2_ast() -> N
     assert svc.valid_commentable_lines == {10, 11, 12}
     # changed_right_lines excludes context lines 10 & 12, includes added 11 and pure-del anchor 31
     assert svc.changed_right_lines == {11, 31}
+
+
+def test_audit03_03_renamed_and_copied_truncated_patches_marked_patch_truncated() -> None:
+    """[A03-03] Renamed/copied entries with changes > 0 and patch=None map to PATCH_TRUNCATED."""
+    entries = [
+        PatchFileEntry(
+            filename="src/new_name.py",
+            status="renamed",
+            patch=None,
+            changes=50,
+            previous_filename="src/old_name.py",
+        ),
+        PatchFileEntry(
+            filename="src/copied_mod.py",
+            status="copied",
+            patch=None,
+            changes=12,
+            previous_filename="src/orig.py",
+        ),
+        PatchFileEntry(
+            filename="src/pure_rename.py",
+            status="renamed",
+            patch=None,
+            changes=0,
+            previous_filename="src/before.py",
+        ),
+        PatchFileEntry(
+            filename="src/pure_copy.py",
+            status="copied",
+            patch=None,
+            changes=None,
+            previous_filename="src/base.py",
+        ),
+    ]
+    parsed = SmartDiffParser().parse_patch_entries(entries)
+    assert [(r.file_path, r.reason) for r in parsed.skipped_files] == [
+        ("src/new_name.py", FilterReason.PATCH_TRUNCATED),
+        ("src/copied_mod.py", FilterReason.PATCH_TRUNCATED),
+    ]
+    assert [f.file_path for f in parsed.files] == [
+        "src/pure_rename.py",
+        "src/pure_copy.py",
+    ]
