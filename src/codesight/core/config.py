@@ -16,7 +16,6 @@ _GEMINI_THINKING_LEVEL_MODEL_RE: Final[re.Pattern[str]] = re.compile(
 _GEMINI_FIXED_SAMPLING_MODELS: Final[frozenset[str]] = frozenset(
     {
         "gemini-3.5-flash-lite",
-        "gemini-3.6-flash",
         "gemini-4-hydrogen",
         "gemini-4-neon",
         "gemini-4-carbon",
@@ -292,3 +291,16 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return cached Settings instance."""
     return Settings()
+
+
+def effective_gemini_thinking_level(settings: Settings) -> str | None:
+    """Return normalized Gemini 3+ `thinking_level` when active for auditor or critic."""
+    if settings.llm_provider != "gemini" or settings.gemini_thinking_level is None:
+        return None
+    if not (
+        is_gemini_thinking_level_model(settings.auditor_model)
+        or is_gemini_thinking_level_model(settings.critic_model)
+    ):
+        return None
+    cleaned = settings.gemini_thinking_level.strip().lower()
+    return cleaned or None

@@ -59,7 +59,12 @@ from codesight.agents.schemas import (
     LLMFindingDraft,
     PRReviewState,
 )
-from codesight.core.config import Settings
+from codesight.core.config import (
+    _GEMINI_FIXED_SAMPLING_MODELS,
+    GEMINI_MODEL_PRICING_USD_PER_1M,
+    Settings,
+    uses_fixed_gemini_sampling,
+)
 from codesight.core.errors import RateLimitTaskError, RetryableTaskError
 from codesight.core.logging import clear_trace_context
 from codesight.core.observability import (
@@ -468,6 +473,16 @@ class TestConfigAndModelSelection:
         mismatched_factory = LLMFactory(settings=default_settings, provider="openai")
         with pytest.raises(LLMConfigurationError, match="conflicts with LLM_PROVIDER='openai'"):
             mismatched_factory.build_chat_model("critic")
+
+    def test_audit03_04_fixed_sampling_models_subset_of_pricing_catalog(self) -> None:
+        assert set(_GEMINI_FIXED_SAMPLING_MODELS) <= set(GEMINI_MODEL_PRICING_USD_PER_1M)
+        assert uses_fixed_gemini_sampling("gemini-3.6-flash") is False
+        assert uses_fixed_gemini_sampling("gemini-3.5-flash-lite") is True
+        assert uses_fixed_gemini_sampling("models/gemini-4-hydrogen-001") is True
+        assert uses_fixed_gemini_sampling("gemini-3.8-flash") is False
+        assert uses_fixed_gemini_sampling("gemini-4-argon") is False
+        with pytest.raises(ValidationError, match="AUDITOR_MODEL"):
+            Settings(_env_file=None, llm_provider="gemini", auditor_model="gemini-3.6-flash")
 
 
 # ---------------------------------------------------------------------------

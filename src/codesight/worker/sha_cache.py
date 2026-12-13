@@ -20,7 +20,7 @@ from codesight.agents.prompts import (
     SECURITY_PROMPT_VERSION,
 )
 from codesight.agents.schemas import VerifiedFinding
-from codesight.core.config import Settings
+from codesight.core.config import Settings, effective_gemini_thinking_level
 from codesight.diff.file_filter import estimate_tokens, normalize_diff_path
 from codesight.diff.models import FilterMetrics, ParsedFileDiff, ParsedPullRequestDiff
 from codesight.vcs._http import is_full_blob_sha as is_full_blob_sha
@@ -55,17 +55,18 @@ def compute_review_profile_hash(
     critic_ver = (
         critic_prompt_version if critic_prompt_version is not None else CRITIC_PROMPT_VERSION
     )
-    seed = "\0".join(
-        (
-            settings.llm_provider.strip().lower(),
-            settings.auditor_model.strip(),
-            settings.critic_model.strip(),
-            f"{round(float(settings.critic_min_confidence), 6):.6f}",
-            sec_ver.strip(),
-            perf_ver.strip(),
-            critic_ver.strip(),
-        )
-    )
+    seed_parts: list[str] = [
+        settings.llm_provider.strip().lower(),
+        settings.auditor_model.strip(),
+        settings.critic_model.strip(),
+        f"{round(float(settings.critic_min_confidence), 6):.6f}",
+        sec_ver.strip(),
+        perf_ver.strip(),
+        critic_ver.strip(),
+    ]
+    if (thinking_level := effective_gemini_thinking_level(settings)) is not None:
+        seed_parts.append(f"thinking_level:{thinking_level}")
+    seed = "\0".join(seed_parts)
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
 

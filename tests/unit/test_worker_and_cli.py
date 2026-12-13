@@ -1420,3 +1420,81 @@ async def test_audit02_03_pr_merged_webhook_marks_failed_on_final_cancelled_erro
             is_final_attempt=True,
         )
     assert webhook_rows["deliv-processed"] == "processed"
+
+
+@pytest.mark.asyncio
+async def test_audit03_09_worker_runtime_recreates_llm_factory_on_thinking_level_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[A03-09] Worker LLMFactory pool invalidates on Gemini 3+/4+ thinking_level changes only."""
+    from typing import Any
+
+    from pydantic import SecretStr
+
+    from codesight.core.config import Settings
+    from codesight.worker import celery_app as celery_mod
+
+    closed_factories: list[int] = []
+    created_factories: list[Any] = []
+
+    class _SpyLLMFactory:
+        def __init__(self, *, settings: Settings) -> None:
+            self.settings = settings
+            self.idx = len(created_factories) + 1
+            created_factories.append(self)
+
+        async def aclose(self) -> None:
+            closed_factories.append(self.idx)
+
+    monkeypatch.setattr(celery_mod, "LLMFactory", _SpyLLMFactory)
+
+    runtime = celery_mod._WorkerAsyncRuntime()
+    try:
+        g3_low = Settings(
+            _env_file=None,
+            gemini_api_key=SecretStr("gem-key"),
+            auditor_model="gemini-3.5-flash-lite",
+            critic_model="gemini-4-hydrogen",
+            gemini_thinking_level="low",
+        )
+        g3_high = g3_low.model_copy(update={"gemini_thinking_level": "high"})
+        g3_none = g3_low.model_copy(update={"gemini_thinking_level": None})
+
+        f1 = await runtime._ensure_llm_factory(g3_low)
+        assert await runtime._ensure_llm_factory(g3_low) is f1
+
+        f2 = await runtime._ensure_llm_factory(g3_high)
+        assert f2 is not f1
+        assert closed_factories == [1]
+
+        f3 = await runtime._ensure_llm_factory(g3_none)
+        assert f3 is not f2
+        assert closed_factories == [1, 2]
+
+        g25_low = Settings(
+            _env_file=None,
+            gemini_api_key=SecretStr("gem-key"),
+            auditor_model="gemini-2.5-flash",
+            critic_model="gemini-2.5-pro",
+            gemini_thinking_level="low",
+        )
+        f4 = await runtime._ensure_llm_factory(g25_low)
+        assert closed_factories == [1, 2, 3]
+        assert (
+            await runtime._ensure_llm_factory(
+                g25_low.model_copy(update={"gemini_thinking_level": "high"})
+            )
+            is f4
+        )
+        assert (
+            await runtime._ensure_llm_factory(
+                g25_low.model_copy(update={"gemini_thinking_level": None})
+            )
+            is f4
+        )
+        assert closed_factories == [1, 2, 3]
+    finally:
+        await runtime._aclose_pools()
+        runtime.shutdown()
+
+    assert closed_factories == [1, 2, 3, 4]

@@ -12,7 +12,6 @@ import time
 import uuid
 from collections.abc import Iterator, MutableMapping
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -46,6 +45,7 @@ from codesight.worker.supersede_lock import (
     pr_active_task_key,
     pr_active_ts_key,
 )
+from tests._helpers import RecordingCelery
 
 TEST_WEBHOOK_SECRET = "super-secret-webhook-key-ca6"
 
@@ -337,37 +337,14 @@ async def test_live_lifespan_binds_isolated_db_and_redis_supersede_lua_cas(
         assert current_db == temp_db
         assert await app.state.redis_client.ping()
 
-    sent: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
-    revoked: list[tuple[str, bool]] = []
-
-    class _RecordingControl:
-        def revoke(self, task_id: str, *, terminate: bool = False) -> None:
-            revoked.append((task_id, terminate))
-
-    class _RecordingCelery:
-        def __init__(self) -> None:
-            self.control = _RecordingControl()
-
-        def send_task(
-            self,
-            name: str,
-            *,
-            args: tuple[Any, ...] = (),
-            kwargs: dict[str, Any] | None = None,
-            headers: dict[str, Any] | None = None,
-            countdown: int = 0,
-        ) -> SimpleNamespace:
-            sent.append(
-                (name, args, {"kwargs": kwargs, "headers": headers, "countdown": countdown})
-            )
-            return SimpleNamespace(id=f"celery-id-{len(sent)}")
+    recorder = RecordingCelery(task_prefix="celery-id")
 
     repo_id = f"itest-supersede-{uuid.uuid4().hex[:10]}"
     pr_number = 77
     async_redis = redis_async.from_url(live_settings.redis_url, decode_responses=True)
     sync_redis = redis_sync.Redis.from_url(live_settings.redis_url, decode_responses=True)
     dispatcher = CeleryWebhookDispatcher(
-        app=_RecordingCelery(),
+        app=recorder,
         redis_client=async_redis,
     )
     try:
@@ -447,10 +424,10 @@ async def test_live_lifespan_binds_isolated_db_and_redis_supersede_lua_cas(
         assert pr_sync_2 == "celery-id-3"
         assert stale_sync is None
         assert push_task_id == "celery-id-4"
-        assert len(sent) == 4
-        assert [item[2]["countdown"] for item in sent[:3]] == [0, 5, 5]
-        assert sent[3][0] == "codesight.webhook.handle_push_event"
-        assert revoked == [("celery-id-1", False), ("celery-id-2", False)]
+        assert len(recorder.dispatched) == 4
+        assert [item["countdown"] for item in recorder.dispatched[:3]] == [0, 5, 5]
+        assert recorder.dispatched[3]["name"] == "codesight.webhook.handle_push_event"
+        assert recorder.revoked == [("celery-id-1", False), ("celery-id-2", False)]
 
         assert await async_redis.get(pr_active_sha_key(repo_id, pr_number)) == "sha-3"
         assert await async_redis.get(pr_active_task_key(repo_id, pr_number)) == "celery-id-3"
