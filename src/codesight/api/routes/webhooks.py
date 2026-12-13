@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import BaseModel
 from sqlalchemy import and_, func, or_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from codesight.core.config import Settings, get_settings
 from codesight.core.errors import DatabaseUnavailableError
@@ -642,6 +642,33 @@ def _get_dispatcher(request: Request) -> WebhookDispatcher:
     return CeleryWebhookDispatcher()
 
 
+async def _mark_webhook_post_dispatch_status(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    delivery_id: str,
+    target_db_status: str,
+) -> None:
+    """Update a 'received' WebhookEvent status without opening an ORM BEGIN/COMMIT transaction."""
+    stmt = (
+        update(WebhookEvent)
+        .where(
+            WebhookEvent.delivery_id == delivery_id,
+            WebhookEvent.status == "received",
+        )
+        .values(status=target_db_status)
+    )
+    kw = getattr(session_factory, "kw", None)
+    bind = kw.get("bind") if isinstance(kw, dict) else None
+    if isinstance(bind, AsyncEngine):
+        async with bind.execution_options(isolation_level="AUTOCOMMIT").connect() as conn:
+            await conn.execute(stmt)
+        return
+
+    async with session_factory() as complete_session:
+        await complete_session.execute(stmt)
+        await complete_session.commit()
+
+
 def _get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
     factory = getattr(request.app.state, "session_factory", None)
     if factory is None:
@@ -882,16 +909,11 @@ async def receive_github_webhook(
             )
     except Exception as exc:
         try:
-            async with session_factory() as fail_session:
-                await fail_session.execute(
-                    update(WebhookEvent)
-                    .where(
-                        WebhookEvent.delivery_id == delivery_id,
-                        WebhookEvent.status == "received",
-                    )
-                    .values(status="failed")
-                )
-                await fail_session.commit()
+            await _mark_webhook_post_dispatch_status(
+                session_factory,
+                delivery_id=delivery_id,
+                target_db_status="failed",
+            )
         except Exception as cleanup_exc:
             logger.warning(
                 "webhook_mark_failed_error",
@@ -912,16 +934,11 @@ async def receive_github_webhook(
     # Phase 3: Mark event 'queued' or 'ignored' (superseded) only if still 'received'
     target_db_status = "ignored" if task_id is None else "queued"
     try:
-        async with session_factory() as complete_session:
-            await complete_session.execute(
-                update(WebhookEvent)
-                .where(
-                    WebhookEvent.delivery_id == delivery_id,
-                    WebhookEvent.status == "received",
-                )
-                .values(status=target_db_status)
-            )
-            await complete_session.commit()
+        await _mark_webhook_post_dispatch_status(
+            session_factory,
+            delivery_id=delivery_id,
+            target_db_status=target_db_status,
+        )
     except Exception as exc:
         logger.warning(
             "webhook_mark_queued_failed",
